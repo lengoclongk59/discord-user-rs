@@ -15,7 +15,7 @@ use crate::error::{DiscordError, Result};
 
 /// Discord REST API version. v9 has been deprecated for several Discord
 /// surfaces (profile, pinned-messages v2, etc.); v10 is the current stable
-/// release. `cli/auth/windows.rs::validate_token` uses raw reqwest with the
+/// release. `cli/auth/mod.rs::validate_token` uses raw reqwest with the
 /// same `/api/v10` path — keep them in sync if bumping.
 pub const API_BASE: &str = "https://discord.com/api/v10";
 const DEFAULT_RETRY_COUNT: u32 = 5;

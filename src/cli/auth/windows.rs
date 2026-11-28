@@ -119,16 +119,18 @@ pub async fn find_and_save_token() -> Result<DiscoveredToken> {
                 if !looks_like_discord_token(candidate) {
                     continue;
                 }
-                match validate_token(candidate).await {
-                    Ok(me) => {
+                // Only a rejection moves on: after a 429, 5xx or network error
+                // the next candidate may belong to another account.
+                match validate_token(candidate).await.context("validate")? {
+                    Some(me) => {
                         return Ok(DiscoveredToken {
                             token: candidate.to_string(),
                             source: format!("{}", leveldb_dir.display()),
                             username: me.global_name.unwrap_or(me.username),
                         });
                     }
-                    Err(e) => {
-                        last_err = Some(format!("validate: {}", e));
+                    None => {
+                        last_err = Some("validate: Discord rejected the token".to_string());
                     }
                 }
             }

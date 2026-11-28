@@ -53,7 +53,10 @@ struct MeMin {
 #[cfg(any(windows, target_os = "linux"))]
 /// Sanctioned raw-reqwest exception: validate a candidate token directly,
 /// outside the `Api`/`ReadOnlyHttp` layer (which itself requires a token).
-async fn validate_token(token: &str) -> anyhow::Result<MeMin> {
+///
+/// Returns `Ok(None)` when Discord rejects the token (401/403). Any other
+/// failure (429, 5xx, network) says nothing about the token and is an error.
+async fn validate_token(token: &str) -> anyhow::Result<Option<MeMin>> {
     let platform = if cfg!(windows) {
         "Windows NT 10.0; Win64; x64"
     } else {
@@ -72,9 +75,13 @@ async fn validate_token(token: &str) -> anyhow::Result<MeMin> {
         .header(reqwest::header::AUTHORIZATION, token)
         .send()
         .await?;
-    if !resp.status().is_success() {
-        return Err(anyhow::anyhow!("HTTP {}", resp.status().as_u16()));
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(anyhow::anyhow!("HTTP {}", status.as_u16()));
     }
     let me: MeMin = resp.json().await?;
-    Ok(me)
+    Ok(Some(me))
 }

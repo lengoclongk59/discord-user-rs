@@ -2,18 +2,23 @@
 
 ## Unreleased
 
+The REST client stops sending a request twice when the first attempt may
+already have been carried out, and its credential can be replaced while it is
+in use. Both were found auditing the crate as the transport of a dashboard
+that posts as a user account: a POST that timed out could become several
+messages, and a rotated token meant a new client and lost rate-limit state.
+
 ### Added — CLI
 
 - Linux `auth` / `auth --save` discovers the active Discord desktop token from
   a private LevelDB copy, including compressed records, and validates it via
   Discord. Supports stable/PTB/Canary, XDG config, Flatpak and stable Snap.
 
+### Fixed — CLI
 
-The REST client stops sending a request twice when the first attempt may
-already have been carried out, and its credential can be replaced while it is
-in use. Both were found auditing the crate as the transport of a dashboard
-that posts as a user account: a POST that timed out could become several
-messages, and a rotated token meant a new client and lost rate-limit state.
+- `auth` moves on to the next stored token only when Discord rejects one
+  (401/403). A 429, 5xx or network error now stops discovery instead of
+  saving a token from another install or account; this applies to Windows too.
 
 ### Changed — library: when a REST request is sent again
 

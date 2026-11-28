@@ -7,7 +7,7 @@
 //! surfaces in separate types means read-only call sites still cannot reach
 //! a write verb by accident — you have to construct a `WriteApi` on purpose.
 //!
-//! `auth::windows::validate_token` still uses raw `reqwest` directly (NOT
+//! `auth::validate_token` still uses raw `reqwest` directly (NOT
 //! through this module) because it must run before a token exists in the
 //! resolution chain.
 

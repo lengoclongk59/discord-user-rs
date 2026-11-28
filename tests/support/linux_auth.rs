@@ -50,3 +50,11 @@ fn restricts_origin_key_and_token_format() {
     );
     assert!(decode_string(b"\0x").is_none());
 }
+
+#[test]
+fn keeps_encrypted_tokens_so_discovery_can_report_them() {
+    let value = format!("\x01\"{ENCRYPTED_PREFIX}djEwAAAA\"");
+    let token = token_record(b"_https://discord.com\0\x01token", value.as_bytes())
+        .expect("an encrypted token must reach the caller to explain the failure");
+    assert!(token.starts_with(ENCRYPTED_PREFIX));
+}
