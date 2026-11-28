@@ -39,7 +39,8 @@ async fn main() -> discord_user::Result<()> {
 
     // Listen for incoming messages
     let _sub = client.on_message_create(|event| {
-        println!("[{}] {}: {}", event.channel_id, event.author.username, event.content);
+        let msg = &event.message;
+        println!("[{}] {}: {}", msg.channel_id, msg.author.username, msg.content);
     }).await;
 
     // Keep alive
@@ -77,15 +78,16 @@ client.message()
 
 ```rust
 use discord_user::operations::RelationshipOps;
+use discord_user::RelationshipType;
 
 // Get friend list
 let relationships = client.get_my_relationship().await?;
 
 // Send friend request
-client.send_friend_request_by_username("username", None).await?;
+client.send_friend_request("username", None).await?;
 
-// Accept a request
-client.accept_friend_request(&user_id).await?;
+// Accept an incoming request (`user_id: &UserId`)
+client.add_relationship(&user_id, RelationshipType::Friend).await?;
 ```
 
 ### Set status
@@ -121,26 +123,41 @@ let mut client = DiscordUserBuilder::new()
 client.init().await?;
 ```
 
+## Cargo features
+
+| Feature | Default | What it adds |
+|---|---|---|
+| `collector` | yes | Stream-based event collectors (`MessageCollector`, …) |
+| `builder` | yes | Type-state message builder helpers |
+| `cache` | yes | In-memory event-driven cache and `CacheHttp` |
+| `framework` | yes | Prefix-command framework with before/after hooks |
+| `simd_json` | no | SIMD JSON parsing for gateway messages (needs AVX2); API unchanged |
+| `cli` | no | The `discord` binary (see below) |
+
 ## Event System
 
 Events are dispatched from the gateway and consumed via typed handlers. Each `on_*` call returns an `EventSubscription` that auto-unsubscribes on drop.
 
 | Method | Event |
 |---|---|
-| `on_message_create` | `MESSAGE_CREATE` |
-| `on_message_update` | `MESSAGE_UPDATE` |
-| `on_message_delete` | `MESSAGE_DELETE` |
+| `on_message_create/update/delete/delete_bulk` | `MESSAGE_CREATE`, `MESSAGE_UPDATE`, `MESSAGE_DELETE`, `MESSAGE_DELETE_BULK` |
+| `on_reaction_add/remove/remove_all/remove_emoji` | `MESSAGE_REACTION_*` |
 | `on_typing_start` | `TYPING_START` |
 | `on_presence_update` | `PRESENCE_UPDATE` |
-| `on_relationship_add` | `RELATIONSHIP_ADD` |
-| `on_reaction_add` | `MESSAGE_REACTION_ADD` |
+| `on_relationship_add/remove` | `RELATIONSHIP_ADD`, `RELATIONSHIP_REMOVE` |
 | `on_voice_state_update` | `VOICE_STATE_UPDATE` |
-| `on_channel_create/update/delete` | `CHANNEL_*` |
+| `on_channel_create/update/delete/pins_update` | `CHANNEL_*`, `CHANNEL_PINS_UPDATE` |
 | `on_guild_create/update/delete` | `GUILD_*` |
-| `on_guild_member_add` | `GUILD_MEMBER_ADD` |
+| `on_guild_member_add/remove/update` | `GUILD_MEMBER_*` |
+| `on_guild_role_create/update/delete` | `GUILD_ROLE_*` |
+| `on_guild_ban_add/remove` | `GUILD_BAN_*` |
+| `on_thread_create/update/delete/list_sync` | `THREAD_*`, `THREAD_LIST_SYNC` |
+| `on_thread_member_update` | `THREAD_MEMBER_UPDATE` |
 | `on_user_update` | `USER_UPDATE` |
 | `on_interaction_create` | `INTERACTION_CREATE` |
 | `on_typed_event` | All events via `TypedEvent` enum |
+
+For events without a typed handler, use the raw emitter: `client.events().on_event("NAME", ...)` or `client.events().on_any_event(...)` (`DiscordContext::events`).
 
 ## Operations
 
@@ -153,6 +170,20 @@ All operation traits are automatically implemented for any type implementing `Di
 | `ChannelOps` | `discord_user::operations::ChannelOps` |
 | `GuildOps` | `discord_user::operations::GuildOps` |
 | `StatusOps` | `discord_user::operations::StatusOps` |
+| `ThreadOps` | `discord_user::operations::ThreadOps` |
+| `WebhookOps` | `discord_user::operations::WebhookOps` |
+| `VoiceOps` | `discord_user::operations::VoiceOps` |
+| `StageOps` | `discord_user::operations::StageOps` |
+| `ApplicationOps` | `discord_user::operations::ApplicationOps` |
+| `AutoModerationOps` | `discord_user::operations::AutoModerationOps` |
+| `ScheduledEventOps` | `discord_user::operations::ScheduledEventOps` |
+| `SoundboardOps` | `discord_user::operations::SoundboardOps` |
+| `SlashCommandOps` | `discord_user::operations::SlashCommandOps` |
+| `EntitlementOps` | `discord_user::operations::EntitlementOps` |
+| `SkuOps` | `discord_user::operations::SkuOps` |
+| `SubscriptionOps` | `discord_user::operations::SubscriptionOps` |
+| `LobbyOps` | `discord_user::operations::LobbyOps` |
+| `RoleConnectionOps` | `discord_user::operations::RoleConnectionOps` |
 
 ## CLI (`discord` binary)
 
@@ -180,6 +211,6 @@ The archive path is `--db`, then `$DISCORD_DB`, then `~/.discord/discord.db` (`%
 
 ## Notes
 
-- **Gateway:** Discord API v9, gateway `wss://gateway-us-east1-c.discord.gg`. The hardcoded client build number must be updated periodically when Discord pushes new client versions.
-- **HTTP:** Parses `X-RateLimit-*` headers and retries up to 5 times with backoff. User-Agent mimics Chrome.
+- **Gateway:** Discord API v9, gateway `wss://gateway-us-east1-c.discord.gg`. The client build number is fetched from Discord's login page at connect time and falls back to a built-in value if that fails. Compressed transports (`zlib-stream`, `zstd-stream`) are not supported: the gateway runs uncompressed.
+- **HTTP:** Parses `X-RateLimit-*` headers and makes at most 5 attempts per request. A 429 is waited out and re-sent; after a 5xx or transport failure only idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE) are re-sent, so a POST or PATCH is never sent twice (`ResendPolicy`). User-Agent mimics Chrome.
 - **Logging:** Uses the `tracing` crate. Initialize a subscriber (e.g. `tracing-subscriber`) to see logs.
