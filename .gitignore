@@ -3,6 +3,8 @@ Cargo.lock
 .idea/
 .omc/
 
-# Runtime artifacts (archival CLI sqlite + local skill notes)
+# Runtime artifacts (archival CLI sqlite)
 discord.db
-SKILL.md
+
+# Local secrets (Discord token written by `discord auth --save`)
+.env
