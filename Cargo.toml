@@ -36,9 +36,9 @@ cache = []
 ## Built-in command framework (prefix commands, before/after hooks).
 framework = []
 
-## Use SIMD-accelerated JSON parsing (simd-json) instead of serde_json for
-## gateway message deserialization.  Requires a CPU with AVX2 (most x86-64
-## CPUs from 2013+).  The public API is unchanged; the switch is internal.
+## Parse gateway frames with simd-json instead of serde_json. It uses AVX2 or
+## SSE4.2 when the CPU has them (detected at run time) and a scalar parser
+## otherwise, so there is no CPU requirement. The public API is unchanged.
 simd_json = ["dep:simd-json"]
 
 ## Build the bundled `discord` archival CLI binary. Pulls in clap, rusqlite,
@@ -54,7 +54,6 @@ cli = [
     "dep:indicatif",
     "dep:serde_yaml",
     "dep:aes-gcm",
-    "dep:secrecy",
     "dep:zeroize",
     "dep:tempfile",
     "dep:tracing-subscriber",
@@ -96,7 +95,15 @@ flate2 = "1.0"
 
 # Optional — gateway / lib features
 async-stream = { version = "0.3", optional = true }
-simd-json = { version = "0.13", optional = true, default-features = false, features = ["serde_impl"] }
+# runtime-detection picks AVX2/SSE4.2/scalar when the program runs (without it a
+# stock x86_64 build is always scalar); big-int-as-float keeps serde_json's
+# handling of integers beyond u64 instead of rejecting the whole frame.
+simd-json = { version = "0.13", optional = true, default-features = false, features = [
+    "serde_impl",
+    "runtime-detection",
+    "swar-number-parsing",
+    "big-int-as-float",
+] }
 
 # Optional — CLI feature (`cli`)
 clap = { version = "4", features = ["derive"], optional = true }
@@ -108,7 +115,6 @@ colored = { version = "2", optional = true }
 indicatif = { version = "0.17", optional = true }
 serde_yaml = { version = "0.9", optional = true }
 aes-gcm = { version = "0.10", optional = true }
-secrecy = { version = "0.10", optional = true }
 zeroize = { version = "1", optional = true }
 tempfile = { version = "3", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"], optional = true }

@@ -19,6 +19,12 @@ messages, and a rotated token meant a new client and lost rate-limit state.
 - `auth` moves on to the next stored token only when Discord rejects one
   (401/403). A 429, 5xx or network error now stops discovery instead of
   saving a token from another install or account; this applies to Windows too.
+- `auth --save` refuses to rewrite a `.env` it cannot read as UTF-8 text
+  (for example UTF-16 from PowerShell 5.1) instead of replacing it with a
+  single `DISCORD_TOKEN` line and losing every other line.
+- `auth --save` replaces a `DISCORD_TOKEN` line behind a UTF-8 BOM or an
+  `export ` prefix. It used to append a second line, and the old token kept
+  winning because dotenvy keeps the first definition.
 
 ### Changed — library: when a REST request is sent again
 
@@ -52,6 +58,18 @@ messages, and a rotated token meant a new client and lost rate-limit state.
 - A configured `content-type` header is no longer sent beside a multipart
   request's own `multipart/form-data; boundary=…`, which made two.
 - A response body that fails to parse is logged by its length, not its text.
+- A request whose route path has a `.` or `..` segment is refused with
+  `DiscordError::InvalidRequest` before anything is sent. Webhook and
+  interaction tokens, invite codes and CLI arguments go into the path as
+  given, and URL parsing resolves dot segments, so a crafted webhook URL such
+  as `…/webhooks/1/x/../../../channels/2/messages` sent a request to another
+  endpoint with the user's token.
+- The `simd_json` feature now parses gateway frames with simd-json. It
+  compiled the dependency but nothing called it. simd-json is built with
+  run-time CPU detection, so the feature needs no AVX2 (the old docs said it
+  did) and uses SIMD on a stock build; integers beyond `u64` read as floats,
+  as with serde_json, instead of dropping the frame.
+- The unused `secrecy` dependency of the `cli` feature is gone.
 
 ### Added — library
 

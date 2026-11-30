@@ -12,9 +12,8 @@
 //! backend is active.
 //!
 //! # SIMD requirements
-//! `simd-json` requires a CPU with AVX2 support (most x86-64 chips from 2013
-//! onward).  On unsupported hardware the crate falls back automatically to a
-//! scalar path.
+//! None: simd-json is built with run-time detection, so it uses AVX2 or SSE4.2
+//! when the CPU has them and a scalar parser otherwise.
 
 // ── serde_json backend (default) ─────────────────────────────────────────────
 

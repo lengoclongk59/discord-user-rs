@@ -268,7 +268,7 @@ impl GatewayCore {
     /// Handle one inbound text frame.
     pub(crate) fn frame(&mut self, text: &str, now: Instant, rand: f64) -> Vec<Action> {
         self.last_frame_at = Some(now);
-        let payload: GatewayPayload = match serde_json::from_str(text) {
+        let payload: GatewayPayload = match crate::json::from_str(text) {
             Ok(p) => p,
             Err(e) => {
                 warn!(error = %e, "Undecodable gateway frame ignored");

@@ -65,6 +65,29 @@ fn is_idempotent(method: &Method) -> bool {
     )
 }
 
+/// Whether the path of `endpoint` has a `.` or `..` segment.
+///
+/// Route paths interpolate caller strings (webhook and interaction tokens,
+/// invite codes, CLI arguments), and URL parsing resolves dot segments, so a
+/// token of `x/../../../channels/2/messages` would turn an unauthenticated
+/// webhook call into `POST channels/2/messages` sent with the user's token.
+/// No Discord route has a dot segment, so the client refuses any path that
+/// does. The check follows the WHATWG parser `reqwest` uses: surrounding
+/// spaces and control characters are trimmed, tab and newline are dropped,
+/// `\` separates segments like `/`, and `%2e` is a dot.
+fn has_dot_segment(endpoint: &str) -> bool {
+    let cleaned: String = endpoint
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let path = cleaned.split(['?', '#']).next().unwrap_or_default();
+    path.split(['/', '\\']).any(|segment| {
+        let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+        segment == "." || segment == ".."
+    })
+}
+
 /// Read a response body as `T`. An empty body (a 204, or a 200 with nothing in
 /// it) reads as JSON `null`, so `()` and `Option<_>` accept it: Discord answers
 /// a pin, a reaction or a thread join with 204, and parsing the empty string
@@ -582,12 +605,18 @@ impl DiscordHttpClient {
         self.resend
     }
 
-    fn url_for(&self, endpoint: &str) -> String {
-        if endpoint.starts_with("http") {
+    fn url_for(&self, endpoint: &str) -> Result<String> {
+        if has_dot_segment(endpoint) {
+            // The path is left out of the error: it may hold a webhook token.
+            return Err(DiscordError::InvalidRequest(
+                "route path has a `.` or `..` segment".to_string(),
+            ));
+        }
+        Ok(if endpoint.starts_with("http") {
             endpoint.to_string()
         } else {
             format!("{}/{}", self.api_base, endpoint.trim_start_matches('/'))
-        }
+        })
     }
 
     /// The extra headers, minus the token (sent by
@@ -739,7 +768,7 @@ impl DiscordHttpClient {
 
         let path_cow = route.path();
         let endpoint = path_cow.as_ref();
-        let url = self.url_for(endpoint);
+        let url = self.url_for(endpoint)?;
         let route_key = Ratelimit::get_route_key(&Method::POST, endpoint);
 
         for attempt in 0..DEFAULT_RETRY_COUNT {
@@ -852,7 +881,7 @@ impl DiscordHttpClient {
         path: String,
         form: reqwest::multipart::Form,
     ) -> Result<T> {
-        let url = self.url_for(&path);
+        let url = self.url_for(&path)?;
         let route_key = Ratelimit::get_route_key(&Method::POST, &path);
 
         // Form is consumed on first use; rebuild is not possible, so we
@@ -1113,7 +1142,7 @@ impl DiscordHttpClient {
     ) -> Result<Response> {
         let path_cow = route.path();
         let endpoint = path_cow.as_ref();
-        let url = self.url_for(endpoint);
+        let url = self.url_for(endpoint)?;
         let route_key = Ratelimit::get_route_key(&method, endpoint);
 
         for attempt in 0..DEFAULT_RETRY_COUNT {
@@ -1564,17 +1593,86 @@ mod tests {
         let client =
             DiscordHttpClient::new("t", None, false).with_api_base("http://127.0.0.1:9/api/v10/");
         assert_eq!(
-            client.url_for("channels/1/messages"),
+            client.url_for("channels/1/messages").unwrap(),
             "http://127.0.0.1:9/api/v10/channels/1/messages"
         );
         assert_eq!(
-            client.url_for("https://discord.com/api/v9/interactions"),
+            client
+                .url_for("https://discord.com/api/v9/interactions")
+                .unwrap(),
             "https://discord.com/api/v9/interactions"
         );
         assert_eq!(
-            DiscordHttpClient::new("t", None, false).url_for("/users/@me"),
+            DiscordHttpClient::new("t", None, false)
+                .url_for("/users/@me")
+                .unwrap(),
             format!("{API_BASE}/users/@me")
         );
+    }
+
+    #[test]
+    fn a_dot_segment_in_a_route_path_is_refused() {
+        let traversals = [
+            "webhooks/1/x/../../channels/2/messages",
+            "webhooks/1/..",
+            "webhooks/1/./x",
+            "webhooks/1/%2e%2E/channels/2/messages",
+            "webhooks/1/.%2e/x",
+            "webhooks/1/x\\..\\..\\channels/2/messages",
+            "webhooks/1/.\t./x",
+            "webhooks/1/.\n.",
+            "webhooks/1/.. ",
+            "invites/..?with_counts=true",
+            "invites/..#x",
+        ];
+        for endpoint in traversals {
+            let naive = format!("api/v10/{endpoint}");
+            let parsed = url::Url::parse(&format!("https://discord.com/{naive}")).unwrap();
+            assert!(
+                parsed.path()[1..].split('/').count() < naive.split('/').count(),
+                "the URL parser should resolve a dot segment in {endpoint:?}, got {}",
+                parsed.path()
+            );
+            assert!(
+                has_dot_segment(endpoint),
+                "{endpoint:?} resolves a dot segment and must be refused"
+            );
+        }
+        // The documented attack: a webhook token that escapes to a user route.
+        let escalation = "webhooks/1/x/../../../channels/2/messages";
+        assert_eq!(
+            url::Url::parse(&format!("https://discord.com/api/v10/{escalation}"))
+                .unwrap()
+                .path(),
+            "/api/v10/channels/2/messages"
+        );
+        let client = DiscordHttpClient::new("t", None, false);
+        assert!(matches!(
+            client.url_for(escalation),
+            Err(DiscordError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn ordinary_route_paths_pass_the_dot_segment_check() {
+        let paths = [
+            "channels/1/messages?before=2&limit=50",
+            "webhooks/1/tok-en_123/slack?wait=true",
+            "webhooks/1/tok/messages/@original",
+            "channels/1/messages/2/reactions/%F0%9F%91%8D/@me",
+            "channels/1/messages/2/reactions/name%3A3/@me",
+            "guilds/1/messages/search?content=a/../b",
+            "users/@me/settings-proto/1",
+            "invites/discord-developers",
+            "https://discord.com/api/v9/interactions",
+            "webhooks/1/a..b/x.y",
+        ];
+        for endpoint in paths {
+            assert!(
+                !has_dot_segment(endpoint),
+                "{endpoint:?} has no dot segment and must be allowed"
+            );
+        }
     }
 
     #[test]
