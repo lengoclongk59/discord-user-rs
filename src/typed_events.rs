@@ -1541,6 +1541,18 @@ pub enum TypedEvent {
     Unknown { event_type: String, data: Value },
 }
 
+/// The [`TypedEvent::Unknown`] for a known event whose payload did not parse.
+///
+/// Logged, since callers cannot tell it from an event this crate does not
+/// model: a payload shape change otherwise drops that event type silently.
+fn unparsed(event_type: &str, data: Value, error: serde_json::Error) -> TypedEvent {
+    tracing::warn!(event_type, error = %error, "Typed event did not parse; delivered as Unknown");
+    TypedEvent::Unknown {
+        event_type: event_type.to_string(),
+        data,
+    }
+}
+
 impl TypedEvent {
     /// Parse a raw dispatch event into a typed event
     pub fn from_raw(event_type: &str, data: Value) -> Self {
@@ -1548,10 +1560,7 @@ impl TypedEvent {
             ($variant:ident) => {
                 serde_json::from_value(data.clone())
                     .map(TypedEvent::$variant)
-                    .unwrap_or_else(|_| TypedEvent::Unknown {
-                        event_type: event_type.to_string(),
-                        data,
-                    })
+                    .unwrap_or_else(|e| unparsed(event_type, data, e))
             };
         }
         match event_type {
@@ -1559,10 +1568,7 @@ impl TypedEvent {
             "RESUMED" => TypedEvent::Resumed(ResumedEvent {}),
             "MESSAGE_CREATE" => serde_json::from_value(data.clone())
                 .map(|e| TypedEvent::MessageCreate(Box::new(e)))
-                .unwrap_or_else(|_| TypedEvent::Unknown {
-                    event_type: event_type.to_string(),
-                    data,
-                }),
+                .unwrap_or_else(|e| unparsed(event_type, data, e)),
             "MESSAGE_UPDATE" => parse!(MessageUpdate),
             "MESSAGE_DELETE" => parse!(MessageDelete),
             "MESSAGE_DELETE_BULK" => parse!(MessageDeleteBulk),
@@ -1593,10 +1599,7 @@ impl TypedEvent {
             "USER_UPDATE" => parse!(UserUpdate),
             "INTERACTION_CREATE" => serde_json::from_value(data.clone())
                 .map(|e| TypedEvent::InteractionCreate(Box::new(e)))
-                .unwrap_or_else(|_| TypedEvent::Unknown {
-                    event_type: event_type.to_string(),
-                    data,
-                }),
+                .unwrap_or_else(|e| unparsed(event_type, data, e)),
             "THREAD_CREATE" => parse!(ThreadCreate),
             "THREAD_UPDATE" => parse!(ThreadUpdate),
             "THREAD_DELETE" => parse!(ThreadDelete),
@@ -1622,10 +1625,7 @@ impl TypedEvent {
             "SOUNDBOARD_SOUND_DELETE" => parse!(SoundboardSoundDelete),
             "GUILD_MEMBERS_CHUNK" => serde_json::from_value(data.clone())
                 .map(|e| TypedEvent::GuildMembersChunk(Box::new(e)))
-                .unwrap_or_else(|_| TypedEvent::Unknown {
-                    event_type: event_type.to_string(),
-                    data,
-                }),
+                .unwrap_or_else(|e| unparsed(event_type, data, e)),
             "MESSAGE_POLL_VOTE_ADD" => parse!(MessagePollVoteAdd),
             "MESSAGE_POLL_VOTE_REMOVE" => parse!(MessagePollVoteRemove),
             "ENTITLEMENT_CREATE" => parse!(EntitlementCreate),
@@ -1654,10 +1654,7 @@ impl TypedEvent {
             "CONTENT_INVENTORY_INBOX_STALE" => parse!(ContentInventoryInboxStale),
             "READY_SUPPLEMENTAL" => serde_json::from_value(data.clone())
                 .map(|e| TypedEvent::ReadySupplemental(Box::new(e)))
-                .unwrap_or_else(|_| TypedEvent::Unknown {
-                    event_type: event_type.to_string(),
-                    data,
-                }),
+                .unwrap_or_else(|e| unparsed(event_type, data, e)),
             "USER_SETTINGS_PROTO_UPDATE" => parse!(UserSettingsProtoUpdate),
             "CONVERSATION_SUMMARY_UPDATE" => parse!(ConversationSummaryUpdate),
             "EMBEDDED_ACTIVITY_UPDATE_V2" => parse!(EmbeddedActivityUpdateV2),
@@ -1669,10 +1666,7 @@ impl TypedEvent {
             "CHANNEL_RECIPIENT_REMOVE" => parse!(ChannelRecipientRemove),
             "NOTIFICATION_CENTER_ITEM_CREATE" => serde_json::from_value(data.clone())
                 .map(|e| TypedEvent::NotificationCenterItemCreate(Box::new(e)))
-                .unwrap_or_else(|_| TypedEvent::Unknown {
-                    event_type: event_type.to_string(),
-                    data,
-                }),
+                .unwrap_or_else(|e| unparsed(event_type, data, e)),
             "REACTION_NOTIFICATION_SENT" => parse!(ReactionNotificationSent),
             "GENERIC_PUSH_NOTIFICATION_SENT" => parse!(GenericPushNotificationSent),
             "RELATIONSHIP_UPDATE" => parse!(RelationshipUpdate),
@@ -1804,5 +1798,47 @@ impl TypedEvent {
             TypedEvent::GuildAppliedBoostsUpdate(_) => "GUILD_APPLIED_BOOSTS_UPDATE",
             TypedEvent::Unknown { event_type, .. } => event_type,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::types::MessageType;
+
+    #[test]
+    fn from_raw_parses_a_known_event() {
+        let event = TypedEvent::from_raw("MESSAGE_DELETE", json!({ "id": "1", "channel_id": "2" }));
+        assert!(matches!(event, TypedEvent::MessageDelete(e) if e.id == "1"));
+    }
+
+    #[test]
+    fn from_raw_keeps_the_payload_of_an_event_that_does_not_parse() {
+        let data = json!({ "id": 5 });
+        let event = TypedEvent::from_raw("MESSAGE_DELETE", data.clone());
+        assert!(
+            matches!(&event, TypedEvent::Unknown { event_type, data: d }
+                if event_type == "MESSAGE_DELETE" && *d == data),
+            "got {event:?}"
+        );
+    }
+
+    #[test]
+    fn a_message_of_an_unknown_type_is_still_a_message_create() {
+        let event = TypedEvent::from_raw(
+            "MESSAGE_CREATE",
+            json!({
+                "id": "1", "channel_id": "9", "content": "", "type": 250,
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "author": { "id": "7", "username": "a" }
+            }),
+        );
+        assert!(
+            matches!(&event, TypedEvent::MessageCreate(e)
+                if e.message.message_type == MessageType::Unknown(250)),
+            "got {event:?}"
+        );
     }
 }

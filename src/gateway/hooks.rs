@@ -12,8 +12,12 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 
-use super::{client_build_number, machine::gateway_token, plan_reconnect, ReconnectCause};
-use crate::types::UserStatus;
+use super::{
+    client_build_number,
+    machine::{gateway_token, is_bot_token},
+    plan_reconnect, ReconnectCause,
+};
+use crate::types::{GatewayIntents, UserStatus};
 
 /// What to do after the gateway closes the socket with a close frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,12 +70,15 @@ pub fn default_close_verdict(code: Option<u16>) -> CloseVerdict {
 #[derive(Debug, Clone)]
 pub struct IdentifyDefaults {
     pub custom_status: UserStatus,
+    /// Gateway capabilities. Sent for user tokens only.
     pub capabilities: u32,
+    /// Gateway intents. A user token sends them only when set; a bot token
+    /// always sends them, defaulting to every non-privileged intent.
     pub intents: Option<u64>,
     pub large_threshold: u16,
     pub shard: Option<[u32; 2]>,
     /// Pinned client build number; `None` fetches it from discord.com once
-    /// per process.
+    /// per process, for user tokens only.
     pub client_build_number: Option<u32>,
 }
 
@@ -80,6 +87,8 @@ impl IdentifyDefaults {
     pub async fn payload(&self, token: &str) -> Value {
         let build_number = match self.client_build_number {
             Some(n) => n,
+            // A bot IDENTIFY sends no client fingerprint, so skip the fetch.
+            None if is_bot_token(token) => 0,
             None => client_build_number().await,
         };
         identify_payload(
@@ -96,10 +105,13 @@ impl IdentifyDefaults {
 
 /// Build the IDENTIFY `d` object.
 ///
-/// `intents` is honoured for bot-token connections — when `Some` we add an
-/// `intents` field to the payload alongside the existing `capabilities`
-/// field used for user tokens. `large_threshold` is forwarded as required
-/// by the Discord docs (valid range 50–250; clamped here as belt-and-braces).
+/// A user token gets the web client's payload: `capabilities`, the Chrome
+/// fingerprint with `build_number`, `client_state`, and `intents` only when
+/// `Some`. A bot token (`Bot ` prefix) gets the documented bot payload: a
+/// library `properties` object and `intents` always present (every
+/// non-privileged intent when `None`); `capabilities` and `build_number` are
+/// unused. `large_threshold` is forwarded as required by the Discord docs
+/// (valid range 50–250; clamped here as belt-and-braces).
 // TODO: route `large_threshold` through `DiscordUserBuilder` so callers can
 // tune it without touching `Gateway` directly.
 fn identify_payload(
@@ -112,45 +124,65 @@ fn identify_payload(
     build_number: u32,
 ) -> Value {
     let large_threshold = large_threshold.clamp(50, 250);
-    let mut data = json!({
-        "token": gateway_token(token),
-        "capabilities": capabilities,
-        "large_threshold": large_threshold,
-        "properties": {
-            "os": "Windows",
-            "browser": "Chrome",
-            "device": "",
-            "system_locale": "en-US",
-            "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "browser_version": "120.0.0.0",
-            "os_version": "10",
-            "referrer": "",
-            "referring_domain": "",
-            "referrer_current": "",
-            "referring_domain_current": "",
-            "release_channel": "stable",
-            "client_build_number": build_number,
-            "client_event_source": null
-        },
-        "presence": {
-            "status": status.as_str(),
-            "since": 0,
-            "activities": [],
-            "afk": false
-        },
-        "compress": false,
-        "client_state": {
-            "guild_versions": {},
-            "highest_last_message_id": "0",
-            "read_state_version": 0,
-            "user_guild_settings_version": -1,
-            "private_channels_version": "0",
-            "api_code_version": 0
-        }
+    let presence = json!({
+        "status": status.as_str(),
+        "since": 0,
+        "activities": [],
+        "afk": false
     });
+    let (mut data, intents) = if is_bot_token(token) {
+        let privileged = GatewayIntents::GUILD_MEMBERS
+            | GatewayIntents::GUILD_PRESENCES
+            | GatewayIntents::MESSAGE_CONTENT;
+        let default_intents = u64::from((GatewayIntents::all() - privileged).bits());
+        let data = json!({
+            "token": gateway_token(token),
+            "large_threshold": large_threshold,
+            "properties": {
+                "os": std::env::consts::OS,
+                "browser": env!("CARGO_PKG_NAME"),
+                "device": env!("CARGO_PKG_NAME")
+            },
+            "presence": presence,
+            "compress": false
+        });
+        // Intents are required for bots on gateway v8 and above.
+        (data, Some(intents.unwrap_or(default_intents)))
+    } else {
+        let data = json!({
+            "token": gateway_token(token),
+            "capabilities": capabilities,
+            "large_threshold": large_threshold,
+            "properties": {
+                "os": "Windows",
+                "browser": "Chrome",
+                "device": "",
+                "system_locale": "en-US",
+                "browser_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "browser_version": "120.0.0.0",
+                "os_version": "10",
+                "referrer": "",
+                "referring_domain": "",
+                "referrer_current": "",
+                "referring_domain_current": "",
+                "release_channel": "stable",
+                "client_build_number": build_number,
+                "client_event_source": null
+            },
+            "presence": presence,
+            "compress": false,
+            "client_state": {
+                "guild_versions": {},
+                "highest_last_message_id": "0",
+                "read_state_version": 0,
+                "user_guild_settings_version": -1,
+                "private_channels_version": "0",
+                "api_code_version": 0
+            }
+        });
+        (data, intents)
+    };
 
-    // Bot-token mode: include `intents` alongside `capabilities`. User-token
-    // mode (intents == None) keeps the existing payload shape unchanged.
     if let Some(intents) = intents {
         if let Some(obj) = data.as_object_mut() {
             obj.insert("intents".to_string(), Value::from(intents));
@@ -304,23 +336,50 @@ mod tests {
     }
 
     #[test]
-    fn identify_strips_the_token_prefix_and_keeps_the_default_fingerprint() {
-        let d = identify_payload("Bot abc", UserStatus::Online, 16381, None, 500, None, 7);
+    fn identify_keeps_the_client_fingerprint_for_user_tokens() {
+        let d = identify_payload("abc", UserStatus::Online, 16381, None, 500, None, 7);
         assert_eq!(d["token"], "abc");
         assert_eq!(d["capabilities"], 16381);
         assert_eq!(d["large_threshold"], 250);
         assert_eq!(d["properties"]["os"], "Windows");
         assert_eq!(d["properties"]["browser_version"], "120.0.0.0");
         assert_eq!(d["properties"]["client_build_number"], 7);
-        assert!(d.get("intents").is_none());
+        assert_eq!(d["client_state"]["guild_versions"], json!({}));
+        assert!(
+            d.get("intents").is_none(),
+            "user tokens send intents only when set"
+        );
         assert!(d.get("shard").is_none());
     }
 
     #[test]
+    fn identify_sends_a_bot_shaped_payload_for_bot_tokens() {
+        let d = identify_payload("Bot abc", UserStatus::Idle, 16381, None, 500, None, 7);
+        assert_eq!(d["token"], "abc");
+        assert_eq!(
+            d["properties"],
+            json!({
+                "os": std::env::consts::OS,
+                "browser": "discord-user-rs",
+                "device": "discord-user-rs"
+            })
+        );
+        assert_eq!(d["intents"], 53_575_421, "every non-privileged intent");
+        assert_eq!(d["presence"]["status"], "idle");
+        assert_eq!(d["large_threshold"], 250);
+        assert_eq!(d["compress"], false);
+        for field in ["capabilities", "client_state", "shard"] {
+            assert!(d.get(field).is_none(), "bot IDENTIFY must not send {field}");
+        }
+    }
+
+    #[test]
     fn identify_adds_intents_and_shard_when_set() {
-        let d = identify_payload("abc", UserStatus::Online, 0, Some(513), 50, Some([1, 4]), 7);
-        assert_eq!(d["intents"], 513);
-        assert_eq!(d["shard"], json!([1, 4]));
+        for token in ["abc", "Bot abc"] {
+            let d = identify_payload(token, UserStatus::Online, 0, Some(513), 50, Some([1, 4]), 7);
+            assert_eq!(d["intents"], 513, "token {token}");
+            assert_eq!(d["shard"], json!([1, 4]), "token {token}");
+        }
     }
 
     #[tokio::test]
@@ -338,6 +397,16 @@ mod tests {
         assert_eq!(
             hooks.identify("tok", &defaults).await,
             identify_payload("tok", UserStatus::Online, 16381, None, 50, None, 7)
+        );
+        let unpinned = IdentifyDefaults {
+            client_build_number: None,
+            ..defaults
+        };
+        let bot = hooks.identify("Bot tok", &unpinned).await;
+        assert_eq!(bot["token"], "tok");
+        assert!(
+            bot.get("capabilities").is_none(),
+            "bot IDENTIFY is bot-shaped"
         );
         assert_eq!(hooks.on_close(Some(4009), "x"), CloseVerdict::Identify);
         let s = Duration::from_secs;

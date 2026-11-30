@@ -64,13 +64,12 @@ pub struct DiscordUser {
     max_reconnect_attempts: u32,
     /// Size of the event buffer
     event_buffer_size: usize,
-    /// Capabilities bitmask for the IDENTIFY payload (user-account intents)
+    /// Gateway capabilities bitfield sent in a user-token IDENTIFY. Unrelated
+    /// to intents; bot tokens send none.
     capabilities: u32,
-    /// Optional gateway intents bitmask for bot-token connections. When
-    /// `Some`, the IDENTIFY payload includes the `intents` field, which is
-    /// required for real Discord bot tokens (Application ID / "Bot ..."
-    /// authorization). User-account tokens leave this `None` and use
-    /// `capabilities` instead.
+    /// Gateway intents. A bot token always sends intents, every
+    /// non-privileged one when this is `None`; a user token sends them only
+    /// when this is `Some`.
     intents: Option<u64>,
     /// In-memory event-driven cache (guilds, users, messages)
     #[cfg(feature = "cache")]
@@ -155,24 +154,23 @@ impl DiscordUser {
         self
     }
 
-    /// Set the capabilities bitmask sent in the IDENTIFY payload.
+    /// Set the gateway capabilities bitfield sent in a user-token IDENTIFY.
     ///
-    /// This is the user-account equivalent of gateway intents.  The default
-    /// value (`16381`) matches what an unmodified Discord client sends.
-    /// Pass [`GatewayIntents`] bits or a raw `u32` to customise.
+    /// Capabilities are unrelated to [`GatewayIntents`]. The default value
+    /// (`16381`) matches what the Discord web client sends. A bot token
+    /// (`Bot ` prefix) IDENTIFYs as a bot and sends no capabilities, so this
+    /// has no effect for it.
     pub fn with_capabilities(mut self, capabilities: u32) -> Self {
         self.capabilities = capabilities;
         self
     }
 
-    /// Enable bot-token IDENTIFY mode by setting the gateway `intents`
-    /// bitmask.
+    /// Set the gateway `intents` bitmask sent in IDENTIFY.
     ///
-    /// Real Discord bot tokens (from the Developer Portal, used with
-    /// `Authorization: Bot <token>`) require an explicit `intents` field in
-    /// the IDENTIFY payload — without it Discord closes the gateway with
-    /// code 4013 "Invalid intent(s)". Self-bot user-tokens leave this unset
-    /// (the default) and rely on `capabilities`.
+    /// A bot token (`Bot ` prefix) always sends intents, as Discord requires
+    /// for bots on gateway v8 and above. When this is unset, it sends every
+    /// non-privileged intent. A user token sends intents only when this is
+    /// set; leave it unset for user tokens, which rely on `capabilities`.
     ///
     /// Privileged intents (`MESSAGE_CONTENT`, `GUILD_MEMBERS`,
     /// `GUILD_PRESENCES`) must also be enabled in the Developer Portal
@@ -205,9 +203,12 @@ impl DiscordUser {
         self.gateway = Some(gateway);
         self.event_receiver = Some(event_receiver);
 
-        // Fetch initial relationships
-        if let Ok(rels) = self.get_my_relationship().await {
-            *self.relationships.write().await = rels;
+        // Fetch initial relationships. Bots have none, and the endpoint
+        // rejects bot tokens.
+        if !crate::gateway::is_bot_token(&self.http.token()) {
+            if let Ok(rels) = self.get_my_relationship().await {
+                *self.relationships.write().await = rels;
+            }
         }
 
         // Start event processing
@@ -229,33 +230,22 @@ impl DiscordUser {
             tokio::spawn(async move {
                 loop {
                     match receiver.recv().await {
-                        Ok(event) => {
+                        Ok(mut event) => {
+                            normalize_dispatch(&event.event_type, &mut event.data);
                             // Update cache BEFORE dispatching so event handlers
                             // see the updated cache state (matches serenity's ordering).
                             match event.event_type.as_str() {
                                 "READY" => {
                                     handle_ready_event(&event.data, &user, &relationships).await;
+                                    #[cfg(feature = "cache")]
+                                    cache.update_from_ready(&event.data);
                                 }
                                 #[cfg(feature = "cache")]
-                                "GUILD_CREATE" | "GUILD_UPDATE" => {
-                                    if let Ok(guild) =
-                                        serde_json::from_value::<Guild>(event.data.clone())
-                                    {
-                                        for channel in &guild.channels {
-                                            cache.upsert_channel(channel.clone());
-                                        }
-                                        for role in &guild.roles {
-                                            cache.upsert_role(role.clone());
-                                        }
-                                        cache.upsert_guild(guild);
-                                    }
-                                }
+                                "GUILD_CREATE" => cache.upsert_gateway_guild(&event.data),
                                 #[cfg(feature = "cache")]
-                                "GUILD_DELETE" => {
-                                    if let Some(id) = event.data["id"].as_str() {
-                                        cache.remove_guild(id);
-                                    }
-                                }
+                                "GUILD_UPDATE" => cache.update_guild(&event.data),
+                                #[cfg(feature = "cache")]
+                                "GUILD_DELETE" => cache.delete_gateway_guild(&event.data),
                                 // Cache message authors and mentioned users; store the message
                                 #[cfg(feature = "cache")]
                                 "MESSAGE_CREATE" | "MESSAGE_UPDATE" => {
@@ -314,13 +304,13 @@ impl DiscordUser {
                                     if let Ok(channel) =
                                         serde_json::from_value::<Channel>(event.data.clone())
                                     {
-                                        cache.upsert_channel(channel);
+                                        cache.update_channel(channel);
                                     }
                                 }
                                 #[cfg(feature = "cache")]
                                 "CHANNEL_DELETE" => {
                                     if let Some(id) = event.data["id"].as_str() {
-                                        cache.remove_channel(id);
+                                        cache.delete_channel(event.data["guild_id"].as_str(), id);
                                     }
                                 }
                                 #[cfg(feature = "cache")]
@@ -328,13 +318,19 @@ impl DiscordUser {
                                     if let Ok(role) =
                                         serde_json::from_value::<Role>(event.data["role"].clone())
                                     {
-                                        cache.upsert_role(role);
+                                        cache.update_guild_role(
+                                            event.data["guild_id"].as_str(),
+                                            role,
+                                        );
                                     }
                                 }
                                 #[cfg(feature = "cache")]
                                 "GUILD_ROLE_DELETE" => {
                                     if let Some(role_id) = event.data["role_id"].as_str() {
-                                        cache.remove_role(role_id);
+                                        cache.delete_guild_role(
+                                            event.data["guild_id"].as_str(),
+                                            role_id,
+                                        );
                                     }
                                 }
                                 "RELATIONSHIP_ADD" => {
@@ -664,6 +660,8 @@ struct ReadyEventUser {
     verified: bool,
     #[serde(default)]
     mfa_enabled: bool,
+    #[serde(default)]
+    bot: bool,
 }
 
 impl From<ReadyEventUser> for User {
@@ -677,6 +675,7 @@ impl From<ReadyEventUser> for User {
             email: ready.email,
             verified: ready.verified,
             mfa_enabled: ready.mfa_enabled,
+            bot: ready.bot,
             ..Default::default()
         }
     }
@@ -686,6 +685,80 @@ impl From<ReadyEventUser> for User {
 //
 // These functions are extracted from the event processing loop to improve
 // readability and maintainability. Each function handles a specific event type.
+
+/// Rewrite a user session's dispatch payload into the bot-style shape that
+/// the cache and the typed events expect, before either sees it.
+///
+/// Only keys are added, so raw listeners still find the original fields.
+fn normalize_dispatch(event_type: &str, data: &mut serde_json::Value) {
+    match event_type {
+        "READY" => {
+            if let Some(guilds) = data["guilds"].as_array_mut() {
+                for guild in guilds {
+                    normalize_gateway_guild(guild);
+                }
+            }
+            hydrate_relationship_users(data);
+        }
+        "GUILD_CREATE" | "GUILD_UPDATE" => normalize_gateway_guild(data),
+        _ => {}
+    }
+}
+
+/// Flatten a gateway guild into the shape [`Guild`] deserializes.
+///
+/// A user session (CLIENT_STATE_V2 capability) nests the guild's own fields,
+/// such as `name` and `owner_id`, under `properties`; they are copied to the
+/// top level, where keys already present win. Channels nested in a guild
+/// payload carry no `guild_id`, so it is filled in from the guild's id.
+fn normalize_gateway_guild(guild: &mut serde_json::Value) {
+    let Some(fields) = guild.as_object_mut() else {
+        return;
+    };
+    if let Some(serde_json::Value::Object(properties)) = fields.get("properties").cloned() {
+        for (key, value) in properties {
+            fields.entry(key).or_insert(value);
+        }
+    }
+    let Some(guild_id) = fields.get("id").cloned() else {
+        return;
+    };
+    let Some(channels) = fields.get_mut("channels").and_then(|c| c.as_array_mut()) else {
+        return;
+    };
+    for channel in channels.iter_mut().filter_map(|c| c.as_object_mut()) {
+        if channel.get("guild_id").is_none_or(|id| id.is_null()) {
+            channel.insert("guild_id".to_owned(), guild_id.clone());
+        }
+    }
+}
+
+/// Give each READY relationship its user object back.
+///
+/// With the DEDUPE_USER_OBJECTS capability, READY lists every user once in
+/// `users`, and a relationship carries only `user_id`.
+fn hydrate_relationship_users(ready: &mut serde_json::Value) {
+    let Some(relationships) = ready.get_mut("relationships") else {
+        return;
+    };
+    let mut relationships = relationships.take();
+    if let (Some(users), Some(rels)) = (ready["users"].as_array(), relationships.as_array_mut()) {
+        let users_by_id: HashMap<&str, &serde_json::Value> = users
+            .iter()
+            .filter_map(|u| Some((u["id"].as_str()?, u)))
+            .collect();
+        for rel in rels.iter_mut().filter_map(|r| r.as_object_mut()) {
+            if rel.get("user").is_some_and(|u| u.is_object()) {
+                continue;
+            }
+            let user_id = rel.get("user_id").or_else(|| rel.get("id"));
+            if let Some(user) = user_id.and_then(|id| users_by_id.get(id.as_str()?)) {
+                rel.insert("user".to_owned(), (*user).clone());
+            }
+        }
+    }
+    ready["relationships"] = relationships;
+}
 
 /// Handle READY event: populate user data and relationships from the event
 /// payload
@@ -701,10 +774,20 @@ async fn handle_ready_event(
         }
     }
 
-    // Parse and store relationships
+    // Parse and store relationships. A bot's READY has none, which leaves the
+    // list as it is.
     if let Some(rels_data) = data.get("relationships") {
-        if let Ok(rels) = serde_json::from_value::<Vec<Relationship>>(rels_data.clone()) {
-            *relationships.write().await = rels;
+        if let Ok(mut rels) = serde_json::from_value::<Vec<Relationship>>(rels_data.clone()) {
+            let mut current = relationships.write().await;
+            // READY may still lack a user the REST fetch in init() returned.
+            let mut known_users: HashMap<String, User> = current
+                .drain(..)
+                .filter_map(|r| Some((r.id, r.user?)))
+                .collect();
+            for rel in rels.iter_mut().filter(|r| r.user.is_none()) {
+                rel.user = known_users.remove(&rel.id);
+            }
+            *current = rels;
         }
     }
 }
@@ -846,8 +929,8 @@ impl DiscordUserBuilder {
         self
     }
 
-    /// Enable bot-token IDENTIFY mode by setting the gateway `intents`
-    /// bitmask. See [`DiscordUser::with_intents`] for the full semantics
+    /// Set the gateway `intents` bitmask sent in IDENTIFY. See
+    /// [`DiscordUser::with_intents`] for how bot and user tokens use it
     /// and the Developer Portal requirements for privileged intents.
     pub fn intents(mut self, intents: u64) -> Self {
         self.intents = Some(intents);
@@ -881,5 +964,156 @@ impl DiscordUserBuilder {
             #[cfg(feature = "cache")]
             cache: crate::cache::Cache::with_settings(self.cache_settings),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    /// A user session's READY guild: the guild's own fields sit under
+    /// `properties` (CLIENT_STATE_V2) and nested channels lack `guild_id`.
+    fn user_ready_guild() -> Value {
+        json!({
+            "id": "g1",
+            "data_mode": "full",
+            "joined_at": "2024-01-01T00:00:00+00:00",
+            "member_count": 3,
+            "properties": { "id": "g1", "name": "Guild", "owner_id": "7", "member_count": 99 },
+            "channels": [{ "id": "c1", "type": 0 }],
+            "roles": [{ "id": "g1", "name": "@everyone", "permissions": "1024" }]
+        })
+    }
+
+    #[test]
+    fn normalize_lifts_properties_without_overwriting_top_level_keys() {
+        let mut guild = user_ready_guild();
+        normalize_gateway_guild(&mut guild);
+        assert_eq!(guild["name"], "Guild");
+        assert_eq!(guild["owner_id"], "7");
+        assert_eq!(
+            guild["member_count"], 3,
+            "a top-level key wins over properties"
+        );
+        assert_eq!(
+            guild["properties"]["name"], "Guild",
+            "raw listeners keep properties"
+        );
+    }
+
+    #[test]
+    fn normalize_sets_the_guild_id_of_nested_channels() {
+        let mut guild = json!({
+            "id": "g1",
+            "channels": [{ "id": "c1", "type": 0 }, { "id": "c2", "type": 0, "guild_id": "other" }]
+        });
+        normalize_gateway_guild(&mut guild);
+        assert_eq!(guild["channels"][0]["guild_id"], "g1");
+        assert_eq!(guild["channels"][1]["guild_id"], "other");
+    }
+
+    #[test]
+    fn normalized_guild_create_parses_as_a_typed_event() {
+        let mut data = user_ready_guild();
+        normalize_dispatch("GUILD_CREATE", &mut data);
+        let event: crate::typed_events::GuildCreateEvent =
+            serde_json::from_value(data).expect("a normalized guild parses");
+        assert_eq!(event.guild.name.as_deref(), Some("Guild"));
+        assert_eq!(event.guild.channels[0].guild_id.as_deref(), Some("g1"));
+    }
+
+    #[cfg(feature = "cache")]
+    #[test]
+    fn user_ready_caches_its_guilds() {
+        let mut ready = json!({
+            "user": { "id": "7", "username": "me" },
+            "users": [{ "id": "8", "username": "friend" }],
+            "guilds": [user_ready_guild(), { "id": "g2", "unavailable": true }]
+        });
+        normalize_dispatch("READY", &mut ready);
+        let cache = crate::cache::Cache::new();
+        cache.update_from_ready(&ready);
+
+        let guild = cache.guild("g1").expect("READY guilds are cached");
+        assert_eq!(guild.name.as_deref(), Some("Guild"));
+        assert_eq!(guild.owner_id.as_deref(), Some("7"));
+        assert_eq!(
+            guild.joined_at.as_deref(),
+            Some("2024-01-01T00:00:00+00:00")
+        );
+        assert_eq!(guild.channels[0].guild_id.as_deref(), Some("g1"));
+        assert_eq!(
+            cache.channel("c1").and_then(|c| c.guild_id).as_deref(),
+            Some("g1"),
+            "the @everyone overwrite lookup needs the channel's guild id"
+        );
+        assert!(cache.role("g1").is_some());
+        assert!(
+            cache.guild("g2").is_none(),
+            "an unavailable guild is not cached"
+        );
+        assert!(cache.user("8").is_some());
+    }
+
+    #[test]
+    fn ready_relationships_get_their_user_from_ready_users() {
+        let mut ready = json!({
+            "users": [{ "id": "8", "username": "friend" }],
+            "relationships": [
+                { "id": "8", "type": 1, "user_id": "8" },
+                { "id": "9", "type": 2, "user": { "id": "9", "username": "blocked" } }
+            ]
+        });
+        normalize_dispatch("READY", &mut ready);
+        let rels: Vec<Relationship> =
+            serde_json::from_value(ready["relationships"].clone()).expect("relationships parse");
+        assert_eq!(
+            rels[0].user.as_ref().map(|u| u.username.as_str()),
+            Some("friend")
+        );
+        assert_eq!(
+            rels[1].user.as_ref().map(|u| u.username.as_str()),
+            Some("blocked")
+        );
+    }
+
+    #[tokio::test]
+    async fn ready_keeps_known_users_of_relationships_it_sends_without_one() {
+        let known: Vec<Relationship> = serde_json::from_value(json!([
+            { "id": "8", "type": 1, "user": { "id": "8", "username": "friend" } }
+        ]))
+        .expect("relationships parse");
+        let relationships = Arc::new(RwLock::new(known));
+        let user = Arc::new(RwLock::new(None));
+        let ready = json!({
+            "user": { "id": "7", "username": "me" },
+            "relationships": [{ "id": "8", "type": 1, "user_id": "8" }, { "id": "10", "type": 3 }]
+        });
+        handle_ready_event(&ready, &user, &relationships).await;
+
+        let rels = relationships.read().await;
+        assert_eq!(rels.len(), 2, "READY's list replaces the old one");
+        assert_eq!(
+            rels[0].user.as_ref().map(|u| u.username.as_str()),
+            Some("friend")
+        );
+        assert!(rels[1].user.is_none());
+    }
+
+    #[tokio::test]
+    async fn bot_ready_leaves_relationships_untouched() {
+        let known: Vec<Relationship> =
+            serde_json::from_value(json!([{ "id": "8", "type": 1 }])).expect("relationships parse");
+        let relationships = Arc::new(RwLock::new(known));
+        let user = Arc::new(RwLock::new(None));
+        let ready = json!({ "user": { "id": "7", "username": "bot", "bot": true }, "guilds": [] });
+        handle_ready_event(&ready, &user, &relationships).await;
+        assert_eq!(relationships.read().await.len(), 1);
+        assert!(
+            user.read().await.as_ref().is_some_and(|u| u.bot),
+            "get_user() must report a bot session as a bot"
+        );
     }
 }

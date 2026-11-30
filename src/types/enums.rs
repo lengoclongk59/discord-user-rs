@@ -3,6 +3,57 @@
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
+/// Declares a Discord integer enum that keeps values this crate does not name.
+///
+/// Discord adds values without notice, and a user account sees values bots
+/// never get. A closed enum fails the whole payload that holds one unknown
+/// value: a page of message history, a guild with its channel list, or every
+/// relationship in READY. Each enum declared here gets an `Unknown(u8)`
+/// variant with the raw value, `From<u8>` both ways, and serializes as the
+/// plain integer.
+macro_rules! open_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $(
+                $(#[$variant_meta:meta])*
+                $variant:ident = $value:literal,
+            )*
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(from = "u8", into = "u8")]
+        $vis enum $name {
+            $(
+                $(#[$variant_meta])*
+                $variant,
+            )*
+            /// A value this crate does not name yet. Build values with
+            /// `From<u8>`, which never puts a named value here.
+            Unknown(u8),
+        }
+
+        impl From<u8> for $name {
+            fn from(value: u8) -> Self {
+                match value {
+                    $($value => Self::$variant,)*
+                    other => Self::Unknown(other),
+                }
+            }
+        }
+
+        impl From<$name> for u8 {
+            fn from(value: $name) -> Self {
+                match value {
+                    $($name::$variant => $value,)*
+                    $name::Unknown(other) => other,
+                }
+            }
+        }
+    };
+}
+
 /// User online status
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -26,9 +77,9 @@ impl UserStatus {
     }
 }
 
+open_enum! {
 /// Message type enumeration
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize_repr, Deserialize_repr, Default)]
-#[repr(u8)]
+#[derive(Default)]
 pub enum MessageType {
     #[default]
     Default = 0,
@@ -60,6 +111,7 @@ pub enum MessageType {
     StageStart = 27,
     StageEnd = 28,
     StageSpeaker = 29,
+    StageRaiseHand = 30,
     StageTopic = 31,
     GuildApplicationPremiumSubscription = 32,
     GuildIncidentAlertModeEnabled = 36,
@@ -69,10 +121,11 @@ pub enum MessageType {
     PurchaseNotification = 44,
     PollResult = 46,
 }
+}
 
+open_enum! {
 /// Relationship type between users
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize_repr, Deserialize_repr, Default)]
-#[repr(u8)]
+#[derive(Default)]
 pub enum RelationshipType {
     #[default]
     None = 0,
@@ -81,6 +134,7 @@ pub enum RelationshipType {
     PendingIncoming = 3,
     PendingOutgoing = 4,
     Implicit = 5,
+}
 }
 
 /// Audit log action types
@@ -158,9 +212,9 @@ pub enum ActionType {
     VoiceChannelStatusDelete = 193,
 }
 
+open_enum! {
 /// Channel type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize_repr, Deserialize_repr, Default)]
-#[repr(u8)]
+#[derive(Default)]
 pub enum ChannelType {
     #[default]
     GuildText = 0,
@@ -176,6 +230,7 @@ pub enum ChannelType {
     GuildDirectory = 14,
     GuildForum = 15,
     GuildMedia = 16,
+}
 }
 
 /// The current state of the gateway connection
@@ -240,9 +295,12 @@ bitflags::bitflags! {
 }
 
 impl Default for GatewayIntents {
+    /// Every non-privileged intent, which a bot IDENTIFY sends when no
+    /// intents are set. (It used to be 16381, the user-client capabilities
+    /// value, which as intents asks for the privileged `GUILD_PRESENCES` and
+    /// for nothing from `DIRECT_MESSAGE_TYPING` up.)
     fn default() -> Self {
-        // Default for self-bots (standard mask observed in previous implementations)
-        Self::from_bits_truncate(16381)
+        Self::all() - Self::GUILD_MEMBERS - Self::GUILD_PRESENCES - Self::MESSAGE_CONTENT
     }
 }
 
@@ -651,4 +709,77 @@ pub enum InteractionContextType {
 pub enum IntegrationOwnerType {
     GuildInstall = 0,
     UserInstall = 1,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::types::{Channel, Message, Relationship};
+
+    #[test]
+    fn open_enums_keep_unknown_values() {
+        assert_eq!(MessageType::from(30), MessageType::StageRaiseHand);
+        assert_eq!(MessageType::from(250), MessageType::Unknown(250));
+        assert_eq!(u8::from(MessageType::Unknown(250)), 250);
+        assert_eq!(u8::from(MessageType::PollResult), 46);
+        assert_eq!(ChannelType::from(17), ChannelType::Unknown(17));
+        assert_eq!(RelationshipType::from(6), RelationshipType::Unknown(6));
+        assert_eq!(serde_json::to_value(ChannelType::GuildForum).unwrap(), 15);
+        assert_eq!(serde_json::to_value(ChannelType::Unknown(17)).unwrap(), 17);
+        assert_eq!(MessageType::default(), MessageType::Default);
+    }
+
+    #[test]
+    fn a_history_page_with_an_unknown_message_type_parses() {
+        let page = json!([
+            {
+                "id": "1", "channel_id": "9", "content": "hi", "type": 0,
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "author": { "id": "7", "username": "a" }
+            },
+            {
+                "id": "2", "channel_id": "9", "content": "", "type": 250,
+                "timestamp": "2026-01-01T00:00:01+00:00",
+                "author": { "id": "7", "username": "a" }
+            }
+        ]);
+        let messages: Vec<Message> =
+            serde_json::from_value(page).expect("one unknown type must not fail the page");
+        assert_eq!(messages[1].message_type, MessageType::Unknown(250));
+    }
+
+    #[test]
+    fn unknown_channel_and_relationship_types_parse() {
+        let channel: Channel = serde_json::from_value(json!({ "id": "c", "type": 99 }))
+            .expect("an unknown channel type parses");
+        assert_eq!(channel.channel_type, ChannelType::Unknown(99));
+        let relationships: Vec<Relationship> = serde_json::from_value(json!([
+            { "id": "8", "type": 1 },
+            { "id": "9", "type": 6 }
+        ]))
+        .expect("one unknown relationship type must not drop the list");
+        assert!(relationships[0].is_friend());
+        assert_eq!(
+            relationships[1].relationship_type,
+            RelationshipType::Unknown(6)
+        );
+    }
+
+    #[test]
+    fn default_intents_are_every_non_privileged_intent() {
+        let intents = GatewayIntents::default();
+        assert_eq!(intents.bits(), 53_575_421);
+        for privileged in [
+            GatewayIntents::GUILD_MEMBERS,
+            GatewayIntents::GUILD_PRESENCES,
+            GatewayIntents::MESSAGE_CONTENT,
+        ] {
+            assert!(
+                !intents.contains(privileged),
+                "{privileged:?} is privileged and needs an explicit opt-in"
+            );
+        }
+    }
 }

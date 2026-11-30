@@ -2,10 +2,10 @@
 //!
 //! Computes the permissions a member actually has in a channel, accounting for:
 //! 1. Guild owner always has all permissions.
-//! 2. Guild-wide role permissions (everyone role + member roles, sorted by
-//!    position).
-//! 3. Channel-level permission overwrites (role overwrites, then member
-//!    overwrite).
+//! 2. Guild-wide role permissions (@everyone role + member roles);
+//!    `ADMINISTRATOR` grants all permissions.
+//! 3. Channel-level permission overwrites (@everyone overwrite, then role
+//!    overwrites, then member overwrite).
 //!
 //! # Example
 //! ```
@@ -25,10 +25,12 @@ use crate::types::{Channel, Member, Permissions, Role};
 /// Compute the effective [`Permissions`] a `member` has in a `channel`.
 ///
 /// # Arguments
-/// * `member`      – The guild member whose permissions to calculate.
-/// * `guild_roles` – All roles defined in the guild (used to look up role
-///   permissions).
-/// * `channel`     – The channel (supplies permission overwrites).
+/// * `member`      – The guild member whose permissions to calculate (`user`
+///   or `user_id` identifies it).
+/// * `guild_roles` – All roles defined in the guild, including @everyone
+///   (used to look up role permissions).
+/// * `channel`     – The channel (supplies permission overwrites). When its
+///   `guild_id` is missing, the @everyone role is found in `guild_roles`.
 /// * `owner_id`    – The guild owner's user ID (always gets `ADMINISTRATOR`).
 pub fn compute_permissions(
     member: &Member,
@@ -36,13 +38,26 @@ pub fn compute_permissions(
     channel: &Channel,
     owner_id: &str,
 ) -> Permissions {
+    // Members from a deduplicated READY carry `user_id` instead of `user`.
+    let member_id = member
+        .user
+        .as_ref()
+        .map(|u| u.id.as_str())
+        .or(member.user_id.as_deref());
+
     // --- Step 1: Guild owner bypasses everything ---
-    if member.user.as_ref().map(|u| u.id.as_str()) == Some(owner_id) {
+    if member_id == Some(owner_id) {
         return Permissions::all();
     }
 
     // --- Step 2: Base permissions from @everyone role ---
-    let everyone_id = channel.guild_id.as_deref().unwrap_or("");
+    // The @everyone role id is the guild id. Channels nested in a guild
+    // payload have no `guild_id`, so fall back to the roles themselves.
+    let everyone_id = channel
+        .guild_id
+        .as_deref()
+        .or_else(|| everyone_role_id(guild_roles))
+        .unwrap_or("");
     let mut base = Permissions::empty();
     for role in guild_roles {
         if role.id == everyone_id {
@@ -86,15 +101,30 @@ pub fn compute_permissions(
     base |= role_allow;
 
     // 4c. Member-specific overwrite
-    let member_id = member.user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
     for ow in &channel.permission_overwrites {
-        if ow.overwrite_type == 1 && ow.id == member_id {
+        if ow.overwrite_type == 1 && Some(ow.id.as_str()) == member_id {
             base &= !parse_perms(&ow.deny);
             base |= parse_perms(&ow.allow);
         }
     }
 
     base
+}
+
+/// Returns the id of the @everyone role among `guild_roles`.
+///
+/// The @everyone role sits at position 0 and is created with the guild,
+/// sharing its snowflake; every other role is created later and so gets a
+/// larger one. Snowflakes differ in length, so they are compared as numbers.
+/// Without a position-0 role there is no @everyone to find, rather than the
+/// oldest other role standing in for it and granting its permissions to all.
+fn everyone_role_id(guild_roles: &[Role]) -> Option<&str> {
+    guild_roles
+        .iter()
+        .filter(|role| role.position == 0)
+        .filter_map(|role| Some((role.id.parse::<u64>().ok()?, role.id.as_str())))
+        .min_by_key(|&(snowflake, _)| snowflake)
+        .map(|(_, id)| id)
 }
 
 /// Parse a Discord permission bitfield string (decimal or empty) into
@@ -210,5 +240,87 @@ mod tests {
         let channel = make_channel("guild1", vec![ow]);
         let perms = compute_permissions(&member, &roles, &channel, "owner1");
         assert!(perms.contains(Permissions::SEND_MESSAGES));
+    }
+
+    // Snowflakes of different lengths: as strings "1100..." sorts before
+    // "8138...", so only a numeric comparison finds the guild's own id.
+    const GUILD_ID: &str = "81384788765712384";
+    const NEWER_ROLE_ID: &str = "1100000000000000000";
+
+    #[test]
+    fn everyone_role_applies_without_channel_guild_id() {
+        let member = make_member("user1", vec![]);
+        let roles = vec![
+            make_role(NEWER_ROLE_ID, Permissions::BAN_MEMBERS.bits()),
+            make_role(GUILD_ID, Permissions::SEND_MESSAGES.bits()),
+        ];
+        let mut channel = make_channel(GUILD_ID, vec![]);
+        channel.guild_id = None; // Channels nested in a guild payload have none.
+        let perms = compute_permissions(&member, &roles, &channel, "owner1");
+        assert!(
+            perms.contains(Permissions::SEND_MESSAGES),
+            "@everyone has the guild's id, the smallest role snowflake; got {perms:?}"
+        );
+        assert!(
+            !perms.contains(Permissions::BAN_MEMBERS),
+            "the member does not have the newer role; got {perms:?}"
+        );
+    }
+
+    #[test]
+    fn everyone_overwrite_applies_without_channel_guild_id() {
+        let member = make_member("user1", vec![]);
+        let roles = vec![make_role(NEWER_ROLE_ID, 0), make_role(GUILD_ID, 0)];
+        let ow = PermissionOverwrite {
+            id: GUILD_ID.to_string(),
+            overwrite_type: 0,
+            allow: Permissions::SEND_MESSAGES.bits().to_string(),
+            deny: "0".to_string(),
+        };
+        let mut channel = make_channel(GUILD_ID, vec![ow]);
+        channel.guild_id = None;
+        let perms = compute_permissions(&member, &roles, &channel, "owner1");
+        assert!(
+            perms.contains(Permissions::SEND_MESSAGES),
+            "the @everyone overwrite must allow SEND_MESSAGES; got {perms:?}"
+        );
+    }
+
+    #[test]
+    fn member_with_only_user_id_is_recognised() {
+        // Members from a deduplicated READY carry `user_id` instead of `user`.
+        let member = Member {
+            user_id: Some("user1".to_string()),
+            ..Default::default()
+        };
+        let roles = vec![make_role("guild1", 0)];
+        let ow = PermissionOverwrite {
+            id: "user1".to_string(),
+            overwrite_type: 1,
+            allow: Permissions::SEND_MESSAGES.bits().to_string(),
+            deny: "0".to_string(),
+        };
+        let channel = make_channel("guild1", vec![ow]);
+        let perms = compute_permissions(&member, &roles, &channel, "owner1");
+        assert!(
+            perms.contains(Permissions::SEND_MESSAGES),
+            "member overwrite: {perms:?}"
+        );
+        let perms = compute_permissions(&member, &roles, &channel, "user1");
+        assert_eq!(perms, Permissions::all(), "the owner bypasses every check");
+    }
+
+    #[test]
+    fn a_role_list_without_everyone_grants_nobody_its_oldest_role() {
+        let member = make_member("user1", vec![]);
+        let mut moderator = make_role("5", Permissions::BAN_MEMBERS.bits());
+        moderator.position = 3;
+        let mut channel = make_channel(GUILD_ID, vec![]);
+        channel.guild_id = None;
+        let perms = compute_permissions(&member, &[moderator], &channel, "owner1");
+        assert!(
+            !perms.contains(Permissions::BAN_MEMBERS),
+            "only a position-0 role can be @everyone; got {perms:?}"
+        );
     }
 }

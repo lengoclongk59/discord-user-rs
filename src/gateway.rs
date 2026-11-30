@@ -26,6 +26,7 @@ pub use futures::future::BoxFuture;
 pub use self::hooks::{
     default_close_verdict, CloseVerdict, DefaultHooks, GatewayHooks, IdentifyDefaults,
 };
+pub(crate) use self::machine::is_bot_token;
 pub use self::machine::{
     plan_reconnect, ReconnectCause, BACKOFF_MAX, BACKOFF_MIN, FAST_RECONNECT, INVALID_SESSION_MAX,
     INVALID_SESSION_MIN,
@@ -50,8 +51,8 @@ const GATEWAY_URL: &str = "wss://gateway-us-east1-c.discord.gg/?encoding=json&v=
 const GATEWAY_URL_ZSTD: &str =
     "wss://gateway-us-east1-c.discord.gg/?encoding=json&v=9&compress=zstd-stream";
 
-/// Capabilities bitmask for the IDENTIFY payload (user-account equivalent of
-/// gateway intents). 16381 is the value the official Discord web client has
+/// Gateway capabilities bitfield sent in a user-token IDENTIFY; unrelated to
+/// gateway intents. 16381 is the value the official Discord web client has
 /// shipped at time of writing; it enables every capability bit the user
 /// surface depends on. Bump it if Discord rolls a new client default.
 const DEFAULT_CAPABILITIES: u32 = 16381;
@@ -229,12 +230,10 @@ async fn send_text(writer: &Arc<RwLock<Option<WsWriter>>>, text: String) -> Resu
 pub struct Gateway {
     token: String,
     custom_status: UserStatus,
-    /// Capabilities bitmask sent in the IDENTIFY payload (user-account
-    /// equivalent of intents)
+    /// Gateway capabilities bitfield sent in a user-token IDENTIFY. Bot
+    /// tokens send none.
     capabilities: u32,
-    /// Optional gateway intents bitmask for bot-token connections. When
-    /// `Some`, the IDENTIFY payload includes an `intents` field alongside
-    /// `capabilities` so the same struct can drive both user and bot tokens.
+    /// Gateway intents sent in IDENTIFY. See [`Gateway::with_intents`].
     intents: Option<u64>,
     /// `large_threshold` value sent in IDENTIFY (50–250). Discord uses this
     /// to decide whether a guild's full member list is delivered in
@@ -276,10 +275,10 @@ impl Gateway {
 
     /// Create a gateway connection with a custom capabilities bitmask.
     ///
-    /// The `capabilities` value is sent as the `capabilities` field in the
-    /// IDENTIFY payload — the user-account equivalent of gateway intents.
-    /// Use [`GatewayIntents`](crate::types::GatewayIntents) bits or a raw
-    /// `u32`.
+    /// The `capabilities` value is sent as the `capabilities` field of a
+    /// user-token IDENTIFY. Capabilities are unrelated to gateway intents. A
+    /// bot token (`Bot ` prefix) IDENTIFYs as a bot and sends no
+    /// capabilities.
     pub fn new_with_capabilities(
         token: String,
         custom_status: UserStatus,
@@ -310,12 +309,11 @@ impl Gateway {
         )
     }
 
-    /// Set gateway intents for bot-token connections.
+    /// Set the gateway intents sent in IDENTIFY.
     ///
-    /// When set, the IDENTIFY payload will include an `intents` field
-    /// alongside the existing `capabilities` field, allowing the same
-    /// gateway to drive bot tokens. User-token semantics are unaffected
-    /// when this is left as `None` (the default).
+    /// A bot token (`Bot ` prefix) always sends intents; when this is unset,
+    /// it sends every non-privileged intent. A user token sends intents only
+    /// when this is set.
     pub fn with_intents(mut self, intents: u64) -> Self {
         self.intents = Some(intents);
         self
@@ -961,6 +959,7 @@ impl Supervisor {
                 }
                 Action::Identify => {
                     let d = self.hooks.identify(self.core.token(), &self.identify).await;
+                    self.core.identified(&d);
                     match send_text(&self.writer, json!({ "op": 2, "d": d }).to_string()).await {
                         Ok(()) => info!("Sent identify payload"),
                         Err(e) => error!(error = %e, "Failed to send identify payload"),

@@ -47,6 +47,60 @@ messages, and a rotated token meant a new client and lost rate-limit state.
 
 - `DiscordHttpClient::token()` returns `String` instead of `&str`, because the
   token can now be replaced while the client is shared.
+- `MessageType`, `ChannelType` and `RelationshipType` gain an `Unknown(u8)`
+  variant holding a value the crate does not name, and convert with
+  `From<u8>` both ways. One unknown value used to fail the whole payload: a
+  page of message history, a guild with its channels, or every relationship
+  in READY. They are no longer fieldless, so `as u8` casts become
+  `u8::from(..)`, and exhaustive matches need the new arm.
+  `MessageType::StageRaiseHand` (30) is added.
+- `GatewayIntents::default()` is every non-privileged intent. It was 16381,
+  the user-client capabilities value, which as intents asked for the
+  privileged `GUILD_PRESENCES` and for nothing from `DIRECT_MESSAGE_TYPING`
+  up.
+
+### Changed — library: bot tokens
+
+- A `Bot ` token IDENTIFYs with the documented bot payload: library
+  `properties` and `intents` (every non-privileged intent unless set), with
+  no capabilities, client fingerprint or build-number fetch. `init()` no
+  longer fetches relationships for a bot token, which the endpoint rejects.
+
+### Fixed — library: user-account sessions
+
+The client IDENTIFYs with the web client's capabilities, which change the
+shape of READY and guild payloads, while the cache and the ready logic
+expected the bot shapes.
+
+- `CACHE_READY` fires right after READY for a user session. It waited for one
+  GUILD_CREATE per READY guild, which a user session never gets, so it never
+  fired for an account in any guild. A bot with the GUILDS intent waits only
+  for the guilds READY lists as unavailable, by id, so a guild joined later
+  no longer counts; a GUILD_DELETE also settles one.
+- READY's guilds, with their channels and roles, and its deduplicated `users`
+  are cached; they were not, so a user session started with an empty cache.
+  The guild fields a user session nests under `properties` are copied to the
+  top level, and nested channels get their `guild_id`, before the cache,
+  typed events and listeners see the payload; raw keys are kept. A READY
+  drops cached guilds it no longer lists, and a guild payload drops cached
+  channels and roles it no longer lists.
+- GUILD_UPDATE merges into the cached guild instead of replacing it, which
+  wiped its channels, `joined_at` and member count. A GUILD_DELETE for a
+  guild the user left also removes its channels and roles; one for an outage
+  keeps the guild. Channel and role events update the cached guild's lists.
+- READY relationships get their `user` from READY's `users`, or from the list
+  fetched at startup, instead of replacing that list with user-less entries.
+  `Relationship::get_user_id` falls back to the relationship's `id`.
+- `compute_permissions` applies @everyone and its overwrite when the channel
+  has no `guild_id`, as channels nested in a guild payload do, finding it as
+  the position-0 role; and it recognises a member that has only `user_id`.
+- `get_full_guild_members` and `guild_members_iter` unwrap each
+  members-search item from its supplemental wrapper. Every member used to
+  parse empty, so the first page failed on its cursor. The cursor now sends
+  `guild_joined_at` as Unix milliseconds in ascending join order, a page that
+  does not parse is an error instead of an early, partial `Ok`, a cursor that
+  does not advance is an error, and the 202 "index not yet available" reply
+  is waited out a bounded number of times.
 
 ### Fixed — library
 
@@ -70,6 +124,10 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   did) and uses SIMD on a stock build; integers beyond `u64` read as floats,
   as with serde_json, instead of dropping the frame.
 - The unused `secrecy` dependency of the `cli` feature is gone.
+- `TypedEvent::from_raw` logs a warning when a known event's payload does not
+  parse. It still returns `TypedEvent::Unknown` with the payload, but the
+  failure used to be silent, so a shape change dropped that event type with
+  no trace.
 
 ### Added — library
 

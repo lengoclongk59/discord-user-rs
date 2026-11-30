@@ -14,8 +14,11 @@ use std::{
 
 use discord_user::{
     client::{DiscordHttpClient, ResendPolicy},
+    events::EventEmitter,
+    gateway::Gateway,
+    operations::GuildOps,
     route::Route,
-    CreateAttachment, DiscordError,
+    CreateAttachment, DiscordContext, DiscordError, GuildId,
 };
 use serde_json::{json, Value};
 use tokio::{
@@ -511,5 +514,84 @@ async fn a_json_request_keeps_the_configured_content_type() {
     assert_eq!(
         seen.lock().unwrap()[0].header_values("content-type"),
         vec!["application/json; charset=utf-8"]
+    );
+}
+
+// ── members-search: an unindexed guild is waited out, never an empty Ok ────
+
+/// The HTTP client alone, enough for the `GuildOps` REST calls.
+struct HttpContext {
+    http: DiscordHttpClient,
+    events: EventEmitter,
+}
+
+impl DiscordContext for HttpContext {
+    fn http(&self) -> &DiscordHttpClient {
+        &self.http
+    }
+
+    fn events(&self) -> &EventEmitter {
+        &self.events
+    }
+
+    fn gateway(&self) -> Option<&Gateway> {
+        None
+    }
+}
+
+fn http_context(base: &str) -> HttpContext {
+    HttpContext {
+        http: client(base, ResendPolicy::default()),
+        events: EventEmitter::new(),
+    }
+}
+
+const INDEX_NOT_READY: Reply = Reply::Status(
+    202,
+    Vec::new(),
+    r#"{"message":"Index not yet available. Try again later","code":110000,"documents_indexed":0,"retry_after":0.01}"#,
+);
+
+#[tokio::test]
+async fn members_search_waits_out_an_unindexed_guild() {
+    let page = r#"{"guild_id":"1","members":[{"member":{"user":{"id":"10","username":"a","discriminator":"0"},"roles":[],"joined_at":"2021-01-01T00:00:00+00:00"}}],"page_result_count":1,"total_result_count":1}"#;
+    let (base, seen) = serve(vec![INDEX_NOT_READY, Reply::Status(200, Vec::new(), page)]).await;
+    let members = timeout(
+        LIMIT,
+        http_context(&base).get_full_guild_members(&GuildId::new(1), None),
+    )
+    .await
+    .unwrap()
+    .expect("the answer after the 202 is a page");
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].user.as_ref().map(|u| u.id.as_str()), Some("10"));
+    assert_eq!(count(&seen), 2, "one retry after the 202");
+}
+
+#[tokio::test]
+async fn members_search_reports_an_index_that_stays_unavailable() {
+    let (base, seen) = serve(vec![INDEX_NOT_READY]).await;
+    let result = timeout(
+        LIMIT,
+        http_context(&base).get_full_guild_members(&GuildId::new(1), None),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(DiscordError::Other(_))), "{result:?}");
+    assert_eq!(count(&seen), 5, "five attempts per page, then an error");
+
+    let long_wait = r#"{"code":110000,"retry_after":31}"#;
+    let (base, seen) = serve(vec![Reply::Status(202, Vec::new(), long_wait)]).await;
+    let result = timeout(
+        LIMIT,
+        http_context(&base).get_full_guild_members(&GuildId::new(1), None),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(DiscordError::Other(_))), "{result:?}");
+    assert_eq!(
+        count(&seen),
+        1,
+        "a wait over 30 s is reported, not slept through"
     );
 }

@@ -45,8 +45,28 @@ impl Relationship {
         self.relationship_type == RelationshipType::Blocked
     }
 
-    /// Get the user ID for this relationship
+    /// Get the user ID for this relationship.
+    ///
+    /// A relationship's `id` is the other user's id, so this is known even
+    /// when `user` is missing, as in a READY with deduplicated user objects.
     pub fn get_user_id(&self) -> Option<&str> {
-        self.user.as_ref().map(|u| u.id.as_str())
+        Some(
+            self.user
+                .as_ref()
+                .map_or(self.id.as_str(), |u| u.id.as_str()),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_id_falls_back_to_the_relationship_id() {
+        let deduplicated: Relationship =
+            serde_json::from_value(serde_json::json!({ "id": "8", "type": 1, "user_id": "8" }))
+                .expect("relationship parses");
+        assert_eq!(deduplicated.get_user_id(), Some("8"));
     }
 }
