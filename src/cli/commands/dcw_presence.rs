@@ -83,7 +83,9 @@ pub async fn dispatch(ctx: &Ctx, cmd: PresenceCmd) -> Result<()> {
 
             // `token` is `Zeroizing<String>`; `as_str()` exposes a `&str` that
             // `DiscordUser::new`'s `impl Into<String>` bound accepts.
-            let mut user = crate::DiscordUser::new(token.as_str());
+            // IDENTIFY with the requested status, so the account is never
+            // briefly shown online before the presence update.
+            let mut user = crate::DiscordUser::new(token.as_str()).with_status(status);
             user.init()
                 .await
                 .map_err(|e| anyhow!("Gateway connection failed: {}", e))?;

@@ -11,7 +11,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use tokio::sync::RwLock;
 use tracing::{debug, error, warn};
 
-use crate::error::{DiscordError, Result};
+use crate::error::{redact_url_token, DiscordError, Result};
 
 /// Discord REST API version. v9 has been deprecated for several Discord
 /// surfaces (profile, pinned-messages v2, etc.); v10 is the current stable
@@ -183,6 +183,8 @@ pub struct RatelimitInfo {
     pub timeout: std::time::Duration,
     pub limit: u64,
     pub method: reqwest::Method,
+    /// The request path, with a webhook or interaction token replaced by
+    /// `:token`.
     pub path: String,
     pub global: bool,
 }
@@ -282,7 +284,7 @@ impl Ratelimit {
             if secs > 0.0 {
                 tracing::debug!(
                     "Preemptive rate limit hit for {}, waiting {:.3}s",
-                    route_key,
+                    redact_url_token(route_key),
                     secs
                 );
                 if let Some(cb) = &self.callback {
@@ -290,7 +292,7 @@ impl Ratelimit {
                         timeout: std::time::Duration::from_secs_f64(secs),
                         limit,
                         method: method.clone(),
-                        path: endpoint.to_string(),
+                        path: redact_url_token(endpoint),
                         global: false,
                     });
                 }
@@ -805,7 +807,7 @@ impl DiscordHttpClient {
                 "Multipart request attempt {}/{}: POST {}",
                 attempt + 1,
                 DEFAULT_RETRY_COUNT,
-                url
+                redact_url_token(&url)
             );
             match request.send().await {
                 Ok(response) => {
@@ -864,7 +866,7 @@ impl DiscordHttpClient {
                 }
                 // A POST whose outcome is unknown: it may have been posted, so
                 // it is never sent again (`ResendPolicy`).
-                Err(e) => return Err(DiscordError::Http(e)),
+                Err(e) => return Err(e.into()),
             }
         }
         Err(DiscordError::MaxRetriesExceeded)
@@ -897,7 +899,7 @@ impl DiscordHttpClient {
         let mut request = self.client.post(&url).multipart(form);
         request = Self::apply_common_headers(request, &creds, self.fingerprint(), None);
         request = Self::apply_custom_headers(request, &creds, true);
-        debug!("Raw multipart POST: {}", url);
+        debug!("Raw multipart POST: {}", redact_url_token(&url));
         let response = request.send().await?;
         let status = response.status();
         if !self.ratelimiter_disabled {
@@ -986,10 +988,7 @@ impl DiscordHttpClient {
         if text.is_empty() {
             return Ok(None);
         }
-        serde_json::from_str(&text).map(Some).map_err(|e| {
-            error!(error = %e, body = %text, "Failed to parse response");
-            DiscordError::Json(e)
-        })
+        parse_body(&text).map(Some)
     }
 
     /// PUT variant of [`request_optional`] for the common `add_guild_member`
@@ -1178,7 +1177,7 @@ impl DiscordHttpClient {
                 attempt + 1,
                 DEFAULT_RETRY_COUNT,
                 method,
-                url
+                redact_url_token(&url)
             );
 
             let result = request.send().await;
@@ -1266,7 +1265,7 @@ impl DiscordHttpClient {
                                 timeout: Duration::from_secs_f64(wait_time),
                                 limit,
                                 method: method.clone(),
-                                path: endpoint.to_string(),
+                                path: redact_url_token(endpoint),
                                 global: info.global,
                             });
                         }
@@ -1286,7 +1285,7 @@ impl DiscordHttpClient {
                     let error_body = match response.text().await {
                         Ok(text) => text,
                         Err(e) => {
-                            return Err(DiscordError::Http(e));
+                            return Err(e.into());
                         }
                     };
 
@@ -1296,7 +1295,7 @@ impl DiscordHttpClient {
                     warn!(
                         discord.status = status.as_u16(),
                         discord.method = %method,
-                        discord.url = %url,
+                        discord.url = %redact_url_token(&url),
                         discord.body_len = error_body.len(),
                         discord.body = %error_body.chars().take(500).collect::<String>(),
                         "Discord API non-success response"
@@ -1372,6 +1371,8 @@ impl DiscordHttpClient {
                     });
                 }
                 Err(e) => {
+                    // Converted first: the raw error's Display holds the URL.
+                    let e = DiscordError::from(e);
                     error!(error = %e, "Request error");
                     if attempt < DEFAULT_RETRY_COUNT - 1
                         && self.resend.resends_after_unknown_outcome(&method)
@@ -1379,7 +1380,7 @@ impl DiscordHttpClient {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
-                    return Err(DiscordError::Http(e));
+                    return Err(e);
                 }
             }
         }
@@ -1672,6 +1673,23 @@ mod tests {
                 !has_dot_segment(endpoint),
                 "{endpoint:?} has no dot segment and must be allowed"
             );
+        }
+    }
+
+    #[test]
+    fn a_route_key_is_logged_without_its_token() {
+        for endpoint in [
+            "webhooks/1/SECRET?wait=true",
+            "webhooks/1/SECRET/messages/2",
+            "interactions/3/SECRET/callback",
+        ] {
+            let key = Ratelimit::get_route_key(&Method::POST, endpoint);
+            assert!(
+                key.contains("SECRET"),
+                "the bucket key holds the token: {key}"
+            );
+            let logged = redact_url_token(&key);
+            assert!(!logged.contains("SECRET"), "{key} is logged as {logged}");
         }
     }
 

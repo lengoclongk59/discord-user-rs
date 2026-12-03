@@ -102,11 +102,15 @@ impl<T: DiscordContext + Send + Sync> StatusOps for T {}
 pub trait StatusOps: DiscordContext {
     /// Set the user's online status (online, idle, dnd, or invisible).
     ///
-    /// Sends a gateway Presence Update (op 3) with no activity.
+    /// Sends a gateway Presence Update (op 3) with no activity, at once or as
+    /// soon as the connection is live. The gateway keeps the presence, so a
+    /// reconnect does not reset it; see
+    /// [`Gateway::update_presence`](crate::gateway::Gateway::update_presence).
     ///
     /// # Errors
-    /// Returns [`DiscordError::NotInitialized`] if the gateway is not
-    /// connected. Returns [`DiscordError::WebSocket`] on send failure.
+    /// Returns [`DiscordError::NotInitialized`] if the gateway was never
+    /// connected or was disconnected. Returns [`DiscordError::WebSocket`] on
+    /// send failure.
     async fn set_status(&self, status: UserStatus) -> Result<()> {
         if let Some(gateway) = self.gateway() {
             gateway.send_presence(status).await
@@ -152,19 +156,16 @@ pub trait StatusOps: DiscordContext {
             }
         }
 
-        let ws_payload = json!({
-            "op": 3,
-            "d": {
-                "status": status.as_str(),
-                "since": 0,
-                "activities": activities,
-                "afk": false
-            }
+        let presence = json!({
+            "status": status.as_str(),
+            "since": 0,
+            "activities": activities,
+            "afk": false
         });
 
         // Send via WebSocket
         if let Some(gateway) = self.gateway() {
-            gateway.send_raw(ws_payload).await?;
+            gateway.update_presence(presence).await?;
         }
 
         // Build protobuf settings for persistence
@@ -276,18 +277,15 @@ pub trait StatusOps: DiscordContext {
             activities.push(activity);
         }
 
-        let ws_payload = json!({
-            "op": 3,
-            "d": {
-                "status": status.as_str(),
-                "since": 0,
-                "activities": activities,
-                "afk": false
-            }
+        let presence = json!({
+            "status": status.as_str(),
+            "since": 0,
+            "activities": activities,
+            "afk": false
         });
 
         if let Some(gateway) = self.gateway() {
-            gateway.send_raw(ws_payload).await?;
+            gateway.update_presence(presence).await?;
         } else {
             return Err(DiscordError::NotInitialized);
         }
@@ -306,18 +304,15 @@ pub trait StatusOps: DiscordContext {
     /// user.set_activity(ActivityData::playing("Chess"), UserStatus::Online).await?;
     /// ```
     async fn set_activity(&self, activity: ActivityData, status: UserStatus) -> Result<()> {
-        let ws_payload = json!({
-            "op": 3,
-            "d": {
-                "status": status.as_str(),
-                "since": 0,
-                "activities": [activity.to_json()],
-                "afk": false
-            }
+        let presence = json!({
+            "status": status.as_str(),
+            "since": 0,
+            "activities": [activity.to_json()],
+            "afk": false
         });
 
         if let Some(gateway) = self.gateway() {
-            gateway.send_raw(ws_payload).await?;
+            gateway.update_presence(presence).await?;
         } else {
             return Err(DiscordError::NotInitialized);
         }
@@ -331,18 +326,15 @@ pub trait StatusOps: DiscordContext {
     /// Returns [`DiscordError::NotInitialized`] if the gateway is not
     /// connected.
     async fn clear_activity(&self, status: UserStatus) -> Result<()> {
-        let ws_payload = json!({
-            "op": 3,
-            "d": {
-                "status": status.as_str(),
-                "since": 0,
-                "activities": [],
-                "afk": false
-            }
+        let presence = json!({
+            "status": status.as_str(),
+            "since": 0,
+            "activities": [],
+            "afk": false
         });
 
         if let Some(gateway) = self.gateway() {
-            gateway.send_raw(ws_payload).await?;
+            gateway.update_presence(presence).await?;
         } else {
             return Err(DiscordError::NotInitialized);
         }

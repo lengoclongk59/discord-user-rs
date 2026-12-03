@@ -25,6 +25,15 @@ messages, and a rotated token meant a new client and lost rate-limit state.
 - `auth --save` replaces a `DISCORD_TOKEN` line behind a UTF-8 BOM or an
   `export ` prefix. It used to append a second line, and the old token kept
   winning because dotenvy keeps the first definition.
+- `dc tail` on a channel with an archive stores every message since the last
+  sync before it stores live ones, and prints the last `-n` of them. It used
+  to fetch only `-n` (default 20) after the cursor and then store live
+  messages, which moved the cursor `dc sync` resumes from past everything in
+  between, so those messages were never archived. It also waits for READY
+  before the snapshot, so a message posted while the gateway connects is
+  not missed by both.
+- `dc presence set` IDENTIFYs with the requested status, so the account is no
+  longer shown online for a moment before the update.
 
 ### Changed — library: when a REST request is sent again
 
@@ -124,6 +133,25 @@ expected the bot shapes.
   did) and uses SIMD on a stock build; integers beyond `u64` read as floats,
   as with serde_json, instead of dropping the frame.
 - The unused `secrecy` dependency of the `cli` feature is gone.
+- Webhook and interaction tokens no longer reach logs or errors. Every
+  non-2xx response logged its full URL at `warn`, a transport failure logged
+  the raw `reqwest::Error` at `error`, and `DiscordError::Http`'s `Debug` and
+  `source()` kept that error with its URL, so a failed webhook call printed
+  the token (the CLI's default filter shows `warn`). URLs and route keys are
+  now logged, and kept in `DiscordError::Http` and `RatelimitInfo::path`,
+  with the token replaced by `:token`.
+- `request_optional` logs a body that does not parse by its length, not its
+  text, as the other request paths already did.
+- The presence is kept across reconnects. `set_status`, `set_activity`,
+  `set_custom_status`, `clear_activity` and `Gateway::send_presence` used to
+  write op 3 straight to the socket: one sent before IDENTIFY made Discord
+  close it (4003), one sent while reconnecting was dropped with `Ok`, and a
+  new session went back to the configured status with no activity. The
+  gateway now records the presence, every IDENTIFY carries it, and it is
+  sent once the connection is live, again after a RESUME.
+  `Gateway::update_presence` sets any op-3 presence the same way; it returns
+  `NotInitialized` once the gateway has stopped and `InvalidRequest` for a
+  value that is not a presence object.
 - `TypedEvent::from_raw` logs a warning when a known event's payload does not
   parse. It still returns `TypedEvent::Unknown` with the payload, but the
   failure used to be silent, so a shape change dropped that event type with

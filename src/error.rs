@@ -5,25 +5,28 @@ use thiserror::Error;
 /// Result type alias for discord operations
 pub type Result<T> = std::result::Result<T, DiscordError>;
 
-/// Redact the URL path from a `reqwest::Error`'s Display output.
+/// `url`, a full URL or a route path, with the token after `webhooks/{id}/`
+/// or `interactions/{id}/` replaced by `:token`.
 ///
-/// `reqwest::Error::Display` embeds the full request URL by default. Several
-/// Discord routes (`ExecuteWebhook`, `EditWebhookWithToken`,
-/// `DeleteWebhookWithToken`, interaction callbacks) include a webhook token
-/// inside the URL path — leaking that token via stderr / log files would
-/// expose a credential that lets anyone post as the webhook. We rewrite the
-/// URL down to its origin (`scheme://host`) before display.
-fn redact_reqwest_err(e: &reqwest::Error) -> String {
-    let mut s = e.to_string();
-    if let Some(url) = e.url() {
-        let raw = url.as_str();
-        let host = url.host_str().unwrap_or("");
-        let origin = format!("{}://{}", url.scheme(), host);
-        if !raw.is_empty() && raw != origin {
-            s = s.replace(raw, &origin);
+/// Webhook and interaction tokens are credentials that sit in the URL path
+/// (`ExecuteWebhook`, the `*WithToken` routes, interaction callbacks and
+/// follow-ups): anyone holding one can post as the webhook. A URL or route
+/// key goes through this before it is logged or kept in an error.
+pub(crate) fn redact_url_token(url: &str) -> String {
+    let segments: Vec<&str> = url.split('/').collect();
+    let mut redacted: Vec<String> = Vec::with_capacity(segments.len());
+    for (i, segment) in segments.iter().enumerate() {
+        let is_token =
+            i >= 2 && matches!(segments[i - 2], "webhooks" | "interactions") && !segment.is_empty();
+        if is_token {
+            // Keep a query or fragment that rides on the token segment.
+            let tail = segment.find(['?', '#']).map_or("", |at| &segment[at..]);
+            redacted.push(format!(":token{tail}"));
+        } else {
+            redacted.push((*segment).to_string());
         }
     }
-    s
+    redacted.join("/")
 }
 
 /// Errors that can occur during Discord operations
@@ -33,10 +36,14 @@ pub enum DiscordError {
     #[error("WebSocket error: {0}")]
     WebSocket(Box<tokio_tungstenite::tungstenite::Error>),
 
-    /// HTTP request error. Display redacts URL paths to avoid leaking webhook
-    /// tokens (which Discord embeds in `ExecuteWebhook` / `*WithToken` routes).
-    #[error("HTTP error: {}", redact_reqwest_err(.0))]
-    Http(#[from] reqwest::Error),
+    /// HTTP request error.
+    ///
+    /// Built through `From<reqwest::Error>`, which replaces a webhook or
+    /// interaction token in the error's URL with `:token`, so `Display`,
+    /// `Debug` and the `source()` chain cannot show it. A value built
+    /// directly keeps whatever URL its error has.
+    #[error("HTTP error: {0}")]
+    Http(#[source] reqwest::Error),
 
     /// JSON serialization/deserialization error
     #[error("JSON error: {0}")]
@@ -226,6 +233,18 @@ impl From<ModelError> for DiscordError {
     }
 }
 
+impl From<reqwest::Error> for DiscordError {
+    fn from(error: reqwest::Error) -> Self {
+        let redacted = error.url().map(|url| redact_url_token(url.as_str()));
+        let error = match redacted.map(|url| reqwest::Url::parse(&url)) {
+            Some(Ok(url)) => error.with_url(url),
+            Some(Err(_)) => error.without_url(),
+            None => error,
+        };
+        DiscordError::Http(error)
+    }
+}
+
 impl DiscordError {
     /// Check if the error is retryable.
     ///
@@ -328,5 +347,50 @@ where
             context: f().to_string(),
             source: Box::new(e.into()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_and_interaction_tokens_are_redacted() {
+        let cases = [
+            (
+                "https://discord.com/api/v10/webhooks/1/SECRET",
+                "https://discord.com/api/v10/webhooks/1/:token",
+            ),
+            (
+                "webhooks/1/SECRET/messages/@original",
+                "webhooks/1/:token/messages/@original",
+            ),
+            (
+                "webhooks/1/SECRET/slack?wait=true",
+                "webhooks/1/:token/slack?wait=true",
+            ),
+            ("webhooks/1/SECRET?wait=true", "webhooks/1/:token?wait=true"),
+            (
+                "interactions/2/SECRET/callback",
+                "interactions/2/:token/callback",
+            ),
+            ("POST/webhooks/1/SECRET", "POST/webhooks/1/:token"),
+        ];
+        for (url, want) in cases {
+            assert_eq!(redact_url_token(url), want, "redacting {url:?}");
+        }
+    }
+
+    #[test]
+    fn urls_without_a_token_are_unchanged() {
+        for url in [
+            "https://discord.com/api/v10/webhooks/1",
+            "guilds/1/webhooks",
+            "channels/1/webhooks",
+            "channels/1/messages?limit=50",
+            "users/@me",
+        ] {
+            assert_eq!(redact_url_token(url), url);
+        }
     }
 }

@@ -219,6 +219,21 @@ fn with_sink(slot: &Mutex<EventSlot>, f: impl FnOnce(&mut EventSink)) {
     }
 }
 
+/// The presence the caller last asked for. Every IDENTIFY carries it, and a
+/// connection that goes live sends it if it has not reached Discord yet.
+#[derive(Debug, Default)]
+struct PresenceSlot {
+    /// The op-3 `d` object.
+    presence: Option<Value>,
+    /// `presence` has not reached Discord on the current session.
+    unsent: bool,
+}
+
+fn lock_presence(slot: &Mutex<PresenceSlot>) -> std::sync::MutexGuard<'_, PresenceSlot> {
+    // Nothing panics while holding the lock: it only assigns and clones.
+    slot.lock().expect("the presence lock is never poisoned")
+}
+
 async fn send_text(writer: &Arc<RwLock<Option<WsWriter>>>, text: String) -> Result<()> {
     if let Some(ref mut w) = *writer.write().await {
         w.send(WsMessage::Text(text.into())).await?;
@@ -255,6 +270,7 @@ pub struct Gateway {
     event_sender: broadcast::Sender<DispatchEvent>,
     shared: Arc<Mutex<Shared>>,
     events: Arc<Mutex<EventSlot>>,
+    presence: Arc<Mutex<PresenceSlot>>,
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
 
@@ -303,6 +319,7 @@ impl Gateway {
                 event_sender,
                 shared: Arc::new(Mutex::new(Shared::default())),
                 events: Arc::new(Mutex::new(EventSlot::default())),
+                presence: Arc::new(Mutex::new(PresenceSlot::default())),
                 shutdown_tx: None,
             },
             event_receiver,
@@ -468,6 +485,7 @@ impl Gateway {
             event_sender: self.event_sender.clone(),
             shared: Arc::clone(&self.shared),
             events: Arc::clone(&self.events),
+            presence: Arc::clone(&self.presence),
         };
         tokio::spawn(supervisor.run(reader, shutdown_rx));
 
@@ -560,22 +578,80 @@ impl Gateway {
         Ok(())
     }
 
-    /// Send a presence update (status change)
+    /// Set the status with no activity. See [`Self::update_presence`].
     pub async fn send_presence(&self, status: UserStatus) -> Result<()> {
-        let presence = json!({
-            "op": 3,
-            "d": {
-                "status": status.as_str(),
-                "since": 0,
-                "activities": [],
-                "afk": false
-            }
-        });
+        self.update_presence(json!({
+            "status": status.as_str(),
+            "since": 0,
+            "activities": [],
+            "afk": false
+        }))
+        .await
+    }
 
-        if let Some(ref mut w) = *self.writer.write().await {
-            w.send(WsMessage::Text(presence.to_string().into())).await?;
+    /// Set the presence: the op-3 `d` object (`status`, `since`, `activities`,
+    /// `afk`).
+    ///
+    /// The gateway keeps it until the next call. Every IDENTIFY carries it,
+    /// replacing any presence a custom [`GatewayHooks::identify`] puts there,
+    /// so a reconnect that starts a new session does not fall back to the
+    /// configured status. While the connection is live it is sent at once;
+    /// otherwise it goes out as soon as the connection is live again, since
+    /// an op 3 sent before IDENTIFY makes Discord close the socket (4003).
+    ///
+    /// # Errors
+    /// [`DiscordError::NotInitialized`](crate::DiscordError::NotInitialized)
+    /// before [`Self::connect`], after [`Self::disconnect`] or once the
+    /// connection stopped for good;
+    /// [`DiscordError::InvalidRequest`](crate::DiscordError::InvalidRequest)
+    /// when `presence` is not an object with a string `status` (or is a whole
+    /// op-3 frame);
+    /// [`DiscordError::WebSocket`](crate::DiscordError::WebSocket) when
+    /// sending fails.
+    pub async fn update_presence(&self, presence: Value) -> Result<()> {
+        // A supervisor that stopped (shutdown or a fatal close) dropped the
+        // receiving end, so nothing would ever send the presence.
+        if self.shutdown_tx.as_ref().is_none_or(|tx| tx.is_closed()) {
+            return Err(crate::error::DiscordError::NotInitialized);
         }
-
+        // Every IDENTIFY carries it, so a malformed one would fail them all.
+        if !presence["status"].is_string() || presence.get("op").is_some() {
+            return Err(crate::error::DiscordError::InvalidRequest(
+                "a presence is the op-3 `d` object, with a string `status`".to_string(),
+            ));
+        }
+        {
+            let mut slot = lock_presence(&self.presence);
+            slot.presence = Some(presence);
+            slot.unsent = true;
+        }
+        // The writer lock orders this with the supervisor's flush, so the
+        // presence sent last is the newest one.
+        let mut writer = self.writer.write().await;
+        // Read after recording it: the supervisor publishes the live stage
+        // before it flushes, so one of the two sends it.
+        if self.shared().stage != ConnectionStage::Connected {
+            return Ok(());
+        }
+        let Some(w) = writer.as_mut() else {
+            return Ok(());
+        };
+        let newest = {
+            let slot = lock_presence(&self.presence);
+            if !slot.unsent {
+                return Ok(());
+            }
+            slot.presence.clone()
+        };
+        let Some(newest) = newest else {
+            return Ok(());
+        };
+        let frame = json!({ "op": 3, "d": newest });
+        w.send(WsMessage::Text(frame.to_string().into())).await?;
+        let mut slot = lock_presence(&self.presence);
+        if slot.presence.as_ref() == frame.get("d") {
+            slot.unsent = false;
+        }
         Ok(())
     }
 
@@ -738,6 +814,7 @@ struct Supervisor {
     event_sender: broadcast::Sender<DispatchEvent>,
     shared: Arc<Mutex<Shared>>,
     events: Arc<Mutex<EventSlot>>,
+    presence: Arc<Mutex<PresenceSlot>>,
 }
 
 impl Supervisor {
@@ -795,6 +872,12 @@ impl Supervisor {
 
             // ── 2. Read until the connection ends ──
             let outcome = self.read_connection(&mut reader, &mut shutdown_rx).await;
+            // A presence written to this socket may have died with it, and a
+            // RESUME carries none: send it again once the next one is live.
+            {
+                let mut slot = lock_presence(&self.presence);
+                slot.unsent = slot.presence.is_some();
+            }
 
             // ── 3. Decide what to do next ──
             let cause = match outcome {
@@ -958,7 +1041,8 @@ impl Supervisor {
                     }
                 }
                 Action::Identify => {
-                    let d = self.hooks.identify(self.core.token(), &self.identify).await;
+                    let mut d = self.hooks.identify(self.core.token(), &self.identify).await;
+                    self.carry_presence(&mut d);
                     self.core.identified(&d);
                     match send_text(&self.writer, json!({ "op": 2, "d": d }).to_string()).await {
                         Ok(()) => info!("Sent identify payload"),
@@ -984,7 +1068,49 @@ impl Supervisor {
             }
         }
         self.publish();
+        self.flush_presence().await;
         None
+    }
+
+    /// Put the caller's presence, if any, into the IDENTIFY payload `d`.
+    fn carry_presence(&self, d: &mut Value) {
+        let mut slot = lock_presence(&self.presence);
+        if let (Some(presence), Some(fields)) = (slot.presence.clone(), d.as_object_mut()) {
+            fields.insert("presence".to_string(), presence);
+            slot.unsent = false;
+        }
+    }
+
+    /// Send the caller's presence once the connection is live, if it has not
+    /// reached Discord on this session (set while the socket was down, or
+    /// after IDENTIFY went out).
+    async fn flush_presence(&self) {
+        if self.core.stage() != ConnectionStage::Connected || !lock_presence(&self.presence).unsent
+        {
+            return;
+        }
+        // Writer first, then the slot: see `Gateway::update_presence`.
+        let mut writer = self.writer.write().await;
+        let Some(w) = writer.as_mut() else {
+            return;
+        };
+        let unsent = {
+            let mut slot = lock_presence(&self.presence);
+            if slot.unsent {
+                slot.unsent = false;
+                slot.presence.clone()
+            } else {
+                None
+            }
+        };
+        let Some(presence) = unsent else {
+            return;
+        };
+        let frame = json!({ "op": 3, "d": presence }).to_string();
+        if let Err(e) = w.send(WsMessage::Text(frame.into())).await {
+            error!(error = %e, "Failed to send the presence update");
+            lock_presence(&self.presence).unsent = true;
+        }
     }
 
     /// The wait before the next connect, from the caller's pacing hook.

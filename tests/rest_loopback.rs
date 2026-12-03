@@ -595,3 +595,110 @@ async fn members_search_reports_an_index_that_stays_unavailable() {
         "a wait over 30 s is reported, not slept through"
     );
 }
+
+// ── Webhook tokens stay out of errors and logs ─────────────────────────────
+
+const WEBHOOK_TOKEN: &str = "SECRET-WEBHOOK-TOKEN";
+
+/// Collects what a test's subscriber writes.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Executes a webhook against a server that fails it with `reply`, capturing
+/// the crate's own logs down to `debug`. Returns the error and the logs.
+async fn failed_webhook_call(reply: Reply) -> (DiscordError, String) {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("discord_user=debug"))
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // The test runtime is single-threaded, so a thread default sees every event.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (base, _seen) = serve(vec![reply]).await;
+    let http = client(&base, ResendPolicy::default());
+    let result = timeout(
+        LIMIT,
+        http.post::<Value, _>(
+            Route::ExecuteWebhook {
+                webhook_id: 1,
+                token: WEBHOOK_TOKEN,
+            },
+            json!({ "content": "hi" }),
+        ),
+    )
+    .await
+    .unwrap();
+    let error = result.expect_err("the server fails the call");
+    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    (error, text)
+}
+
+/// `Display` and `Debug` of `error` and of every error in its `source()` chain.
+fn error_chain(error: &DiscordError) -> String {
+    let mut text = format!("{error} {error:?}");
+    let mut source = std::error::Error::source(error);
+    while let Some(inner) = source {
+        text.push_str(&format!(" {inner} {inner:?}"));
+        source = inner.source();
+    }
+    text
+}
+
+#[tokio::test]
+async fn a_dropped_webhook_call_keeps_its_token_out_of_the_error_and_logs() {
+    let (error, logs) = failed_webhook_call(Reply::Hangup).await;
+    assert!(matches!(error, DiscordError::Http(_)), "{error:?}");
+    let chain = error_chain(&error);
+    assert!(
+        !chain.contains(WEBHOOK_TOKEN),
+        "the error chain shows the token: {chain}"
+    );
+    assert!(
+        chain.contains("webhooks/1/:token"),
+        "the redacted route stays for debugging: {chain}"
+    );
+    assert!(
+        logs.contains("Request error"),
+        "the failure is logged: {logs}"
+    );
+    assert!(
+        !logs.contains(WEBHOOK_TOKEN),
+        "the logs show the token: {logs}"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_webhook_call_keeps_its_token_out_of_the_logs() {
+    let unknown_webhook = Reply::Status(
+        404,
+        Vec::new(),
+        r#"{"message":"Unknown Webhook","code":10015}"#,
+    );
+    let (error, logs) = failed_webhook_call(unknown_webhook).await;
+    assert!(
+        !error_chain(&error).contains(WEBHOOK_TOKEN),
+        "the error shows the token: {error:?}"
+    );
+    assert!(
+        logs.contains("webhooks/1/:token"),
+        "the warning names the redacted route: {logs}"
+    );
+    assert!(
+        !logs.contains(WEBHOOK_TOKEN),
+        "the logs show the token: {logs}"
+    );
+}

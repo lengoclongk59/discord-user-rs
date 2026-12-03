@@ -78,7 +78,7 @@ ID arguments are raw snowflakes for write commands. Read commands that take `<gu
 | `dc sync <channel> [-n N=5000]` | Incremental sync — only new messages since last |
 | `dc sync-all [-n N=200]` | Discover every guild+text channel and sync each |
 | `dc history <channel> [-n N=1000]` | Backfill older messages |
-| `dc tail <channel> [-n N=20] [--once]` | Live-stream via Gateway WebSocket (`--once` = snapshot then exit) |
+| `dc tail <channel> [-n N=20] [--once]` | Live-stream via Gateway WebSocket (`--once` = snapshot then exit). With an archive for the channel it first stores everything since the last sync and prints the last N |
 | `dc search <guild> [keyword] [-c CHAN] [--author ID] [--mentions ID] [--has link\|embed\|file\|image\|video\|sound] [--pinned] [--before ID] [--after ID] [-n N=25]` | Remote search via Discord's API; keyword optional when another filter is given |
 | `dc members <guild> [-n N=50]` | List members |
 | `dc info <guild>` | Guild details |

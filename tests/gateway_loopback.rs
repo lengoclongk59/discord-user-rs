@@ -787,3 +787,136 @@ async fn bounded_stream_counts_drops_and_never_stalls_the_reader() {
 
     gw.disconnect().await;
 }
+
+// ── Presence survives the connection's lifecycle ────────────────────────────
+
+fn presence(status: &str) -> Value {
+    json!({ "status": status, "since": 0, "activities": [], "afk": false })
+}
+
+#[tokio::test]
+async fn a_presence_set_before_identify_rides_in_identify_not_in_op_3() {
+    let server = Server::bind().await;
+    let (mut gw, _rx, mut conn) = start(&server).await;
+
+    gw.update_presence(presence("invisible")).await.unwrap();
+    conn.hello(QUIET_INTERVAL_MS).await;
+    // recv_op fails on any frame other than a heartbeat before IDENTIFY, so
+    // an early op 3 (which Discord answers with close 4003) fails the test.
+    let identify = conn.recv_op(2).await;
+    assert_eq!(identify["d"]["presence"]["status"], "invisible");
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_presence_set_during_identify_goes_out_once_ready() {
+    let server = Server::bind().await;
+    let (mut gw, _rx, mut conn) = start(&server).await;
+
+    conn.hello(QUIET_INTERVAL_MS).await;
+    let identify = conn.recv_op(2).await;
+    assert_eq!(identify["d"]["presence"]["status"], "online");
+    gw.update_presence(presence("dnd")).await.unwrap();
+    conn.ready("sess-1", "ws://127.0.0.1:9").await;
+    let update = conn.recv_op(3).await;
+    assert_eq!(update["d"]["status"], "dnd");
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_new_session_keeps_the_presence_set_on_the_old_one() {
+    let server = Server::bind().await;
+    let (mut gw, _rx, mut conn) = start(&server).await;
+    conn.identify_and_ready("sess-1", "ws://127.0.0.1:9").await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    gw.update_presence(presence("idle")).await.unwrap();
+    let live = conn.recv_op(3).await;
+    assert_eq!(
+        live["d"]["status"], "idle",
+        "a live connection sends at once"
+    );
+
+    conn.close(4009).await;
+    let mut conn = server
+        .accept_within(Duration::from_secs(8))
+        .await
+        .expect("no re-IDENTIFY");
+    conn.hello(QUIET_INTERVAL_MS).await;
+    let identify = conn.recv_op(2).await;
+    assert_eq!(
+        identify["d"]["presence"]["status"], "idle",
+        "the new session must not fall back to the configured status"
+    );
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_presence_needs_a_connected_gateway() {
+    let server = Server::bind().await;
+    let (gw, _rx) = gateway(&server.url);
+    let result = gw.update_presence(presence("idle")).await;
+    assert!(
+        matches!(result, Err(DiscordError::NotInitialized)),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_session_sends_the_presence_again() {
+    let server = Server::bind().await;
+    let resume_server = Server::bind().await;
+    let (mut gw, _rx, mut conn) = start(&server).await;
+    conn.identify_and_ready("sess-1", &resume_server.bare_url())
+        .await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+    gw.update_presence(presence("idle")).await.unwrap();
+    conn.recv_op(3).await;
+
+    // The connection may have died before Discord read that op 3, and a
+    // RESUME carries no presence.
+    conn.send(json!({ "op": 7, "d": null })).await;
+    let mut conn = resume_server.accept().await;
+    conn.hello(QUIET_INTERVAL_MS).await;
+    conn.recv_op(6).await;
+    conn.dispatch("RESUMED", 2, json!({})).await;
+    let again = conn.recv_op(3).await;
+    assert_eq!(again["d"]["status"], "idle");
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_stopped_gateway_refuses_a_presence() {
+    let server = Server::bind().await;
+    let (mut gw, _rx, mut conn) = start(&server).await;
+    conn.hello(QUIET_INTERVAL_MS).await;
+    conn.recv_op(2).await;
+
+    assert!(
+        matches!(
+            gw.update_presence(json!({ "op": 3, "d": presence("idle") }))
+                .await,
+            Err(DiscordError::InvalidRequest(_))
+        ),
+        "a whole op-3 frame is not a presence"
+    );
+
+    conn.close(4004).await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match gw.update_presence(presence("idle")).await {
+            Err(DiscordError::NotInitialized) => break,
+            other => assert!(
+                Instant::now() < deadline,
+                "a stopped supervisor never sends it, got {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    gw.disconnect().await;
+}

@@ -1,28 +1,36 @@
 //! `discord dc tail <CHANNEL>` — stream messages in real time via the
 //! Gateway, persisting MESSAGE_CREATE/UPDATE/DELETE into the local archive.
 //!
-//! Snapshot policy: the initial REST fetch starts from `last_msg_id` so a
-//! restart no longer re-prints (and re-stores) the same `--limit` window.
-//! When the DB is empty we fall back to the most recent `--limit`.
+//! Snapshot policy: with an archive for the channel, the initial REST fetch
+//! pages forward from `last_msg_id` until it reaches the present, storing as
+//! it goes, and prints the last `--limit` messages. When the DB is empty it
+//! stores the most recent `--limit`. Live events are stored only once the
+//! snapshot is complete: they are newer, and `dc sync` resumes after the
+//! newest stored id, so storing one early would skip what the snapshot had
+//! not fetched yet.
 //!
 //! Persistence is funnelled through a single mpsc channel into a dedicated
 //! writer task that owns the SQLite `Db` handle. This replaces an earlier
 //! `Arc<tokio::sync::Mutex<Db>>` that held the lock across awaits and
 //! serialized live events one row at a time behind every snapshot insert.
 
+use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use chrono::DateTime;
 use colored::Colorize;
 use tokio::sync::mpsc;
 
-use crate::cli::api::Api;
+use crate::cli::api::{Api, FetchedPage};
 use crate::cli::commands::Ctx;
 use crate::cli::config;
 use crate::cli::db::Db;
 use crate::cli::output;
 use crate::cli::types::{ChannelContext, StoredMessage};
+use crate::ConnectionStage;
 
 enum DbOp {
     Insert(Vec<StoredMessage>),
@@ -61,41 +69,9 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
         db.last_msg_id(channel)?
     };
 
-    // All persistence flows through this channel into a single writer task.
+    // All persistence flows through this channel into a single writer task,
+    // which starts once the snapshot is stored; live events queue until then.
     let (db_tx, mut db_rx) = mpsc::unbounded_channel::<DbOp>();
-    let db_path = ctx.db_path.clone();
-    let writer_handle = tokio::spawn(async move {
-        let mut db = match Db::open(&db_path) {
-            Ok(d) => d,
-            Err(e) => {
-                output::err(&format!("DB writer init failed: {}", e));
-                return;
-            }
-        };
-        while let Some(op) = db_rx.recv().await {
-            match op {
-                DbOp::Insert(msgs) => {
-                    if let Err(e) = db.insert_batch(&msgs) {
-                        output::err(&format!("persist insert failed: {}", e));
-                    }
-                }
-                DbOp::Edit {
-                    msg_id,
-                    content,
-                    edited_at,
-                } => {
-                    if let Err(e) = db.apply_edit(&msg_id, Some(&content), edited_at.as_deref()) {
-                        output::err(&format!("persist edit failed: {}", e));
-                    }
-                }
-                DbOp::Delete(msg_id) => {
-                    if let Err(e) = db.apply_delete(&msg_id) {
-                        output::err(&format!("persist delete failed: {}", e));
-                    }
-                }
-            }
-        }
-    });
 
     output::dim(&format!(
         "Connecting to Gateway for channel {}... press Ctrl+C to stop",
@@ -212,30 +188,63 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
     user.init()
         .await
         .map_err(|e| anyhow!("Gateway connection failed: {}", e))?;
+    wait_until_live(&user).await?;
 
     let snapshot_label = if last.is_some() {
         "since last sync"
     } else {
         "recent"
     };
-    let initial = api
-        .fetch_messages_page(channel, last.as_deref(), None, limit, &meta)
-        .await?;
-    if !initial.messages.is_empty() {
-        output::dim(&format!(
-            "--- {} ({} messages) ---",
-            snapshot_label,
-            initial.messages.len()
-        ));
-        for m in &initial.messages {
+    // An error here returns before the writer starts, so no live event is
+    // stored past a gap.
+    let (fetched, shown) =
+        store_snapshot(&api, &ctx.db_path, channel, last.as_deref(), limit, &meta).await?;
+    if !shown.is_empty() {
+        let counts = if shown.len() < fetched {
+            format!("{} messages, showing the last {}", fetched, shown.len())
+        } else {
+            format!("{} messages", fetched)
+        };
+        output::dim(&format!("--- {} ({}) ---", snapshot_label, counts));
+        for m in &shown {
             println!("{}", output::format_message(m));
         }
-        // Hand the snapshot to the writer as a single batched insert. The
-        // channel preserves order, and the table's ON CONFLICT clause makes
-        // any overlap with already-arrived live events a no-op.
-        let _ = db_tx.send(DbOp::Insert(initial.messages));
         output::dim("--- live stream ---");
     }
+
+    let db_path = ctx.db_path.clone();
+    let writer_handle = tokio::spawn(async move {
+        let mut db = match Db::open(&db_path) {
+            Ok(d) => d,
+            Err(e) => {
+                output::err(&format!("DB writer init failed: {}", e));
+                return;
+            }
+        };
+        while let Some(op) = db_rx.recv().await {
+            match op {
+                DbOp::Insert(msgs) => {
+                    if let Err(e) = db.insert_batch(&msgs) {
+                        output::err(&format!("persist insert failed: {}", e));
+                    }
+                }
+                DbOp::Edit {
+                    msg_id,
+                    content,
+                    edited_at,
+                } => {
+                    if let Err(e) = db.apply_edit(&msg_id, Some(&content), edited_at.as_deref()) {
+                        output::err(&format!("persist edit failed: {}", e));
+                    }
+                }
+                DbOp::Delete(msg_id) => {
+                    if let Err(e) = db.apply_delete(&msg_id) {
+                        output::err(&format!("persist delete failed: {}", e));
+                    }
+                }
+            }
+        }
+    });
 
     output::dim("Connected. Streaming messages, edits, and deletes...");
 
@@ -256,4 +265,194 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
 
     output::dim("Stopped.");
     Ok(())
+}
+
+/// How long `dc tail` waits for READY before giving up.
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Waits for READY. The snapshot must start after the live stream does: a
+/// message posted in between would reach neither, and the first live message
+/// stored would move the sync cursor past it.
+async fn wait_until_live(user: &crate::DiscordUser) -> Result<()> {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    while user.connection_stage().await != ConnectionStage::Connected {
+        if Instant::now() >= deadline {
+            return Err(anyhow!(
+                "the Gateway was not ready within {}s",
+                READY_TIMEOUT.as_secs()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+/// Messages fetched per catch-up round, stored before the next round starts.
+const CATCH_UP_CHUNK: u32 = 1000;
+
+/// Stores the snapshot and returns how many messages it fetched and the
+/// newest `limit` of them, oldest first, to print.
+///
+/// Resuming from `last`, it catches up to the present (see [`catch_up`]).
+/// With no archive it stores the newest `limit`.
+async fn store_snapshot(
+    api: &Api,
+    db_path: &Path,
+    channel: &str,
+    last: Option<&str>,
+    limit: u32,
+    meta: &ChannelContext,
+) -> Result<(usize, Vec<StoredMessage>)> {
+    let mut db = Db::open(db_path)?;
+    let Some(last) = last else {
+        let page = api
+            .fetch_messages_page(channel, None, None, limit, meta)
+            .await?;
+        db.insert_batch(&page.messages)?;
+        return Ok((page.messages.len(), page.messages));
+    };
+    catch_up(
+        last,
+        limit,
+        move |cursor| async move {
+            api.fetch_messages_page(channel, Some(&cursor), None, CATCH_UP_CHUNK, meta)
+                .await
+        },
+        |messages| db.insert_batch(messages).map(|_| ()),
+    )
+    .await
+}
+
+/// Pages forward from `cursor` until a page comes back short, storing each
+/// page before fetching the next, so a failure keeps the archive contiguous
+/// up to the last stored page. Returns how many messages it fetched and the
+/// newest `limit` of them, oldest first.
+async fn catch_up<Page: Future<Output = Result<FetchedPage>>>(
+    cursor: &str,
+    limit: u32,
+    mut fetch: impl FnMut(String) -> Page,
+    mut store: impl FnMut(&[StoredMessage]) -> Result<()>,
+) -> Result<(usize, Vec<StoredMessage>)> {
+    let mut cursor = cursor.to_owned();
+    let mut fetched = 0;
+    let mut shown: Vec<StoredMessage> = Vec::new();
+    loop {
+        let page = fetch(cursor.clone()).await?;
+        store(&page.messages)?;
+        fetched += page.messages.len();
+        let newest = page
+            .messages
+            .iter()
+            .filter_map(|m| m.msg_id.parse::<u64>().ok())
+            .max();
+        shown.extend(page.messages);
+        shown.sort_by_key(|m| m.msg_id.parse::<u64>().unwrap_or(0));
+        let excess = shown.len().saturating_sub(limit as usize);
+        shown.drain(..excess);
+        match newest {
+            Some(id) if page.hit_limit => cursor = id.to_string(),
+            _ => break,
+        }
+    }
+    Ok((fetched, shown))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+
+    use super::*;
+
+    fn message(id: u64) -> StoredMessage {
+        StoredMessage {
+            msg_id: id.to_string(),
+            channel_id: "c".into(),
+            sender_id: None,
+            sender_name: "a".into(),
+            content: String::new(),
+            timestamp: chrono::Utc::now(),
+            guild_id: None,
+            guild_name: None,
+            channel_name: None,
+            edited_timestamp: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    fn page(ids: Range<u64>, hit_limit: bool) -> FetchedPage {
+        FetchedPage {
+            messages: ids.map(message).collect(),
+            hit_limit,
+            oldest_msg_id: None,
+        }
+    }
+
+    fn ids(messages: &[StoredMessage]) -> Vec<String> {
+        messages.iter().map(|m| m.msg_id.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn catch_up_stores_every_page_up_to_the_present() {
+        let mut pages =
+            vec![page(11..14, true), page(14..17, true), page(17..19, false)].into_iter();
+        let mut cursors = Vec::new();
+        let mut stored = Vec::new();
+        let (fetched, shown) = catch_up(
+            "10",
+            2,
+            |cursor| {
+                cursors.push(cursor);
+                let next = pages.next().expect("no page past the short one");
+                async move { Ok(next) }
+            },
+            |messages| {
+                stored.extend(ids(messages));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cursors,
+            ["10", "13", "16"],
+            "each page starts after the last"
+        );
+        assert_eq!(fetched, 8);
+        assert_eq!(
+            stored.len(),
+            8,
+            "nothing between the cursor and now is skipped"
+        );
+        assert_eq!(
+            ids(&shown),
+            ["17", "18"],
+            "the newest `limit`, oldest first"
+        );
+    }
+
+    #[tokio::test]
+    async fn catch_up_keeps_the_stored_pages_when_a_later_page_fails() {
+        let mut calls = 0;
+        let mut stored = Vec::new();
+        let result = catch_up(
+            "10",
+            20,
+            |_| {
+                calls += 1;
+                let next = if calls == 1 {
+                    Ok(page(11..14, true))
+                } else {
+                    Err(anyhow!("network down"))
+                };
+                async move { next }
+            },
+            |messages| {
+                stored.extend(ids(messages));
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result.is_err(), "the failure reaches the caller");
+        assert_eq!(stored, ["11", "12", "13"], "the archive stays contiguous");
+    }
 }
