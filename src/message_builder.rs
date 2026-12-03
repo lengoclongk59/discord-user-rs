@@ -3,7 +3,10 @@
 //! Provides a fluent API for constructing and sending Discord messages.
 //!
 //! # Example
-//! ```ignore
+//! ```no_run
+//! use discord_user::operations::MessageOps;
+//!
+//! # async fn example(user: &discord_user::DiscordUser) -> discord_user::Result<()> {
 //! user.message()
 //!     .channel("123456789")
 //!     .content("Hello, world!")
@@ -11,6 +14,8 @@
 //!     .embed(|e| e.title("My Embed").description("A description").color(0x00FF00))
 //!     .send()
 //!     .await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use serde_json::json;
@@ -18,11 +23,12 @@ use serde_json::json;
 use crate::{
     client::DiscordHttpClient,
     components::CreateActionRow,
-    error::Result,
+    error::{DiscordError, Result},
     types::{
-        AllowedMentions, Colour, Embed, EmbedAuthor, EmbedField, EmbedFooter, EmbedMedia, Message,
-        MessageReference,
+        AllowedMentions, ChannelId, Colour, Embed, EmbedAuthor, EmbedField, EmbedFooter,
+        EmbedMedia, InvalidSnowflakeError, Message, MessageReference,
     },
+    validate,
 };
 
 /// Builder for constructing Discord messages with a fluent API
@@ -121,12 +127,14 @@ impl<'a> MessageBuilder<'a> {
     /// Add an embed to the message using a builder closure
     ///
     /// # Example
-    /// ```ignore
+    /// ```no_run
+    /// # fn example(builder: discord_user::MessageBuilder<'_>) -> discord_user::MessageBuilder<'_> {
     /// builder.embed(|e| {
     ///     e.title("My Title")
     ///      .description("My Description")
     ///      .color(0xFF5733)
     /// })
+    /// # }
     /// ```
     pub fn embed<F>(mut self, builder_fn: F) -> Self
     where
@@ -197,8 +205,11 @@ impl<'a> MessageBuilder<'a> {
     /// A message may have up to 5 action rows.
     ///
     /// # Example
-    /// ```ignore
+    /// ```no_run
     /// use discord_user::components::{CreateActionRow, CreateButton, ButtonStyle};
+    /// use discord_user::operations::MessageOps;
+    ///
+    /// # async fn example(user: &discord_user::DiscordUser, channel_id: &str) -> discord_user::Result<()> {
     /// user.message()
     ///     .channel(channel_id)
     ///     .content("Pick one:")
@@ -209,6 +220,8 @@ impl<'a> MessageBuilder<'a> {
     ///         ]),
     ///     ])
     ///     .send().await?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn components(mut self, rows: Vec<CreateActionRow>) -> Self {
         self.components = rows;
@@ -221,13 +234,18 @@ impl<'a> MessageBuilder<'a> {
     /// @everyone or restrict to specific users/roles.
     ///
     /// # Example
-    /// ```ignore
+    /// ```no_run
+    /// use discord_user::operations::MessageOps;
     /// use discord_user::types::AllowedMentions;
+    ///
+    /// # async fn example(user: &discord_user::DiscordUser, channel_id: &str) -> discord_user::Result<()> {
     /// user.message()
     ///     .channel(channel_id)
     ///     .content("Hey @everyone!")
     ///     .allowed_mentions(AllowedMentions::none()) // suppress all pings
     ///     .send().await?;
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn allowed_mentions(mut self, am: AllowedMentions) -> Self {
         self.allowed_mentions = Some(am);
@@ -238,14 +256,18 @@ impl<'a> MessageBuilder<'a> {
     ///
     /// # Errors
     /// Returns an error if:
-    /// - No channel ID was set
+    /// - No channel ID was set, or it is not a snowflake
     /// - Neither content, embeds, nor stickers were provided
-    /// - Any length limit is exceeded (validated before the HTTP call)
+    /// - Any length limit is exceeded (validated before the HTTP call, in
+    ///   characters as Discord counts them)
     /// - The API request fails
     pub async fn send(self) -> Result<Message> {
         let channel_id = self.channel_id.ok_or_else(|| {
             crate::error::DiscordError::InvalidRequest("Channel ID is required".into())
         })?;
+        let channel_id: ChannelId = channel_id
+            .parse()
+            .map_err(|e: InvalidSnowflakeError| DiscordError::InvalidRequest(e.to_string()))?;
 
         // Validate that we have something to send
         let has_content = self.content.as_ref().is_some_and(|c| !c.is_empty());
@@ -260,12 +282,7 @@ impl<'a> MessageBuilder<'a> {
 
         // Client-side length validation (mirrors Discord's hard limits)
         if let Some(ref content) = self.content {
-            if content.len() > 2000 {
-                return Err(crate::error::DiscordError::InvalidRequest(format!(
-                    "Message content too long: {} chars (max 2000)",
-                    content.len()
-                )));
-            }
+            validate::validate_message_content(content)?;
         }
         if self.embeds.len() > 10 {
             return Err(crate::error::DiscordError::InvalidRequest(format!(
@@ -279,37 +296,30 @@ impl<'a> MessageBuilder<'a> {
                 self.sticker_ids.len()
             )));
         }
+        let check_length = |what: &str, text: &str, max: usize| -> Result<()> {
+            let len = text.chars().count();
+            if len > max {
+                return Err(DiscordError::InvalidRequest(format!(
+                    "{what} too long: {len} chars (max {max})"
+                )));
+            }
+            Ok(())
+        };
         for embed in &self.embeds {
             if let Some(ref title) = embed.title {
-                if title.len() > 256 {
-                    return Err(crate::error::DiscordError::InvalidRequest(format!(
-                        "Embed title too long: {} chars (max 256)",
-                        title.len()
-                    )));
-                }
+                check_length("Embed title", title, 256)?;
             }
             if let Some(ref desc) = embed.description {
-                if desc.len() > 4096 {
-                    return Err(crate::error::DiscordError::InvalidRequest(format!(
-                        "Embed description too long: {} chars (max 4096)",
-                        desc.len()
-                    )));
-                }
+                check_length("Embed description", desc, 4096)?;
             }
             for field in &embed.fields {
-                if field.name.len() > 256 {
-                    return Err(crate::error::DiscordError::InvalidRequest(format!(
-                        "Embed field name too long: {} chars (max 256)",
-                        field.name.len()
-                    )));
-                }
-                if field.value.len() > 1024 {
-                    return Err(crate::error::DiscordError::InvalidRequest(format!(
-                        "Embed field value too long: {} chars (max 1024)",
-                        field.value.len()
-                    )));
-                }
+                check_length("Embed field name", &field.name, 256)?;
+                check_length("Embed field value", &field.value, 1024)?;
             }
+        }
+        let embed_chars: usize = self.embeds.iter().map(embed_text_chars).sum();
+        if embed_chars > validate::MAX_EMBED_TOTAL_CHARS {
+            return Err(crate::error::ModelError::EmbedTooLarge(embed_chars).into());
         }
 
         let mut payload = json!({
@@ -357,14 +367,42 @@ impl<'a> MessageBuilder<'a> {
                 serde_json::Value::Array(self.components.iter().map(|row| row.to_json()).collect());
         }
 
-        let c_id = channel_id.parse().unwrap_or(1);
         self.http
             .post(
-                crate::route::Route::CreateMessage { channel_id: c_id },
+                crate::route::Route::CreateMessage {
+                    channel_id: channel_id.get(),
+                },
                 payload,
             )
             .await
     }
+}
+
+/// Characters of `embed` that count toward the 6000 all embeds of a message
+/// share: title, description, field names and values, footer text and
+/// author name.
+fn embed_text_chars(embed: &Embed) -> usize {
+    let footer = embed.footer.as_ref().map(|footer| footer.text.as_str());
+    let author = embed
+        .author
+        .as_ref()
+        .and_then(|author| author.name.as_deref());
+    let texts = [
+        embed.title.as_deref(),
+        embed.description.as_deref(),
+        footer,
+        author,
+    ];
+    let fields = embed
+        .fields
+        .iter()
+        .flat_map(|field| [field.name.as_str(), field.value.as_str()]);
+    texts
+        .into_iter()
+        .flatten()
+        .chain(fields)
+        .map(|text| text.chars().count())
+        .sum()
 }
 
 /// Builder for constructing Discord embeds
@@ -418,9 +456,11 @@ impl EmbedBuilder {
     /// plain `u32` hex literals for backward compatibility).
     ///
     /// # Example
-    /// ```ignore
-    /// embed.color(Colour::BLURPLE)
-    /// embed.color(0xFF5733u32) // plain hex still works
+    /// ```
+    /// use discord_user::{Colour, EmbedBuilder};
+    ///
+    /// let named = EmbedBuilder::new().color(Colour::BLURPLE);
+    /// let hex = EmbedBuilder::new().color(0xFF5733); // plain hex still works
     /// ```
     pub fn color(mut self, color: impl Into<Colour>) -> Self {
         self.color = Some(color.into().value());
@@ -561,5 +601,92 @@ mod tests {
         assert_eq!(embed.fields.len(), 2);
         assert!(embed.fields[0].inline);
         assert!(!embed.fields[1].inline);
+    }
+
+    /// A client whose requests could only fail to connect, so an error other
+    /// than `InvalidRequest` / `Model` means `send()` tried to send.
+    fn offline_client() -> DiscordHttpClient {
+        DiscordHttpClient::new("t", None, true).with_api_base("http://127.0.0.1:9/api/v10")
+    }
+
+    #[tokio::test]
+    async fn an_invalid_channel_id_is_refused_before_sending() {
+        let http = offline_client();
+        for channel in ["<#987654321>", " 987654321", "", "0"] {
+            let err = MessageBuilder::new(&http)
+                .channel(channel)
+                .content("hi")
+                .send()
+                .await
+                .expect_err("not a channel id");
+            assert!(
+                matches!(err, DiscordError::InvalidRequest(_)),
+                "{channel:?} must fail locally, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn length_limits_count_characters_not_bytes() {
+        let http = offline_client();
+        // 2000 characters of 3 bytes each: within Discord's limit.
+        let content = "ạ".repeat(2000);
+        let title = "ạ".repeat(256);
+        let err = MessageBuilder::new(&http)
+            .channel("987654321")
+            .content(content)
+            .embed(|e| e.title(title))
+            .send()
+            .await
+            .expect_err("nothing listens on the test port");
+        assert!(
+            !matches!(
+                err,
+                DiscordError::InvalidRequest(_) | DiscordError::Model(_)
+            ),
+            "the limits are in characters; got {err:?}"
+        );
+
+        let err = MessageBuilder::new(&http)
+            .channel("987654321")
+            .content("ạ".repeat(2001))
+            .send()
+            .await
+            .expect_err("one character over the limit");
+        assert!(matches!(
+            err,
+            DiscordError::Model(crate::error::ModelError::MessageTooLong(2001))
+        ));
+    }
+
+    #[tokio::test]
+    async fn embeds_share_one_6000_character_budget() {
+        let http = offline_client();
+        // Each embed is within its own limits; together they are one over.
+        let send = |footer: usize| {
+            MessageBuilder::new(&http)
+                .channel("987654321")
+                .embed(|e| e.description("a".repeat(4000)).author("ạ".repeat(200)))
+                .embed(move |e| e.title("t".repeat(256)).footer("f".repeat(footer)))
+                .send()
+        };
+        let err = send(1545).await.expect_err("one character over");
+        assert!(
+            matches!(
+                err,
+                DiscordError::Model(crate::error::ModelError::EmbedTooLarge(6001))
+            ),
+            "got {err:?}"
+        );
+        let err = send(1544)
+            .await
+            .expect_err("nothing listens on the test port");
+        assert!(
+            !matches!(
+                err,
+                DiscordError::InvalidRequest(_) | DiscordError::Model(_)
+            ),
+            "6000 characters are allowed; got {err:?}"
+        );
     }
 }

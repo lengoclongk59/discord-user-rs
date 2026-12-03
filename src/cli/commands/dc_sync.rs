@@ -4,7 +4,7 @@
 //! that name-keyed query commands (`search -c`, `recent -c`) work even when
 //! `dc sync-all` was never run.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::cli::api::{validate_limit, Api};
 use crate::cli::commands::Ctx;
@@ -44,17 +44,39 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32) -> Result<()> {
         output::dim(&format!("Initial sync of channel {}", channel));
     }
 
+    // Store each page before the next request, so a failure keeps the pages
+    // fetched before it. A first sync walks backward from the newest
+    // message, and a later sync resumes after the newest stored, so the
+    // older part of an unfinished first sync is left to `dc history`, which
+    // resumes from the cursor moved here with each page.
+    let mut inserted = 0;
     let page = api
-        .fetch_messages_page(channel, last.as_deref(), None, limit, &meta)
-        .await?;
+        .fetch_messages_page(channel, last.as_deref(), None, limit, &meta, |messages| {
+            inserted += if last.is_some() {
+                db.insert_batch(messages)?
+            } else {
+                db.insert_history_page(channel, messages)?
+            };
+            Ok(())
+        })
+        .await
+        .with_context(|| {
+            let resume = if last.is_some() || inserted == 0 {
+                ""
+            } else {
+                "; `dc history` fetches the older ones"
+            };
+            format!("stored {inserted} new messages before the failure{resume}")
+        })?;
     let total = page.messages.len();
-    let inserted = db.insert_batch(&page.messages)?;
     output::success(&format!("Fetched {}, stored {} new", total, inserted));
     if page.hit_limit {
-        output::warn(&format!(
-            "hit --limit ({}); more new messages may exist — re-run sync to continue",
-            limit
-        ));
+        let resume = if last.is_some() {
+            "more new messages may exist — re-run sync to continue"
+        } else {
+            "older messages may exist — `dc history` continues backward"
+        };
+        output::warn(&format!("hit --limit ({}); {}", limit, resume));
     }
     Ok(())
 }

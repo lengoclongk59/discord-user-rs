@@ -2,16 +2,17 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    hash::DefaultHasher,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use reqwest::{header, Client, Method, Response};
+use reqwest::{header, Client, Method, Response, StatusCode};
 use serde::{de::DeserializeOwned, Serialize};
 use tokio::sync::RwLock;
 use tracing::{debug, error, warn};
 
-use crate::error::{DiscordError, Result};
+use crate::error::{redact_url_token, DiscordError, Result};
 
 /// Discord REST API version. v9 has been deprecated for several Discord
 /// surfaces (profile, pinned-messages v2, etc.); v10 is the current stable
@@ -20,6 +21,15 @@ use crate::error::{DiscordError, Result};
 pub const API_BASE: &str = "https://discord.com/api/v10";
 const DEFAULT_RETRY_COUNT: u32 = 5;
 const MAX_RETRY_AFTER_SECONDS: u64 = 30;
+/// The whole of a JSON request, from connecting until its answer is read.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The slowest upload a `post_multipart` is given time for, in bytes per
+/// second (about 128 kbit/s).
+const MIN_UPLOAD_RATE: u64 = 16 * 1024;
+/// The whole of a `get_bytes` download or a `post_raw_multipart` upload.
+// shortcut: a fixed allowance because their size is unknown up front; scale
+// it if a caller needs to move more than about 10 MB over a slow link.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// When the client may send a request again after an attempt failed.
 ///
@@ -65,6 +75,29 @@ fn is_idempotent(method: &Method) -> bool {
     )
 }
 
+/// Whether the path of `endpoint` has a `.` or `..` segment.
+///
+/// Route paths interpolate caller strings (webhook and interaction tokens,
+/// invite codes, CLI arguments), and URL parsing resolves dot segments, so a
+/// token of `x/../../../channels/2/messages` would turn an unauthenticated
+/// webhook call into `POST channels/2/messages` sent with the user's token.
+/// No Discord route has a dot segment, so the client refuses any path that
+/// does. The check follows the WHATWG parser `reqwest` uses: surrounding
+/// spaces and control characters are trimmed, tab and newline are dropped,
+/// `\` separates segments like `/`, and `%2e` is a dot.
+fn has_dot_segment(endpoint: &str) -> bool {
+    let cleaned: String = endpoint
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let path = cleaned.split(['?', '#']).next().unwrap_or_default();
+    path.split(['/', '\\']).any(|segment| {
+        let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+        segment == "." || segment == ".."
+    })
+}
+
 /// Read a response body as `T`. An empty body (a 204, or a 200 with nothing in
 /// it) reads as JSON `null`, so `()` and `Option<_>` accept it: Discord answers
 /// a pin, a reaction or a thread join with 204, and parsing the empty string
@@ -75,6 +108,135 @@ fn parse_body<T: DeserializeOwned>(text: &str) -> Result<T> {
         error!(error = %e, body_len = text.len(), "Failed to parse response");
         DiscordError::Json(e)
     })
+}
+
+/// A header holding a number of seconds. `None` when it is missing or not a
+/// finite number: `f64` parsing accepts `NaN` and `inf`, which panic in
+/// `Duration`.
+fn header_secs(headers: &header::HeaderMap, name: &str) -> Option<f64> {
+    let secs = headers.get(name)?.to_str().ok()?.parse::<f64>().ok()?;
+    secs.is_finite().then_some(secs)
+}
+
+/// `secs` from now, or `None` for a time an `Instant` cannot hold. A time
+/// already past is now.
+fn deadline_after(secs: f64) -> Option<Instant> {
+    Instant::now().checked_add(Duration::try_from_secs_f64(secs.max(0.0)).ok()?)
+}
+
+/// When the bucket of a response resets, on the monotonic clock.
+///
+/// `X-RateLimit-Reset-After` counts from now. `X-RateLimit-Reset` is an epoch
+/// time on Discord's clock, so it is read against the local clock only when
+/// Reset-After is missing: a clock 10 minutes slow would add 10 minutes to
+/// every wait.
+fn reset_deadline(headers: &header::HeaderMap) -> Option<Instant> {
+    let secs = match header_secs(headers, "x-ratelimit-reset-after") {
+        Some(after) => after,
+        None => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            header_secs(headers, "x-ratelimit-reset")? - now
+        }
+    };
+    deadline_after(secs)
+}
+
+/// Discord's JSON error `code` and `message` from an error body.
+fn discord_error_fields(body: &str) -> (Option<u64>, Option<String>) {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (None, None);
+    };
+    let message = json["message"].as_str().map(str::to_string);
+    (json["code"].as_u64(), message)
+}
+
+/// A 404 as [`DiscordError::NotFound`].
+///
+/// The resource is the one Discord's JSON error code names, and its id the
+/// route segment after that resource's collection, so `channels/1/messages/2`
+/// answered 10008 "Unknown Message" is message 2, not channel 2. The URL alone
+/// cannot tell which of the ids in it Discord did not find.
+fn not_found(url: &str, body: &str) -> DiscordError {
+    let (code, message) = discord_error_fields(body);
+    let (resource_type, collection) = match code {
+        Some(10003) => ("channel", Some("channels")),
+        Some(10004) => ("guild", Some("guilds")),
+        Some(10006) => ("invite", Some("invites")),
+        Some(10007) => ("member", Some("members")),
+        Some(10008) => ("message", Some("messages")),
+        Some(10011) => ("role", Some("roles")),
+        Some(10013) => ("user", Some("users")),
+        Some(10014) => ("emoji", Some("emojis")),
+        Some(10015) => ("webhook", Some("webhooks")),
+        Some(10026) => ("ban", Some("bans")),
+        Some(10060) => ("sticker", Some("stickers")),
+        _ => ("resource", None),
+    };
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let segments: Vec<&str> = path.split('/').collect();
+    let id = collection.and_then(|collection| {
+        segments.windows(2).rev().find_map(|pair| match pair {
+            [name, id] if *name == collection => Some(*id),
+            _ => None,
+        })
+    });
+    DiscordError::NotFound {
+        resource_type: resource_type.to_string(),
+        id: id.unwrap_or("unknown").to_string(),
+        code,
+        message: message.unwrap_or_else(|| "Not Found".to_string()),
+    }
+}
+
+/// The error for a non-2xx answer other than a 429.
+fn status_error(status: StatusCode, url: &str, body: String) -> DiscordError {
+    if body.contains("verify your account") {
+        return DiscordError::VerificationRequired;
+    }
+    if body.contains("captcha_key") {
+        let service = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["captcha_service"].as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "unknown".to_string());
+        return DiscordError::CaptchaRequired { service };
+    }
+    match status {
+        StatusCode::UNAUTHORIZED => {
+            if body.contains("401: Unauthorized") || body.contains("token") {
+                warn!(discord.body = %body, "Mapped 401 -> InvalidToken");
+                DiscordError::InvalidToken
+            } else {
+                warn!(discord.body = %body, "Mapped 401 -> AuthenticationFailed");
+                DiscordError::AuthenticationFailed
+            }
+        }
+        StatusCode::FORBIDDEN => {
+            let (code, message) = discord_error_fields(&body);
+            DiscordError::PermissionDenied {
+                permission: message.unwrap_or_else(|| "unknown".to_string()),
+                code,
+            }
+        }
+        StatusCode::NOT_FOUND => not_found(url, &body),
+        StatusCode::BAD_REQUEST => DiscordError::InvalidRequest(body),
+        _ => {
+            error!(status = %status, error_body = %body, "HTTP error");
+            if status.is_server_error() {
+                DiscordError::ServiceError {
+                    status: status.as_u16(),
+                    body,
+                }
+            } else {
+                DiscordError::UnexpectedStatusCode {
+                    status: status.as_u16(),
+                    body,
+                }
+            }
+        }
+    }
 }
 
 /// The credential a request is sent with. Shared by every clone of a client
@@ -160,6 +322,8 @@ pub struct RatelimitInfo {
     pub timeout: std::time::Duration,
     pub limit: u64,
     pub method: reqwest::Method,
+    /// The request path, with a webhook or interaction token replaced by
+    /// `:token`.
     pub path: String,
     pub global: bool,
 }
@@ -171,15 +335,25 @@ struct RateLimitInfo {
     scope: Option<String>,
 }
 
+impl RateLimitInfo {
+    fn into_error(self) -> DiscordError {
+        DiscordError::RateLimited {
+            retry_after: self.retry_after,
+            bucket: self.bucket,
+            global: self.global,
+            scope: self.scope,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RatelimitingBucket {
     pub remaining: u64,
     pub limit: u64,
-    pub reset_at: f64,
-    /// Seconds until the bucket resets, parsed from `X-RateLimit-Reset-After`
-    /// when present. Useful as a fallback when the absolute `reset_at` clock
-    /// drifts from the server's clock.
-    pub reset_after: Option<f64>,
+    /// When the bucket resets, on this machine's monotonic clock. Taken from
+    /// `X-RateLimit-Reset-After`, so a local clock that differs from
+    /// Discord's does not change the wait.
+    pub reset_at: Instant,
 }
 
 #[derive(Clone, Default)]
@@ -209,11 +383,28 @@ impl Ratelimit {
         while let Some(&part) = iter.next() {
             route.push('/');
             match part {
-                "channels" | "guilds" | "webhooks" => {
+                "channels" | "guilds" => {
                     route.push_str(part);
                     if let Some(&id) = iter.next() {
                         route.push('/');
                         route.push_str(id);
+                    }
+                }
+                "webhooks" | "interactions" => {
+                    route.push_str(part);
+                    if let Some(&id) = iter.next() {
+                        route.push('/');
+                        route.push_str(id);
+                    }
+                    // Discord limits a webhook per id and token, and an
+                    // interaction follow-up's webhook id is the application's,
+                    // so the token tells buckets apart. The key keeps a hash
+                    // of it, not the credential.
+                    if let Some(&token) = iter.next() {
+                        use std::hash::{Hash, Hasher};
+                        let mut hasher = DefaultHasher::new();
+                        token.hash(&mut hasher);
+                        route.push_str(&format!("/#{:016x}", hasher.finish()));
                     }
                 }
                 _ => {
@@ -233,47 +424,54 @@ impl Ratelimit {
         route
     }
 
-    pub async fn pre_hook(&self, method: &Method, endpoint: &str, route_key: &str) {
-        let wait_info = {
-            if let Some(bucket) = self.buckets.get(route_key) {
-                if bucket.remaining == 0 {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs_f64();
-
-                    if bucket.reset_at > now {
-                        Some((bucket.reset_at - now, bucket.limit))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
+    /// Wait for the bucket of `route_key` when the last answer left it at
+    /// zero. A reset more than `MAX_RETRY_AFTER_SECONDS` away is returned as
+    /// [`DiscordError::RateLimited`] without sending, as a 429 that long is:
+    /// the wait is the caller's to schedule, not a silent hang.
+    ///
+    /// A request that may go takes one of the bucket's `remaining` slots, so
+    /// concurrent requests on one bucket wait once the slots the last answer
+    /// reported are taken, not only after a 429. Once the reset has passed
+    /// the bucket is not counted until the next answer refreshes it.
+    pub async fn pre_hook(&self, method: &Method, endpoint: &str, route_key: &str) -> Result<()> {
+        let wait = self.buckets.get_mut(route_key).and_then(|mut bucket| {
+            let wait = bucket.reset_at.checked_duration_since(Instant::now())?;
+            if wait.is_zero() {
+                return None;
             }
+            if bucket.remaining > 0 {
+                bucket.remaining -= 1;
+                return None;
+            }
+            Some((wait, bucket.limit))
+        });
+        let Some((wait, limit)) = wait else {
+            return Ok(());
         };
-
-        if let Some((secs, limit)) = wait_info {
-            if secs > 0.0 {
-                tracing::debug!(
-                    "Preemptive rate limit hit for {}, waiting {:.3}s",
-                    route_key,
-                    secs
-                );
-                if let Some(cb) = &self.callback {
-                    cb(RatelimitInfo {
-                        timeout: std::time::Duration::from_secs_f64(secs),
-                        limit,
-                        method: method.clone(),
-                        path: endpoint.to_string(),
-                        global: false,
-                    });
-                }
-                tokio::time::sleep(std::time::Duration::from_secs_f64(secs)).await;
-            }
+        if wait > Duration::from_secs(MAX_RETRY_AFTER_SECONDS) {
+            return Err(DiscordError::RateLimited {
+                retry_after: wait.as_secs_f64(),
+                bucket: None,
+                global: false,
+                scope: None,
+            });
         }
+        debug!(
+            "Preemptive rate limit hit for {}, waiting {:.3}s",
+            redact_url_token(route_key),
+            wait.as_secs_f64()
+        );
+        if let Some(cb) = &self.callback {
+            cb(RatelimitInfo {
+                timeout: wait,
+                limit,
+                method: method.clone(),
+                path: redact_url_token(endpoint),
+                global: false,
+            });
+        }
+        tokio::time::sleep(wait).await;
+        Ok(())
     }
 
     pub fn post_hook(&self, route_key: &str, headers: &reqwest::header::HeaderMap) {
@@ -287,42 +485,28 @@ impl Ratelimit {
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let reset_at = headers
-            .get("x-ratelimit-reset")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.parse::<f64>().ok());
-
-        let reset_after = headers
-            .get("x-ratelimit-reset-after")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.parse::<f64>().ok());
-
-        if let (Some(remaining), Some(limit), Some(reset_at)) = (remaining, limit, reset_at) {
-            // Use entry API for atomic update to prevent race condition
-            self.buckets
-                .entry(route_key.to_string())
-                .and_modify(|b| {
-                    b.remaining = remaining;
-                    b.limit = limit;
-                    b.reset_at = reset_at;
-                    b.reset_after = reset_after;
-                })
-                .or_insert_with(|| RatelimitingBucket {
+        if let (Some(remaining), Some(limit), Some(reset_at)) =
+            (remaining, limit, reset_deadline(headers))
+        {
+            self.store(
+                route_key,
+                RatelimitingBucket {
                     remaining,
                     limit,
                     reset_at,
-                    reset_after,
-                });
+                },
+            );
         }
     }
 
     /// Seed/refresh the bucket cache when Discord returns a 429.
     ///
     /// 429 responses still carry the standard `X-RateLimit-*` headers; we
-    /// want future `pre_hook` calls to honour the new `reset` timestamp so
-    /// they back off proactively rather than re-spamming the bucket. If
+    /// want future `pre_hook` calls to honour the new reset so they back off
+    /// proactively rather than re-spamming the bucket. If
     /// `X-RateLimit-Remaining` is missing (typical on 429), force it to 0
-    /// so `pre_hook` will sleep until reset.
+    /// so `pre_hook` will sleep until reset. Without a reset header the
+    /// bucket resets `fallback_retry_after` seconds from now.
     pub fn record_429(
         &self,
         route_key: &str,
@@ -341,37 +525,31 @@ impl Ratelimit {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or_else(|| self.buckets.get(route_key).map(|b| b.limit).unwrap_or(0));
 
-        let reset_after = headers
-            .get("x-ratelimit-reset-after")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.parse::<f64>().ok());
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
-
-        let reset_at = headers
-            .get("x-ratelimit-reset")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or_else(|| now + reset_after.unwrap_or(fallback_retry_after));
-
-        // Use entry API for atomic update to prevent race condition
-        self.buckets
-            .entry(route_key.to_string())
-            .and_modify(|b| {
-                b.remaining = remaining;
-                b.limit = limit;
-                b.reset_at = reset_at;
-                b.reset_after = reset_after;
-            })
-            .or_insert_with(|| RatelimitingBucket {
+        // A reset too far off for an `Instant` is not recorded: the next
+        // request is answered 429 again, which is returned, not waited out.
+        let Some(reset_at) =
+            reset_deadline(headers).or_else(|| deadline_after(fallback_retry_after))
+        else {
+            return;
+        };
+        self.store(
+            route_key,
+            RatelimitingBucket {
                 remaining,
                 limit,
                 reset_at,
-                reset_after,
-            });
+            },
+        );
+    }
+
+    /// Record `bucket` for `route_key`, first dropping every bucket whose
+    /// reset has passed. `pre_hook` ignores those, and keys hold per-emoji
+    /// and per-token segments, so without this the map keeps an entry for
+    /// every route the client ever used.
+    fn store(&self, route_key: &str, bucket: RatelimitingBucket) {
+        let now = Instant::now();
+        self.buckets.retain(|_, b| b.reset_at > now);
+        self.buckets.insert(route_key.to_string(), bucket);
     }
 }
 
@@ -402,23 +580,38 @@ pub struct DiscordHttpClient {
 }
 
 impl DiscordHttpClient {
-    /// Create a new Discord HTTP client with a token
+    /// The `reqwest` client every constructor shares.
+    ///
+    /// # Panics
+    ///
+    /// When `proxy` is not a valid proxy URL: sending directly instead would
+    /// show this machine's address to a caller who asked to hide it.
+    fn build_client(proxy: Option<&str>) -> Client {
+        let mut builder = Client::builder().timeout(REQUEST_TIMEOUT).pool_max_idle_per_host(10).pool_idle_timeout(Duration::from_secs(90)).tcp_keepalive(Duration::from_secs(60)).tcp_nodelay(true).user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36").http1_only();
+        if let Some(proxy_url) = proxy {
+            // The URL is left out of the message: it may hold a password.
+            let proxy = reqwest::Proxy::all(proxy_url)
+                .unwrap_or_else(|_| panic!("the proxy URL is not a valid URL"));
+            builder = builder.proxy(proxy);
+        }
+        builder
+            .build()
+            .unwrap_or_else(|e| panic!("Failed to create HTTP client: {}", e))
+    }
+
+    /// Create a new Discord HTTP client with a token.
+    ///
+    /// # Panics
+    ///
+    /// When `proxy` is not a valid proxy URL.
+    /// [`DiscordUserBuilder::proxy`](crate::DiscordUserBuilder::proxy) checks
+    /// it and returns an error instead.
     pub fn new(
         token: impl Into<String>,
         proxy: Option<String>,
         ratelimiter_disabled: bool,
     ) -> Self {
-        let mut builder = Client::builder().timeout(Duration::from_secs(30)).pool_max_idle_per_host(10).pool_idle_timeout(Duration::from_secs(90)).tcp_keepalive(Duration::from_secs(60)).tcp_nodelay(true).user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36").http1_only();
-
-        if let Some(proxy_url) = proxy {
-            if let Ok(p) = reqwest::Proxy::all(&proxy_url) {
-                builder = builder.proxy(p);
-            }
-        }
-
-        let client = builder
-            .build()
-            .unwrap_or_else(|e| panic!("Failed to create HTTP client: {}", e));
+        let client = Self::build_client(proxy.as_deref());
 
         Self {
             client,
@@ -437,7 +630,11 @@ impl DiscordHttpClient {
         }
     }
 
-    /// Create a new Discord HTTP client with custom headers
+    /// Create a new Discord HTTP client with custom headers.
+    ///
+    /// # Panics
+    ///
+    /// When `proxy` is not a valid proxy URL.
     pub fn with_headers(
         headers: HashMap<String, String>,
         proxy: Option<String>,
@@ -448,17 +645,7 @@ impl DiscordHttpClient {
             .find(|(k, _)| k.to_lowercase() == "authorization")
             .map(|(_, v)| v.clone())?;
 
-        let mut builder = Client::builder().timeout(Duration::from_secs(30)).pool_max_idle_per_host(10).pool_idle_timeout(Duration::from_secs(90)).tcp_keepalive(Duration::from_secs(60)).tcp_nodelay(true).user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36").http1_only();
-
-        if let Some(proxy_url) = proxy {
-            if let Ok(p) = reqwest::Proxy::all(&proxy_url) {
-                builder = builder.proxy(p);
-            }
-        }
-
-        let client = builder
-            .build()
-            .unwrap_or_else(|e| panic!("Failed to create HTTP client: {}", e));
+        let client = Self::build_client(proxy.as_deref());
 
         Some(Self {
             client,
@@ -480,7 +667,8 @@ impl DiscordHttpClient {
     /// Set the base64-encoded super-properties string mirrored from the
     /// gateway IDENTIFY payload. Discord considers a session more "real"
     /// when REST and gateway agree, so this value should match what the
-    /// gateway sends in the IDENTIFY `properties` field.
+    /// gateway sends in the IDENTIFY `properties` field. Unset by default;
+    /// `DiscordUserBuilder::super_properties` sets it for a `DiscordUser`.
     pub fn set_super_properties_b64(&mut self, value: Option<String>) {
         self.super_properties_b64 = value;
     }
@@ -571,6 +759,12 @@ impl DiscordHttpClient {
         &self.api_base
     }
 
+    /// The underlying `reqwest` client, with the proxy and user agent this
+    /// client was built with.
+    pub(crate) fn reqwest_client(&self) -> &Client {
+        &self.client
+    }
+
     /// Choose when a failed request may be sent again. See [`ResendPolicy`].
     pub fn with_resend_policy(mut self, policy: ResendPolicy) -> Self {
         self.resend = policy;
@@ -582,12 +776,18 @@ impl DiscordHttpClient {
         self.resend
     }
 
-    fn url_for(&self, endpoint: &str) -> String {
-        if endpoint.starts_with("http") {
+    fn url_for(&self, endpoint: &str) -> Result<String> {
+        if has_dot_segment(endpoint) {
+            // The path is left out of the error: it may hold a webhook token.
+            return Err(DiscordError::InvalidRequest(
+                "route path has a `.` or `..` segment".to_string(),
+            ));
+        }
+        Ok(if endpoint.starts_with("http") {
             endpoint.to_string()
         } else {
             format!("{}/{}", self.api_base, endpoint.trim_start_matches('/'))
-        }
+        })
     }
 
     /// The extra headers, minus the token (sent by
@@ -739,15 +939,19 @@ impl DiscordHttpClient {
 
         let path_cow = route.path();
         let endpoint = path_cow.as_ref();
-        let url = self.url_for(endpoint);
+        let url = self.url_for(endpoint)?;
         let route_key = Ratelimit::get_route_key(&Method::POST, endpoint);
+        // Time for the whole upload at `MIN_UPLOAD_RATE`, not the 30 s of a
+        // JSON request, which a 10 MB file on a 2 Mbit/s uplink never made.
+        let upload_bytes: usize = attachments.iter().map(|att| att.data.len()).sum();
+        let timeout = REQUEST_TIMEOUT + Duration::from_secs(upload_bytes as u64 / MIN_UPLOAD_RATE);
 
         for attempt in 0..DEFAULT_RETRY_COUNT {
             if !self.ratelimiter_disabled {
                 drop(self.ratelimit.global.lock().await);
                 self.ratelimit
                     .pre_hook(&Method::POST, endpoint, &route_key)
-                    .await;
+                    .await?;
             }
 
             let mut form = Form::new().part(
@@ -768,7 +972,7 @@ impl DiscordHttpClient {
             }
 
             let creds = self.credentials();
-            let mut request = self.client.post(&url).multipart(form);
+            let mut request = self.client.post(&url).multipart(form).timeout(timeout);
             request = Self::apply_common_headers(request, &creds, self.fingerprint(), None);
             request = Self::apply_custom_headers(request, &creds, true);
 
@@ -776,7 +980,7 @@ impl DiscordHttpClient {
                 "Multipart request attempt {}/{}: POST {}",
                 attempt + 1,
                 DEFAULT_RETRY_COUNT,
-                url
+                redact_url_token(&url)
             );
             match request.send().await {
                 Ok(response) => {
@@ -788,54 +992,21 @@ impl DiscordHttpClient {
                         let text = response.text().await?;
                         return parse_body(&text);
                     }
-                    if status.as_u16() == 429 {
-                        // Cloudflare 1015 budget tracker.
-                        self.invalid_requests.record().await?;
-
-                        let info = Self::extract_rate_limit_info(response.headers());
-                        if !self.ratelimiter_disabled {
-                            self.ratelimit.record_429(
-                                &route_key,
-                                response.headers(),
-                                info.retry_after,
-                            );
-                        }
-                        if !self.resend.resends_after_rate_limit() {
-                            return Err(DiscordError::RateLimited {
-                                retry_after: info.retry_after,
-                                bucket: info.bucket,
-                                global: info.global,
-                                scope: info.scope,
-                            });
-                        }
-                        let wait_time = if info.retry_after < 2.0 {
-                            2.0
-                        } else {
-                            info.retry_after
-                        };
-                        debug!("Rate limited on multipart, waiting {:.2}s", wait_time);
-                        tokio::time::sleep(Duration::from_secs_f64(wait_time)).await;
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        let headers = response.headers();
+                        self.wait_out_429(&Method::POST, endpoint, &route_key, headers)
+                            .await?;
                         continue;
                     }
                     if status.as_u16() == 401 || status.as_u16() == 403 {
                         self.invalid_requests.record().await?;
                     }
                     let error_body = response.text().await.unwrap_or_default();
-                    return Err(if status.is_server_error() {
-                        DiscordError::ServiceError {
-                            status: status.as_u16(),
-                            body: error_body,
-                        }
-                    } else {
-                        DiscordError::UnexpectedStatusCode {
-                            status: status.as_u16(),
-                            body: error_body,
-                        }
-                    });
+                    return Err(status_error(status, &url, error_body));
                 }
                 // A POST whose outcome is unknown: it may have been posted, so
                 // it is never sent again (`ResendPolicy`).
-                Err(e) => return Err(DiscordError::Http(e)),
+                Err(e) => return Err(e.into()),
             }
         }
         Err(DiscordError::MaxRetriesExceeded)
@@ -852,7 +1023,7 @@ impl DiscordHttpClient {
         path: String,
         form: reqwest::multipart::Form,
     ) -> Result<T> {
-        let url = self.url_for(&path);
+        let url = self.url_for(&path)?;
         let route_key = Ratelimit::get_route_key(&Method::POST, &path);
 
         // Form is consumed on first use; rebuild is not possible, so we
@@ -861,14 +1032,18 @@ impl DiscordHttpClient {
             drop(self.ratelimit.global.lock().await);
             self.ratelimit
                 .pre_hook(&Method::POST, &path, &route_key)
-                .await;
+                .await?;
         }
 
         let creds = self.credentials();
-        let mut request = self.client.post(&url).multipart(form);
+        let mut request = self
+            .client
+            .post(&url)
+            .multipart(form)
+            .timeout(TRANSFER_TIMEOUT);
         request = Self::apply_common_headers(request, &creds, self.fingerprint(), None);
         request = Self::apply_custom_headers(request, &creds, true);
-        debug!("Raw multipart POST: {}", url);
+        debug!("Raw multipart POST: {}", redact_url_token(&url));
         let response = request.send().await?;
         let status = response.status();
         if !self.ratelimiter_disabled {
@@ -878,27 +1053,16 @@ impl DiscordHttpClient {
             let text = response.text().await?;
             return parse_body(&text);
         }
-        let code = status.as_u16();
-        if code == 401 || code == 403 || code == 429 {
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            // The form went with the first attempt, so a 429 is returned.
+            let info = self.note_429(&route_key, response.headers()).await?;
+            return Err(info.into_error());
+        }
+        if status.as_u16() == 401 || status.as_u16() == 403 {
             self.invalid_requests.record().await?;
-            if code == 429 && !self.ratelimiter_disabled {
-                let info = Self::extract_rate_limit_info(response.headers());
-                self.ratelimit
-                    .record_429(&route_key, response.headers(), info.retry_after);
-            }
         }
         let error_body = response.text().await.unwrap_or_default();
-        Err(if status.is_server_error() {
-            DiscordError::ServiceError {
-                status: status.as_u16(),
-                body: error_body,
-            }
-        } else {
-            DiscordError::UnexpectedStatusCode {
-                status: status.as_u16(),
-                body: error_body,
-            }
-        })
+        Err(status_error(status, &url, error_body))
     }
 
     /// Make a request and return the response
@@ -920,7 +1084,7 @@ impl DiscordHttpClient {
         referer: Option<&str>,
     ) -> Result<T> {
         let response = self
-            .do_request_with_referer(method, route, body, referer, None)
+            .do_request_with_referer(method, route, body, referer, None, REQUEST_TIMEOUT)
             .await?;
         let text = response.text().await?;
         parse_body(&text)
@@ -933,7 +1097,7 @@ impl DiscordHttpClient {
         route: crate::route::Route<'_>,
         body: Option<B>,
     ) -> Result<()> {
-        self.do_request_with_referer(method, route, body, None, None)
+        self.do_request_with_referer(method, route, body, None, None, REQUEST_TIMEOUT)
             .await?;
         Ok(())
     }
@@ -948,7 +1112,7 @@ impl DiscordHttpClient {
         body: Option<B>,
     ) -> Result<Option<T>> {
         let response = self
-            .do_request_with_referer(method, route, body, None, None)
+            .do_request_with_referer(method, route, body, None, None, REQUEST_TIMEOUT)
             .await?;
         if response.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(None);
@@ -957,10 +1121,7 @@ impl DiscordHttpClient {
         if text.is_empty() {
             return Ok(None);
         }
-        serde_json::from_str(&text).map(Some).map_err(|e| {
-            error!(error = %e, body = %text, "Failed to parse response");
-            DiscordError::Json(e)
-        })
+        parse_body(&text).map(Some)
     }
 
     /// PUT variant of [`request_optional`] for the common `add_guild_member`
@@ -974,10 +1135,11 @@ impl DiscordHttpClient {
     }
 
     /// GET request returning the raw response bytes. Used for binary
-    /// endpoints such as guild widget PNGs and CDN downloads.
+    /// endpoints such as guild widget PNGs and CDN downloads. Each attempt
+    /// may take 10 minutes, not the 30 s of a JSON request.
     pub async fn get_bytes(&self, route: crate::route::Route<'_>) -> Result<Vec<u8>> {
         let response = self
-            .do_request_with_referer(Method::GET, route, None::<()>, None, None)
+            .do_request_with_referer(Method::GET, route, None::<()>, None, None, TRANSFER_TIMEOUT)
             .await?;
         let bytes = response.bytes().await?;
         Ok(bytes.to_vec())
@@ -998,7 +1160,7 @@ impl DiscordHttpClient {
         reason: Option<&str>,
     ) -> Result<T> {
         let response = self
-            .do_request_with_referer(method, route, body, None, reason)
+            .do_request_with_referer(method, route, body, None, reason, REQUEST_TIMEOUT)
             .await?;
         let text = response.text().await?;
         parse_body(&text)
@@ -1012,7 +1174,7 @@ impl DiscordHttpClient {
         body: Option<B>,
         reason: Option<&str>,
     ) -> Result<()> {
-        self.do_request_with_referer(method, route, body, None, reason)
+        self.do_request_with_referer(method, route, body, None, reason, REQUEST_TIMEOUT)
             .await?;
         Ok(())
     }
@@ -1048,10 +1210,12 @@ impl DiscordHttpClient {
     ///
     /// Header set differs by token flavour:
     ///
-    /// - **User / self-bot tokens** carry the full client fingerprint
-    ///   (`X-Super-Properties`, `X-Discord-Locale`, `X-Discord-Timezone`)
-    ///   plus the Chrome `User-Agent` baked into the client builder, so the
-    ///   gateway and REST traffic look like a real Discord client.
+    /// - **User / self-bot tokens** carry the Chrome `User-Agent` baked into
+    ///   the client builder and the client-fingerprint headers that are set:
+    ///   `X-Discord-Locale` (`en-US` unless changed), and `X-Super-Properties`
+    ///   and `X-Discord-Timezone` only once set through
+    ///   [`Self::set_super_properties_b64`] / [`Self::set_discord_timezone`]
+    ///   or `DiscordUserBuilder::super_properties` / `timezone`.
     /// - **Bot / Bearer tokens** suppress every client-fingerprint header
     ///   AND override `User-Agent` to the Discord-mandated
     ///   `DiscordBot (URL, version)` form. Sending Chrome-style headers
@@ -1102,7 +1266,8 @@ impl DiscordHttpClient {
         request
     }
 
-    /// Internal request method with retry logic and optional referer
+    /// Internal request method with retry logic and optional referer.
+    /// `timeout` covers one attempt, from connecting until the body is read.
     async fn do_request_with_referer<B: Serialize>(
         &self,
         method: Method,
@@ -1110,22 +1275,28 @@ impl DiscordHttpClient {
         body: Option<B>,
         referer: Option<&str>,
         reason: Option<&str>,
+        timeout: Duration,
     ) -> Result<Response> {
         let path_cow = route.path();
         let endpoint = path_cow.as_ref();
-        let url = self.url_for(endpoint);
+        let url = self.url_for(endpoint)?;
         let route_key = Ratelimit::get_route_key(&method, endpoint);
+        // An attempt got a 5xx or no answer, so Discord may have carried it
+        // out before this one.
+        let mut sent_before = false;
 
         for attempt in 0..DEFAULT_RETRY_COUNT {
             if !self.ratelimiter_disabled {
                 // Wait for any active global rate limits to expire
                 drop(self.ratelimit.global.lock().await);
 
-                self.ratelimit.pre_hook(&method, endpoint, &route_key).await;
+                self.ratelimit
+                    .pre_hook(&method, endpoint, &route_key)
+                    .await?;
             }
 
             let creds = self.credentials();
-            let mut request = self.client.request(method.clone(), &url);
+            let mut request = self.client.request(method.clone(), &url).timeout(timeout);
 
             // Add authorization, super-properties, locale, timezone, and
             // optional audit-log reason headers.
@@ -1149,7 +1320,7 @@ impl DiscordHttpClient {
                 attempt + 1,
                 DEFAULT_RETRY_COUNT,
                 method,
-                url
+                redact_url_token(&url)
             );
 
             let result = request.send().await;
@@ -1165,85 +1336,9 @@ impl DiscordHttpClient {
                         return Ok(response);
                     }
 
-                    // Handle rate limiting
-                    if status.as_u16() == 429 {
-                        // Cloudflare 1015 budget: 401 / 403 / 429 each
-                        // count toward the 10k/10min ban window.
-                        self.invalid_requests.record().await?;
-
-                        let info = Self::extract_rate_limit_info(response.headers());
-
-                        // Refresh the bucket cache so the next pre_hook
-                        // honours the new reset timestamp.  Without this,
-                        // a 429 with a known retry-after would be
-                        // forgotten the moment we leave this function and
-                        // future calls on the same route would re-spam
-                        // the bucket.
-                        if !self.ratelimiter_disabled {
-                            self.ratelimit.record_429(
-                                &route_key,
-                                response.headers(),
-                                info.retry_after,
-                            );
-                        }
-
-                        if self.ratelimiter_disabled || !self.resend.resends_after_rate_limit() {
-                            return Err(DiscordError::RateLimited {
-                                retry_after: info.retry_after,
-                                bucket: info.bucket,
-                                global: info.global,
-                                scope: info.scope,
-                            });
-                        }
-
-                        if info.retry_after > MAX_RETRY_AFTER_SECONDS as f64 {
-                            return Err(DiscordError::RateLimited {
-                                retry_after: info.retry_after,
-                                bucket: info.bucket,
-                                global: info.global,
-                                scope: info.scope,
-                            });
-                        }
-
-                        // Enforce minimum wait time of 2.0s to avoid spamming if server sends 0 or
-                        // missing header
-                        let wait_time = if info.retry_after < 2.0 {
-                            2.0
-                        } else {
-                            info.retry_after
-                        };
-                        debug!(
-                            "Rate limited (global: {}), waiting {:.2} seconds",
-                            info.global, wait_time
-                        );
-
-                        // If it's a global rate limit, acquire the global lock across all routes
-                        // This prevents any other requests from proceeding while we sleep
-                        let _global_guard = if info.global {
-                            Some(self.ratelimit.global.lock().await)
-                        } else {
-                            None
-                        };
-
-                        if let Some(cb) = &self.ratelimit.callback {
-                            let limit = response
-                                .headers()
-                                .get("x-ratelimit-limit")
-                                .and_then(|h| h.to_str().ok())
-                                .and_then(|s| s.parse::<u64>().ok())
-                                .unwrap_or(0);
-
-                            cb(RatelimitInfo {
-                                timeout: Duration::from_secs_f64(wait_time),
-                                limit,
-                                method: method.clone(),
-                                path: endpoint.to_string(),
-                                global: info.global,
-                            });
-                        }
-
-                        tokio::time::sleep(Duration::from_secs_f64(wait_time)).await;
-                        // global_guard is dropped here so other routes can proceed
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        self.wait_out_429(&method, endpoint, &route_key, response.headers())
+                            .await?;
                         continue;
                     }
 
@@ -1257,7 +1352,7 @@ impl DiscordHttpClient {
                     let error_body = match response.text().await {
                         Ok(text) => text,
                         Err(e) => {
-                            return Err(DiscordError::Http(e));
+                            return Err(e.into());
                         }
                     };
 
@@ -1267,90 +1362,48 @@ impl DiscordHttpClient {
                     warn!(
                         discord.status = status.as_u16(),
                         discord.method = %method,
-                        discord.url = %url,
+                        discord.url = %redact_url_token(&url),
                         discord.body_len = error_body.len(),
                         discord.body = %error_body.chars().take(500).collect::<String>(),
                         "Discord API non-success response"
                     );
-
-                    // Check for specific error messages
-                    if error_body.contains("verify your account") {
-                        return Err(DiscordError::VerificationRequired);
-                    }
-
-                    if error_body.contains("captcha_key") {
-                        let service = serde_json::from_str::<serde_json::Value>(&error_body)
-                            .ok()
-                            .and_then(|v| v["captcha_service"].as_str().map(|s| s.to_string()))
-                            .unwrap_or_else(|| "unknown".to_string());
-                        return Err(DiscordError::CaptchaRequired { service });
-                    }
-
-                    if status.as_u16() == 401 {
-                        // Check if the error body indicates an invalid token
-                        if error_body.contains("401: Unauthorized") || error_body.contains("token")
-                        {
-                            warn!(discord.body = %error_body, "Mapped 401 -> InvalidToken");
-                            return Err(DiscordError::InvalidToken);
-                        }
-                        warn!(discord.body = %error_body, "Mapped 401 -> AuthenticationFailed");
-                        return Err(DiscordError::AuthenticationFailed);
-                    }
-
-                    // Handle 403 Forbidden - permission denied
-                    if status.as_u16() == 403 {
-                        let permission = serde_json::from_str::<serde_json::Value>(&error_body)
-                            .ok()
-                            .and_then(|v| v["message"].as_str().map(|s| s.to_string()))
-                            .unwrap_or_else(|| "unknown".to_string());
-                        return Err(DiscordError::PermissionDenied { permission });
-                    }
-
-                    // Handle 404 Not Found
-                    if status.as_u16() == 404 {
-                        // Try to extract resource info from the URL
-                        let resource_type = Self::extract_resource_type(&url);
-                        let id = Self::extract_resource_id(&url);
-                        return Err(DiscordError::NotFound { resource_type, id });
-                    }
-
-                    // Handle 400 Bad Request
-                    if status.as_u16() == 400 {
-                        return Err(DiscordError::InvalidRequest(error_body));
-                    }
-
-                    error!(status = %status, error_body = %error_body, "HTTP error");
 
                     // Retry on server errors, when the outcome may be repeated
                     if status.is_server_error()
                         && attempt < DEFAULT_RETRY_COUNT - 1
                         && self.resend.resends_after_unknown_outcome(&method)
                     {
+                        sent_before = true;
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
 
-                    if status.is_server_error() {
-                        return Err(DiscordError::ServiceError {
-                            status: status.as_u16(),
-                            body: error_body,
+                    let error = status_error(status, &url, error_body);
+                    if sent_before
+                        && method == Method::DELETE
+                        && matches!(error, DiscordError::NotFound { .. })
+                    {
+                        return Err(DiscordError::Context {
+                            context: "DELETE answered 404 when sent again: an earlier attempt \
+                                      got a 5xx or no answer and may have carried it out"
+                                .to_string(),
+                            source: Box::new(error),
                         });
                     }
-
-                    return Err(DiscordError::UnexpectedStatusCode {
-                        status: status.as_u16(),
-                        body: error_body,
-                    });
+                    return Err(error);
                 }
                 Err(e) => {
+                    // Converted first: the raw error's Display holds the URL.
+                    let e = DiscordError::from(e);
                     error!(error = %e, "Request error");
                     if attempt < DEFAULT_RETRY_COUNT - 1
                         && self.resend.resends_after_unknown_outcome(&method)
                     {
+                        sent_before = true;
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
-                    return Err(DiscordError::Http(e));
+                    return Err(e);
                 }
             }
         }
@@ -1358,13 +1411,86 @@ impl DiscordHttpClient {
         Err(DiscordError::MaxRetriesExceeded)
     }
 
-    /// Extract rate limit info from headers
+    /// Count a 429 toward the Cloudflare budget and record its bucket, so
+    /// the next `pre_hook` honours the new reset rather than re-spamming it.
+    async fn note_429(
+        &self,
+        route_key: &str,
+        headers: &header::HeaderMap,
+    ) -> Result<RateLimitInfo> {
+        let info = Self::extract_rate_limit_info(headers);
+        // Cloudflare 1015 budget: 401 / 403 / 429 each count toward the
+        // 10k/10min ban window, except a 429 on a shared (per-resource)
+        // limit, which Discord does not count.
+        if info.scope.as_deref() != Some("shared") {
+            self.invalid_requests.record().await?;
+        }
+        if !self.ratelimiter_disabled {
+            self.ratelimit
+                .record_429(route_key, headers, info.retry_after);
+        }
+        Ok(info)
+    }
+
+    /// Handle a 429 for a request that can be sent again: wait it out
+    /// (`Ok`, send again), holding every route while a global limit lasts.
+    /// With the rate limiter disabled, under [`ResendPolicy::Never`], or for
+    /// a wait over `MAX_RETRY_AFTER_SECONDS`, return it as
+    /// [`DiscordError::RateLimited`] instead.
+    async fn wait_out_429(
+        &self,
+        method: &Method,
+        endpoint: &str,
+        route_key: &str,
+        headers: &header::HeaderMap,
+    ) -> Result<()> {
+        let info = self.note_429(route_key, headers).await?;
+        if self.ratelimiter_disabled
+            || !self.resend.resends_after_rate_limit()
+            || info.retry_after > MAX_RETRY_AFTER_SECONDS as f64
+        {
+            return Err(info.into_error());
+        }
+
+        // At least 2 s, so a 0 or a missing header does not spin.
+        let wait = Duration::from_secs_f64(info.retry_after.max(2.0));
+        debug!(
+            "Rate limited (global: {}), waiting {:.2} seconds",
+            info.global,
+            wait.as_secs_f64()
+        );
+
+        // Held while sleeping: no other route proceeds during a global limit.
+        let _global_guard = if info.global {
+            Some(self.ratelimit.global.lock().await)
+        } else {
+            None
+        };
+
+        if let Some(cb) = &self.ratelimit.callback {
+            let limit = headers
+                .get("x-ratelimit-limit")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+
+            cb(RatelimitInfo {
+                timeout: wait,
+                limit,
+                method: method.clone(),
+                path: redact_url_token(endpoint),
+                global: info.global,
+            });
+        }
+
+        tokio::time::sleep(wait).await;
+        Ok(())
+    }
+
+    /// Extract rate limit info from headers. A missing or non-finite
+    /// `Retry-After` reads as 5 s.
     fn extract_rate_limit_info(headers: &header::HeaderMap) -> RateLimitInfo {
-        let retry_after = headers
-            .get("retry-after")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(5.0);
+        let retry_after = header_secs(headers, "retry-after").unwrap_or(5.0);
 
         let bucket = headers
             .get("x-ratelimit-bucket")
@@ -1388,40 +1514,6 @@ impl DiscordHttpClient {
             global,
             scope,
         }
-    }
-
-    /// Extract resource type from Discord API URL
-    fn extract_resource_type(url: &str) -> String {
-        // Parse URL to find resource type (channels, guilds, users, messages, etc.)
-        let parts: Vec<&str> = url.split('/').collect();
-        for part in &parts {
-            match *part {
-                "channels" => return "channel".to_string(),
-                "guilds" => return "guild".to_string(),
-                "users" => return "user".to_string(),
-                "messages" => return "message".to_string(),
-                "members" => return "member".to_string(),
-                "roles" => return "role".to_string(),
-                "invites" => return "invite".to_string(),
-                "webhooks" => return "webhook".to_string(),
-                "emojis" => return "emoji".to_string(),
-                _ => continue,
-            }
-        }
-        "resource".to_string()
-    }
-
-    /// Extract resource ID from Discord API URL
-    fn extract_resource_id(url: &str) -> String {
-        // Find the last numeric ID in the URL path
-        let parts: Vec<&str> = url.split('/').collect();
-        for part in parts.iter().rev() {
-            // Discord IDs are snowflakes (large integers)
-            if part.chars().all(|c| c.is_ascii_digit()) && part.len() > 10 {
-                return (*part).to_string();
-            }
-        }
-        "unknown".to_string()
     }
 }
 
@@ -1564,17 +1656,111 @@ mod tests {
         let client =
             DiscordHttpClient::new("t", None, false).with_api_base("http://127.0.0.1:9/api/v10/");
         assert_eq!(
-            client.url_for("channels/1/messages"),
+            client.url_for("channels/1/messages").unwrap(),
             "http://127.0.0.1:9/api/v10/channels/1/messages"
         );
         assert_eq!(
-            client.url_for("https://discord.com/api/v9/interactions"),
+            client
+                .url_for("https://discord.com/api/v9/interactions")
+                .unwrap(),
             "https://discord.com/api/v9/interactions"
         );
         assert_eq!(
-            DiscordHttpClient::new("t", None, false).url_for("/users/@me"),
+            DiscordHttpClient::new("t", None, false)
+                .url_for("/users/@me")
+                .unwrap(),
             format!("{API_BASE}/users/@me")
         );
+    }
+
+    #[test]
+    fn a_dot_segment_in_a_route_path_is_refused() {
+        let traversals = [
+            "webhooks/1/x/../../channels/2/messages",
+            "webhooks/1/..",
+            "webhooks/1/./x",
+            "webhooks/1/%2e%2E/channels/2/messages",
+            "webhooks/1/.%2e/x",
+            "webhooks/1/x\\..\\..\\channels/2/messages",
+            "webhooks/1/.\t./x",
+            "webhooks/1/.\n.",
+            "webhooks/1/.. ",
+            "invites/..?with_counts=true",
+            "invites/..#x",
+        ];
+        for endpoint in traversals {
+            let naive = format!("api/v10/{endpoint}");
+            let parsed = url::Url::parse(&format!("https://discord.com/{naive}")).unwrap();
+            assert!(
+                parsed.path()[1..].split('/').count() < naive.split('/').count(),
+                "the URL parser should resolve a dot segment in {endpoint:?}, got {}",
+                parsed.path()
+            );
+            assert!(
+                has_dot_segment(endpoint),
+                "{endpoint:?} resolves a dot segment and must be refused"
+            );
+        }
+        // The documented attack: a webhook token that escapes to a user route.
+        let escalation = "webhooks/1/x/../../../channels/2/messages";
+        assert_eq!(
+            url::Url::parse(&format!("https://discord.com/api/v10/{escalation}"))
+                .unwrap()
+                .path(),
+            "/api/v10/channels/2/messages"
+        );
+        let client = DiscordHttpClient::new("t", None, false);
+        assert!(matches!(
+            client.url_for(escalation),
+            Err(DiscordError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn ordinary_route_paths_pass_the_dot_segment_check() {
+        let paths = [
+            "channels/1/messages?before=2&limit=50",
+            "webhooks/1/tok-en_123/slack?wait=true",
+            "webhooks/1/tok/messages/@original",
+            "channels/1/messages/2/reactions/%F0%9F%91%8D/@me",
+            "channels/1/messages/2/reactions/name%3A3/@me",
+            "guilds/1/messages/search?content=a/../b",
+            "users/@me/settings-proto/1",
+            "invites/discord-developers",
+            "https://discord.com/api/v9/interactions",
+            "webhooks/1/a..b/x.y",
+        ];
+        for endpoint in paths {
+            assert!(
+                !has_dot_segment(endpoint),
+                "{endpoint:?} has no dot segment and must be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_key_holds_a_hash_of_its_token_not_the_token() {
+        let key = |endpoint| Ratelimit::get_route_key(&Method::POST, endpoint);
+        for endpoint in [
+            "webhooks/1/SECRET?wait=true",
+            "webhooks/1/SECRET/messages/2",
+            "interactions/3/SECRET/callback",
+        ] {
+            let key = key(endpoint);
+            assert!(
+                !key.contains("SECRET"),
+                "the bucket key holds the token: {key}"
+            );
+            let logged = redact_url_token(&key);
+            assert!(!logged.contains("SECRET"), "{key} is logged as {logged}");
+        }
+        assert_ne!(
+            key("webhooks/1/A/messages/@original"),
+            key("webhooks/1/B/messages/@original"),
+            "two interactions' follow-ups share the application's webhook id but not a bucket"
+        );
+        assert_eq!(key("webhooks/1/A?wait=true"), key("webhooks/1/A"));
+        assert_eq!(key("channels/1/messages"), "POST/channels/1/messages");
     }
 
     #[test]
@@ -1587,6 +1773,210 @@ mod tests {
         let bucket = rl.buckets.get("GET /test").unwrap();
         assert_eq!(bucket.remaining, 0);
         assert_eq!(bucket.limit, 5);
-        assert!(bucket.reset_after.unwrap() > 3.0);
+        let left = bucket.reset_at - Instant::now();
+        assert!(
+            left > Duration::from_secs(3) && left <= Duration::from_millis(3500),
+            "{left:?}"
+        );
+    }
+
+    /// Rate-limit headers as Discord sends them on a bucket left at zero.
+    fn exhausted(reset_after: &'static str, reset: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        headers.insert("x-ratelimit-limit", HeaderValue::from_static("1"));
+        headers.insert(
+            "x-ratelimit-reset-after",
+            HeaderValue::from_static(reset_after),
+        );
+        headers.insert("x-ratelimit-reset", HeaderValue::from_static(reset));
+        headers
+    }
+
+    #[test]
+    fn reset_after_wins_over_an_epoch_reset_from_another_clock() {
+        let rl = Ratelimit::default();
+        // An epoch far in the future, as a local clock running slow would see it.
+        rl.post_hook("k", &exhausted("2", "99999999999"));
+        let left = rl.buckets.get("k").unwrap().reset_at - Instant::now();
+        assert!(left <= Duration::from_secs(2), "{left:?}");
+
+        let mut epoch_only = exhausted("0", "0");
+        epoch_only.remove("x-ratelimit-reset-after");
+        rl.post_hook("k", &epoch_only);
+        assert!(
+            rl.buckets.get("k").unwrap().reset_at <= Instant::now(),
+            "without Reset-After the epoch is read against the local clock"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_finite_or_huge_rate_limit_headers_do_not_panic() {
+        for value in ["NaN", "inf", "-inf", "1e300"] {
+            let header = HeaderValue::from_static(value);
+            let mut headers = HeaderMap::new();
+            headers.insert("retry-after", header.clone());
+            let info = DiscordHttpClient::extract_rate_limit_info(&headers);
+            assert!(
+                info.retry_after.is_finite(),
+                "{value}: {}",
+                info.retry_after
+            );
+
+            let rl = Ratelimit::default();
+            rl.post_hook("k", &exhausted(value, value));
+            let fallback: f64 = value.parse().unwrap();
+            rl.record_429("k", &exhausted(value, value), fallback);
+            let waited =
+                tokio::time::timeout(Duration::from_secs(1), rl.pre_hook(&Method::GET, "k", "k"))
+                    .await
+                    .unwrap_or_else(|_| panic!("{value}: pre_hook hung"));
+            assert!(waited.is_ok(), "{value}: {waited:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bucket_reset_over_30_s_away_is_returned_not_slept_through() {
+        let rl = Ratelimit::default();
+        rl.post_hook("k", &exhausted("600", "0"));
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            rl.pre_hook(&Method::PATCH, "channels/1", "k"),
+        )
+        .await
+        .expect("pre_hook returns at once");
+        match result {
+            Err(DiscordError::RateLimited { retry_after, .. }) => {
+                assert!(retry_after > 590.0 && retry_after <= 600.0, "{retry_after}")
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_take_the_slots_the_last_answer_left() {
+        let rl = Ratelimit::default();
+        let mut headers = exhausted("20", "0");
+        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("2"));
+        headers.insert("x-ratelimit-limit", HeaderValue::from_static("5"));
+        rl.post_hook("k", &headers);
+        for _ in 0..2 {
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                rl.pre_hook(&Method::POST, "channels/1/messages", "k"),
+            )
+            .await
+            .expect("a slot is left, so the request goes at once")
+            .unwrap();
+        }
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                rl.pre_hook(&Method::POST, "channels/1/messages", "k"),
+            )
+            .await
+            .is_err(),
+            "the third request waits for the reset although no answer said 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shared_scope_429_is_not_counted_toward_the_invalid_request_budget() {
+        let client = DiscordHttpClient::new("t", None, false);
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("1"));
+        headers.insert("x-ratelimit-scope", HeaderValue::from_static("shared"));
+        client.note_429("k", &headers).await.unwrap();
+        assert_eq!(client.invalid_request_count().await, 0);
+
+        headers.insert("x-ratelimit-scope", HeaderValue::from_static("user"));
+        client.note_429("k", &headers).await.unwrap();
+        assert_eq!(client.invalid_request_count().await, 1);
+    }
+
+    #[test]
+    fn buckets_whose_reset_passed_are_dropped_when_another_is_stored() {
+        let rl = Ratelimit::default();
+        let bucket = |reset_at| RatelimitingBucket {
+            remaining: 0,
+            limit: 1,
+            reset_at,
+        };
+        rl.buckets.insert("old".to_string(), bucket(Instant::now()));
+        rl.buckets.insert(
+            "live".to_string(),
+            bucket(Instant::now() + Duration::from_secs(60)),
+        );
+        rl.post_hook("new", &exhausted("1", "0"));
+        assert!(rl.buckets.get("old").is_none());
+        assert!(rl.buckets.get("live").is_some());
+        assert!(rl.buckets.get("new").is_some());
+    }
+
+    #[test]
+    fn a_404_names_the_resource_discord_names() {
+        let case = |url: &str, body: &str| match not_found(url, body) {
+            DiscordError::NotFound {
+                resource_type,
+                id,
+                code,
+                message,
+            } => (resource_type, id, code, message),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            case(
+                "https://discord.com/api/v10/channels/1/messages/2",
+                r#"{"message":"Unknown Message","code":10008}"#
+            ),
+            (
+                "message".into(),
+                "2".into(),
+                Some(10008),
+                "Unknown Message".into()
+            )
+        );
+        assert_eq!(
+            case(
+                "https://discord.com/api/v10/channels/1/messages/2",
+                r#"{"message":"Unknown Channel","code":10003}"#
+            ),
+            (
+                "channel".into(),
+                "1".into(),
+                Some(10003),
+                "Unknown Channel".into()
+            )
+        );
+        assert_eq!(
+            case(
+                "guilds/1/members/2/roles/3?x=4",
+                r#"{"message":"Unknown Role","code":10011}"#
+            ),
+            (
+                "role".into(),
+                "3".into(),
+                Some(10011),
+                "Unknown Role".into()
+            )
+        );
+        assert_eq!(
+            case(
+                "https://discord.com/api/v10/webhooks/1/SECRET",
+                r#"{"code":10015}"#
+            )
+            .1,
+            "1",
+            "the id is the webhook's, never its token"
+        );
+        assert_eq!(
+            case("https://discord.com/api/v10/nowhere", ""),
+            (
+                "resource".into(),
+                "unknown".into(),
+                None,
+                "Not Found".into()
+            )
+        );
     }
 }

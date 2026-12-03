@@ -121,8 +121,8 @@ fn decode_bool_value(bytes: &[u8]) -> Result<bool, ProtoDecodeError> {
     Ok(out)
 }
 
-/// Decode a `google.protobuf.Int64Value` wrapper (field 1 varint).
-fn decode_int64_value(bytes: &[u8]) -> Result<u64, ProtoDecodeError> {
+/// Decode a `google.protobuf.UInt64Value` wrapper (field 1 varint).
+fn decode_uint64_value(bytes: &[u8]) -> Result<u64, ProtoDecodeError> {
     let mut pos = 0;
     let mut out = 0u64;
     while pos < bytes.len() {
@@ -152,16 +152,17 @@ fn encode_length_delimited(buf: &mut Vec<u8>, field_number: u32, data: &[u8]) {
     buf.extend_from_slice(data);
 }
 
-/// Wire type 1 (64-bit fixed) — required for timestamp fields 4 and 5
+/// Wire type 1 (64-bit fixed), for the schema's `fixed64` fields.
 fn encode_fixed64(buf: &mut Vec<u8>, field_number: u32, value: u64) {
     encode_varint(buf, ((field_number as u64) << 3) | 1);
     buf.extend_from_slice(&value.to_le_bytes());
 }
 
 /// Custom status settings for Discord
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CustomStatus {
     pub text: String,
+    /// Custom emoji id; field 2, fixed64
     pub emoji_id: Option<u64>,
     pub emoji_name: Option<String>,
     /// Unix timestamp in milliseconds; field 4, fixed64
@@ -200,8 +201,7 @@ impl CustomStatus {
 
         if let Some(emoji_id) = self.emoji_id {
             if emoji_id != 0 {
-                encode_varint(&mut buf, 2u64 << 3);
-                encode_varint(&mut buf, emoji_id);
+                encode_fixed64(&mut buf, 2, emoji_id);
             }
         }
 
@@ -211,7 +211,6 @@ impl CustomStatus {
             }
         }
 
-        // Fields 4 and 5 must be fixed64 (wire type 1), not varint.
         if let Some(expires) = self.expires_at_ms {
             encode_fixed64(&mut buf, 4, expires);
         }
@@ -244,7 +243,7 @@ impl CustomStatus {
                         .map_err(|_| ProtoDecodeError::InvalidUtf8)?
                         .to_string();
                 }
-                (2, 0) => out.emoji_id = Some(read_varint(bytes, &mut pos)?),
+                (2, 1) => out.emoji_id = Some(read_fixed64(bytes, &mut pos)?),
                 (3, 2) => {
                     let raw = read_length_delimited(bytes, &mut pos)?;
                     out.emoji_name = Some(
@@ -263,17 +262,20 @@ impl CustomStatus {
 }
 
 /// User status (online, idle, dnd, invisible)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StatusSettings {
     pub status: String,
     pub custom_status: Option<CustomStatus>,
-    /// Field 3 (BoolValue wrapper): `show_current_game`. When `Some(false)` the
-    /// wrapper is emitted as an empty sub-message (0x1A 0x00) — the form
-    /// Discord's web client serializes when this setting is left at default.
+    /// Field 3 (BoolValue wrapper): `show_current_game`, the "Share your
+    /// detected activities" setting. Discord reads an absent value as `true`;
+    /// `Some(false)` is emitted as an empty wrapper (0x1A 0x00).
     pub show_current_game: Option<bool>,
-    /// Field 5 (Int64Value wrapper): when the status itself should auto-clear,
-    /// in milliseconds since the Unix epoch.
+    /// Field 4 (fixed64): when the status itself (not the custom status)
+    /// auto-clears, in milliseconds since the Unix epoch.
     pub status_expires_at_ms: Option<u64>,
+    /// Field 5 (UInt64Value wrapper): when the status itself was set, in
+    /// milliseconds since the Unix epoch.
+    pub status_created_at_ms: Option<u64>,
 }
 
 impl StatusSettings {
@@ -283,6 +285,7 @@ impl StatusSettings {
             custom_status: None,
             show_current_game: None,
             status_expires_at_ms: None,
+            status_created_at_ms: None,
         }
     }
 
@@ -298,6 +301,11 @@ impl StatusSettings {
 
     pub fn with_status_expires_at(mut self, ms: u64) -> Self {
         self.status_expires_at_ms = Some(ms);
+        self
+    }
+
+    pub fn with_status_created_at(mut self, ms: u64) -> Self {
+        self.status_created_at_ms = Some(ms);
         self
     }
 
@@ -329,9 +337,13 @@ impl StatusSettings {
             encode_length_delimited(&mut buf, 3, &wrap);
         }
 
-        // Field 5: status_expires_at as a wrapped Int64Value (sub-message with
-        // field 1 varint = milliseconds since epoch).
         if let Some(ms) = self.status_expires_at_ms {
+            encode_fixed64(&mut buf, 4, ms);
+        }
+
+        // Field 5: status_created_at as a wrapped UInt64Value (sub-message
+        // with field 1 varint = milliseconds since epoch).
+        if let Some(ms) = self.status_created_at_ms {
             let mut wrap = Vec::new();
             encode_varint(&mut wrap, 1u64 << 3); // field 1, varint
             encode_varint(&mut wrap, ms);
@@ -366,10 +378,12 @@ impl StatusSettings {
                     let inner = read_length_delimited(bytes, &mut pos)?;
                     out.show_current_game = Some(decode_bool_value(inner)?);
                 }
-                // status_expires_at_ms — wrapped Int64Value
+                // status_expires_at_ms — fixed64
+                (4, 1) => out.status_expires_at_ms = Some(read_fixed64(bytes, &mut pos)?),
+                // status_created_at_ms — wrapped UInt64Value
                 (5, 2) => {
                     let inner = read_length_delimited(bytes, &mut pos)?;
-                    out.status_expires_at_ms = Some(decode_int64_value(inner)?);
+                    out.status_created_at_ms = Some(decode_uint64_value(inner)?);
                 }
                 (_, w) => skip_field(bytes, &mut pos, w)?,
             }
@@ -482,11 +496,13 @@ mod tests {
     //       21 4F 19 A3 D8 9D 01 00 00       expires_at_ms (field 4, fixed64)
     //       29 4F 5F C7 D7 9D 01 00 00       created_at_ms (field 5, fixed64)
     //     1A 00                             show_current_game (field 3, empty BoolValue)
-    //     2A 07 08 EF DB AD 83 91 33        status_expires_at_ms (field 5, Int64Value)
+    //     2A 07 08 EF DB AD 83 91 33        status_created_at_ms (field 5, UInt64Value)
     // ---------------------------------------------------------------------
     const STUDYPHIM_CURL_B64: &str =
         "WjQKCAoGb25saW5lEh0KCXN0dWR5cGhpbSFPGaPYnQEAAClPX8fXnQEAABoAKgcI79utg5Ez";
-    const STALE_STATUS_EXPIRES_AT_MS: u64 = 1_756_917_100_015;
+    /// StatusSettings field 5: when the account last set its status, long
+    /// before the custom status in these captures.
+    const STATUS_CREATED_AT_MS: u64 = 1_756_917_100_015;
 
     fn studyphim_settings() -> PreloadedUserSettings {
         let custom = CustomStatus::new("studyphim")
@@ -495,7 +511,7 @@ mod tests {
         let status = StatusSettings::new("online")
             .with_custom_status(custom)
             .with_show_current_game(false)
-            .with_status_expires_at(STALE_STATUS_EXPIRES_AT_MS);
+            .with_status_created_at(STATUS_CREATED_AT_MS);
         PreloadedUserSettings::with_status(status)
     }
 
@@ -543,7 +559,7 @@ mod tests {
         assert_eq!(bytes[43], 0x1A);
         assert_eq!(bytes[44], 0x00);
 
-        // StatusSettings.status_expires_at_ms (field 5, Int64Value).
+        // StatusSettings.status_created_at_ms (field 5, UInt64Value).
         assert_eq!(bytes[45], 0x2A);
         assert_eq!(bytes[46], 0x07);
         assert_eq!(bytes[47], 0x08);
@@ -565,7 +581,7 @@ mod tests {
     //       21 7C 4C 04 D8 9D 01 00 00       expires_at_ms (field 4, fixed64)
     //       29 FC 5D CD D7 9D 01 00 00       created_at_ms (field 5, fixed64)
     //     1A 00                             show_current_game (field 3, empty BoolValue)
-    //     2A 07 08 EF DB AD 83 91 33        status_expires_at_ms (field 5, Int64Value)
+    //     2A 07 08 EF DB AD 83 91 33        status_created_at_ms (field 5, UInt64Value)
     // ---------------------------------------------------------------------
     const STATUS_TEST_1_CURL_B64: &str =
         "WjgKCAoGb25saW5lEiEKDXN0YXR1cyB0ZXN0IDEhfEwE2J0BAAAp/F3N150BAAAaACoHCO/brYORMw==";
@@ -579,7 +595,7 @@ mod tests {
         let status = StatusSettings::new("online")
             .with_custom_status(custom)
             .with_show_current_game(false)
-            .with_status_expires_at(STALE_STATUS_EXPIRES_AT_MS);
+            .with_status_created_at(STATUS_CREATED_AT_MS);
         PreloadedUserSettings::with_status(status)
     }
 
@@ -630,7 +646,7 @@ mod tests {
         assert_eq!(bytes[47], 0x1A);
         assert_eq!(bytes[48], 0x00);
 
-        // StatusSettings.status_expires_at_ms (field 5, Int64Value).
+        // StatusSettings.status_created_at_ms (field 5, UInt64Value).
         assert_eq!(bytes[49], 0x2A);
         assert_eq!(bytes[50], 0x07);
         assert_eq!(bytes[51], 0x08);
@@ -638,13 +654,13 @@ mod tests {
         assert_eq!(bytes.len(), 58);
     }
 
-    // The Int64Value varint payload `08 EF DB AD 83 91 33` decodes to a single
+    // The UInt64Value varint payload `08 EF DB AD 83 91 33` decodes to a single
     // millisecond timestamp; locking the value down keeps regressions in the
     // varint encoder honest.
     #[test]
-    fn test_status_expires_at_varint_value() {
+    fn test_status_created_at_varint_value() {
         let mut buf = Vec::new();
-        encode_varint(&mut buf, STALE_STATUS_EXPIRES_AT_MS);
+        encode_varint(&mut buf, STATUS_CREATED_AT_MS);
         assert_eq!(buf, vec![0xEF, 0xDB, 0xAD, 0x83, 0x91, 0x33]);
     }
 
@@ -670,10 +686,8 @@ mod tests {
         let status = decoded.status.as_ref().expect("status sub-message present");
         assert_eq!(status.status, "online");
         assert_eq!(status.show_current_game, Some(false));
-        assert_eq!(
-            status.status_expires_at_ms,
-            Some(STALE_STATUS_EXPIRES_AT_MS)
-        );
+        assert_eq!(status.status_created_at_ms, Some(STATUS_CREATED_AT_MS));
+        assert_eq!(status.status_expires_at_ms, None);
 
         let custom = status
             .custom_status
@@ -702,10 +716,8 @@ mod tests {
         let status = decoded.status.as_ref().expect("status sub-message present");
         assert_eq!(status.status, "online");
         assert_eq!(status.show_current_game, Some(false));
-        assert_eq!(
-            status.status_expires_at_ms,
-            Some(STALE_STATUS_EXPIRES_AT_MS)
-        );
+        assert_eq!(status.status_created_at_ms, Some(STATUS_CREATED_AT_MS));
+        assert_eq!(status.status_expires_at_ms, None);
 
         let custom = status
             .custom_status
@@ -732,10 +744,8 @@ mod tests {
         // PATCH body back).
         assert_eq!(status.status, "online");
         assert_eq!(status.show_current_game, Some(false));
-        assert_eq!(
-            status.status_expires_at_ms,
-            Some(STALE_STATUS_EXPIRES_AT_MS)
-        );
+        assert_eq!(status.status_created_at_ms, Some(STATUS_CREATED_AT_MS));
+        assert_eq!(status.status_expires_at_ms, None);
 
         let custom = status
             .custom_status
@@ -763,6 +773,41 @@ mod tests {
         assert_eq!(decoded.emoji_name, custom.emoji_name);
         assert_eq!(decoded.expires_at_ms, custom.expires_at_ms);
         assert_eq!(decoded.created_at_ms, custom.created_at_ms);
+    }
+
+    // Discord's schema makes CustomStatus.emoji_id (field 2) a fixed64.
+    #[test]
+    fn test_custom_status_emoji_id_is_fixed64() {
+        let mut custom = CustomStatus::new("");
+        custom.emoji_id = Some(0x0102_0304_0506_0708);
+        let bytes = custom.encode();
+        assert_eq!(
+            bytes,
+            [0x11, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01],
+            "field 2 must use wire type 1 (tag 0x11), little-endian"
+        );
+        assert_eq!(
+            CustomStatus::decode(&bytes).unwrap().emoji_id,
+            custom.emoji_id
+        );
+    }
+
+    // StatusSettings.status_expires_at_ms is field 4 (fixed64); field 5 is the
+    // creation time.
+    #[test]
+    fn test_status_expiry_and_creation_fields() {
+        let status = StatusSettings::new("")
+            .with_status_expires_at(0x0102_0304_0506_0708)
+            .with_status_created_at(1);
+        let bytes = status.encode();
+        assert_eq!(
+            bytes,
+            [
+                0x21, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // field 4
+                0x2A, 0x02, 0x08, 0x01, // field 5
+            ]
+        );
+        assert_eq!(StatusSettings::decode(&bytes).unwrap(), status);
     }
 
     // The decoder must reject truncated input rather than panic.

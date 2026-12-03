@@ -9,15 +9,21 @@
 //! - `DiscordHttpClient` — HTTP only; every call hits the API.
 //!
 //! # Example
-//! ```ignore
+//! ```no_run
+//! use discord_user::cache_http::CacheHttp;
+//! use discord_user::GuildId;
+//!
 //! async fn show_guild(ctx: &impl CacheHttp, id: &GuildId) {
 //!     if let Ok(guild) = ctx.guild(id).await {
 //!         println!("{}", guild.name.unwrap_or_default());
 //!     }
 //! }
+//!
+//! # async fn example(user: discord_user::DiscordUser, guild_id: GuildId) {
 //! // Works with DiscordUser (cache-first) or bare &DiscordHttpClient (HTTP only):
 //! show_guild(&user, &guild_id).await;
 //! show_guild(user.http(), &guild_id).await;
+//! # }
 //! ```
 
 use crate::{

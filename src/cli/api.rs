@@ -11,9 +11,10 @@
 //! through this module) because it must run before a token exists in the
 //! resolution chain.
 
+use std::future::Future;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use rand::Rng;
 use serde::de::DeserializeOwned;
 use tracing::debug;
@@ -35,6 +36,9 @@ pub struct ReadOnlyHttp {
 
 impl ReadOnlyHttp {
     pub fn new(token: &str) -> Self {
+        // No X-Super-Properties, as with a `DiscordUser` that does not set
+        // one: the library has no default to send, and building one needs
+        // the client build number fetched from discord.com on every run.
         Self {
             inner: DiscordHttpClient::new(token, None, false),
         }
@@ -57,26 +61,12 @@ pub fn parse_snowflake(s: &str) -> Result<u64> {
 
 /// Validate a message content string doesn't exceed Discord's limits.
 pub fn validate_content(content: &str) -> Result<()> {
-    const MAX_CONTENT_LEN: usize = 2000;
-    if content.len() > MAX_CONTENT_LEN {
+    const MAX_CONTENT_CHARS: usize = 2000;
+    // Discord counts characters, not UTF-8 bytes.
+    let chars = content.chars().count();
+    if chars > MAX_CONTENT_CHARS {
         return Err(anyhow!(
-            "Message content exceeds {MAX_CONTENT_LEN} characters ({} chars)",
-            content.len()
-        ));
-    }
-    Ok(())
-}
-
-/// Validate a file size doesn't exceed Discord's attachment limit.
-pub fn validate_file_size(path: &std::path::Path) -> Result<()> {
-    const MAX_FILE_SIZE: u64 = 25 * 1024 * 1024; // Discord's 25MB limit
-    let metadata = std::fs::metadata(path)
-        .with_context(|| format!("Cannot read file metadata: {}", path.display()))?;
-    if metadata.len() > MAX_FILE_SIZE {
-        return Err(anyhow!(
-            "File {} exceeds Discord's 25MB limit ({:.1} MB)",
-            path.display(),
-            metadata.len() as f64 / 1_048_576.0
+            "Message content exceeds {MAX_CONTENT_CHARS} characters ({chars} characters)"
         ));
     }
     Ok(())
@@ -159,6 +149,11 @@ fn guess_mime(path: &std::path::Path) -> &'static str {
     }
 }
 
+/// The largest attachment any account can upload (Nitro), 500 MiB. The
+/// account's own limit depends on its plan and the guild's boosts, so
+/// Discord reports a file under this that is still too large.
+const MAX_UPLOAD_BYTES: u64 = 500 * 1024 * 1024;
+
 /// Read a file and build its `attachments[]` metadata entry plus the matching
 /// `files[i]` multipart part. Returns `(metadata, part_name, part)`. Validates
 /// the file exists/readable and has a usable filename, failing fast otherwise.
@@ -166,6 +161,17 @@ fn build_file_part(
     index: usize,
     path: &std::path::Path,
 ) -> Result<(serde_json::Value, String, reqwest::multipart::Part)> {
+    // Checked before reading: the whole file is held in memory.
+    let size = std::fs::metadata(path)
+        .with_context(|| format!("reading attachment {}", path.display()))?
+        .len();
+    if size > MAX_UPLOAD_BYTES {
+        bail!(
+            "attachment {} is {} MiB; Discord takes at most 500 MiB per file",
+            path.display(),
+            size / (1024 * 1024)
+        );
+    }
     let bytes =
         std::fs::read(path).with_context(|| format!("reading attachment {}", path.display()))?;
     let filename = path
@@ -215,6 +221,8 @@ impl MessageOptions {
         body["flags"] = serde_json::json!(self.flags());
         if let Some(n) = &self.nonce {
             body["nonce"] = serde_json::json!(n);
+            // Without it Discord only echoes the nonce back and posts a duplicate.
+            body["enforce_nonce"] = serde_json::json!(true);
         }
         if self.suppress_mentions {
             body["allowed_mentions"] = serde_json::json!({ "parse": [] });
@@ -254,15 +262,23 @@ impl Api {
             .await
     }
 
-    /// Lists text-class channels (types 0/5/15) sorted by `position`.
-    pub async fn list_text_channels(&self, guild_id: &str) -> Result<Vec<ChannelDto>> {
+    /// Every channel of a guild (threads are not listed), sorted by `position`.
+    pub async fn list_guild_channels(&self, guild_id: &str) -> Result<Vec<ChannelDto>> {
         let gid = parse_snowflake(guild_id)?;
         let mut chans: Vec<ChannelDto> = self
             .http
             .get::<Vec<ChannelDto>>(Route::GetGuildChannels { guild_id: gid })
             .await?;
-        chans.retain(|c| matches!(c.type_, 0 | 5 | 15));
         chans.sort_by_key(|c| c.position);
+        Ok(chans)
+    }
+
+    /// Lists text-class channels (types 0/5/15) sorted by `position`,
+    /// leaving out the ones hidden from the account, whose real name and
+    /// messages it cannot see.
+    pub async fn list_text_channels(&self, guild_id: &str) -> Result<Vec<ChannelDto>> {
+        let mut chans = self.list_guild_channels(guild_id).await?;
+        chans.retain(|c| matches!(c.type_, 0 | 5 | 15) && !c.is_hidden());
         Ok(chans)
     }
 
@@ -275,13 +291,24 @@ impl Api {
         limit: u32,
     ) -> Result<Vec<StoredMessage>> {
         let page = self
-            .fetch_messages_page(channel_id, after, None, limit, &ChannelContext::default())
+            .fetch_messages_page(
+                channel_id,
+                after,
+                None,
+                limit,
+                &ChannelContext::default(),
+                |_| Ok(()),
+            )
             .await?;
         Ok(page.messages)
     }
 
     /// Paginated fetch with optional `before` cursor (for backfill) and
     /// caller-supplied channel context (so rows arrive pre-annotated).
+    ///
+    /// Each page goes to `store`, oldest message first, before the next one
+    /// is requested, so a failure part-way loses at most the page in flight.
+    /// The returned messages are all pages, oldest first.
     pub async fn fetch_messages_page(
         &self,
         channel_id: &str,
@@ -289,81 +316,29 @@ impl Api {
         before: Option<&str>,
         limit: u32,
         ctx: &ChannelContext,
+        store: impl FnMut(&[StoredMessage]) -> Result<()>,
     ) -> Result<FetchedPage> {
         let cid = parse_snowflake(channel_id)?;
-        let mut all: Vec<StoredMessage> = Vec::new();
-        let mut remaining = limit;
-        let mut after_cursor: Option<u64> = after.map(parse_snowflake).transpose()?;
-        let mut before_cursor: Option<u64> = before.map(parse_snowflake).transpose()?;
-        let use_after = after_cursor.is_some();
-        let mut hit_limit = false;
-        let mut oldest_id: Option<u64> = None;
-
-        while remaining > 0 {
-            let batch_limit = remaining.min(100);
+        let after = after.map(parse_snowflake).transpose()?;
+        let before = before.map(parse_snowflake).transpose()?;
+        let fetch = |after: Option<u64>, before: Option<u64>, batch_limit: u32| async move {
+            debug!(
+                "fetch_messages: channel={} after={:?} before={:?} limit={}",
+                channel_id, after, before, batch_limit
+            );
             let route = Route::GetMessages {
                 channel_id: cid,
                 limit: Some(batch_limit),
-                before: if use_after { None } else { before_cursor },
-                after: after_cursor,
+                before,
+                after,
             };
-            debug!(
-                "fetch_messages: channel={} after={:?} before={:?} limit={}",
-                channel_id, after_cursor, before_cursor, batch_limit
-            );
             let page: Vec<MessageRaw> = self.http.get::<Vec<MessageRaw>>(route).await?;
-            if page.is_empty() {
-                break;
-            }
-            for raw in &page {
-                all.push(StoredMessage::from_raw_with_ctx(raw, channel_id, ctx));
-            }
-            let page_len = page.len() as u32;
-            remaining = remaining.saturating_sub(page_len);
-
-            // Discord returns newest-first by default, but when `after=` is
-            // supplied it returns oldest-first. Pick numeric extremes
-            // regardless of order — these are the safe cursors.
-            let max_id_in_page = page.iter().filter_map(|m| m.id.parse::<u64>().ok()).max();
-            let min_id_in_page = page.iter().filter_map(|m| m.id.parse::<u64>().ok()).min();
-            // `oldest_msg_id` is the resume cursor for *backward* pagination
-            // (`dc history`). Only populate it when we are walking backward —
-            // a forward sync's minimum is the *start* of its window, not the
-            // tail to resume from. Mixing them poisoned the history cursor.
-            if !use_after {
-                if let Some(min) = min_id_in_page {
-                    oldest_id = Some(oldest_id.map_or(min, |o| o.min(min)));
-                }
-            }
-
-            if (page_len as u32) < batch_limit {
-                break;
-            }
-
-            if remaining == 0 {
-                // We exited because `limit` ran out; tell the caller.
-                hit_limit = true;
-                break;
-            }
-
-            if use_after {
-                after_cursor = max_id_in_page;
-            } else {
-                before_cursor = min_id_in_page;
-            }
-
-            // Polite jittered backoff between pages.
-            let sleep_ms = rand::rng().random_range(300u64..1000u64);
-            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-        }
-
-        // Sort ascending by snowflake numeric value before returning.
-        all.sort_by_key(|m| m.msg_id.parse::<u128>().unwrap_or(0));
-        Ok(FetchedPage {
-            messages: all,
-            hit_limit,
-            oldest_msg_id: oldest_id.map(|n| n.to_string()),
-        })
+            Ok(page
+                .iter()
+                .map(|raw| StoredMessage::from_raw_with_ctx(raw, channel_id, ctx))
+                .collect())
+        };
+        paginate(after, before, limit, fetch, store).await
     }
 
     /// One-shot single-channel fetch — used to populate channel name when
@@ -375,48 +350,36 @@ impl Api {
             .await
     }
 
-    /// Look up a channel's parent guild + names in one shot. Returns
-    /// `Ok(ChannelContext { guild_id: None, .. })` for DMs/group DMs (i.e.
-    /// no enclosing guild was found). Errors propagate — callers must NOT
-    /// silently `unwrap_or_default()`, otherwise rows lose all metadata.
+    /// Look up a channel's parent guild + names. Returns
+    /// `Ok(ChannelContext { guild_id: None, .. })` for DMs and group DMs.
+    /// Errors propagate — callers must NOT silently `unwrap_or_default()`,
+    /// otherwise rows lose all metadata.
     ///
-    /// Cost is O(guilds × channels). Cache the result per CLI invocation
-    /// when calling more than once.
+    /// One request for a DM, two for a guild channel or thread. When only
+    /// the second fails, it warns and leaves out the guild name.
     pub async fn resolve_channel_context(&self, channel_id: &str) -> Result<ChannelContext> {
         let chan = self.get_channel(channel_id).await?;
-        let guilds = self.list_guilds().await?;
-        for g in &guilds {
-            let gid = match parse_snowflake(&g.id) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            // Don't swallow the per-guild error silently — log it. A
-            // missing-permission guild is fine to skip; transport errors
-            // should bubble.
-            let chans: Vec<ChannelDto> = match self
-                .http
-                .get::<Vec<ChannelDto>>(Route::GetGuildChannels { guild_id: gid })
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    debug!("skipping guild {} for channel lookup: {}", g.id, e);
-                    continue;
+        let guild_name = match chan.guild_id.as_deref() {
+            Some(gid) => {
+                let route = Route::GetGuild {
+                    guild_id: parse_snowflake(gid)?,
+                    with_counts: false,
+                };
+                match self.http.get::<GuildSummary>(route).await {
+                    Ok(guild) => Some(guild.name),
+                    Err(e) => {
+                        crate::cli::output::warn(&format!(
+                            "could not fetch the name of guild {gid} ({e}); rows will lack it"
+                        ));
+                        None
+                    }
                 }
-            };
-            if chans.iter().any(|c| c.id == channel_id) {
-                return Ok(ChannelContext {
-                    guild_id: Some(g.id.clone()),
-                    guild_name: Some(g.name.clone()),
-                    channel_name: chan.name.clone(),
-                });
             }
-        }
-        // Found channel but no enclosing guild — DM, group DM, or a guild
-        // we no longer have access to.
+            None => None,
+        };
         Ok(ChannelContext {
-            guild_id: None,
-            guild_name: None,
+            guild_id: chan.guild_id,
+            guild_name,
             channel_name: chan.name,
         })
     }
@@ -445,6 +408,51 @@ impl Api {
             .await
     }
 
+    /// Every member of a guild, paged with `after` (1000 per request).
+    pub async fn list_all_guild_members(&self, guild_id: &str) -> Result<Vec<GuildMemberDto>> {
+        const PAGE: usize = 1000;
+        let gid = parse_snowflake(guild_id)?;
+        let mut members: Vec<GuildMemberDto> = Vec::new();
+        // Discord's cursor is the highest user id of the previous page.
+        let mut after: u64 = 0;
+        loop {
+            let path = format!("guilds/{gid}/members?limit={PAGE}&after={after}");
+            let page: Vec<GuildMemberDto> = self.http.get(Route::Custom(path.into())).await?;
+            let full = page.len() == PAGE;
+            let highest = page
+                .iter()
+                .filter_map(|m| m.user.as_ref()?.id.parse::<u64>().ok())
+                .max();
+            members.extend(page);
+            match highest {
+                Some(id) if full && id > after => after = id,
+                _ => return Ok(members),
+            }
+        }
+    }
+
+    /// One search request. While Discord is still indexing the guild it
+    /// answers 202 with code 110000 and `retry_after`; that is waited out a
+    /// few times before giving up with a clear error.
+    async fn search(&self, route: Route<'_>) -> Result<SearchResponse> {
+        const INDEX_NOT_READY: u64 = 110_000;
+        const MAX_WAITS: u32 = 3;
+        let mut waits = 0;
+        loop {
+            let resp: SearchResponse = self.http.get(route.clone()).await?;
+            if resp.code != Some(INDEX_NOT_READY) {
+                return Ok(resp);
+            }
+            let wait = resp.retry_after.unwrap_or(0.0).clamp(1.0, 10.0);
+            if waits == MAX_WAITS {
+                bail!("Discord is still indexing this guild for search; try again in {wait:.0}s");
+            }
+            waits += 1;
+            debug!("search index not ready, waiting {wait}s");
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+    }
+
     pub async fn search_guild_messages(
         &self,
         guild_id: &str,
@@ -454,9 +462,8 @@ impl Api {
     ) -> Result<Vec<StoredMessage>> {
         let gid = parse_snowflake(guild_id)?;
         let cid = channel_id.map(parse_snowflake).transpose()?;
-        let resp: SearchResponse = self
-            .http
-            .get::<SearchResponse>(Route::SearchGuildMessages {
+        let resp = self
+            .search(Route::SearchGuildMessages {
                 guild_id: gid,
                 content,
                 channel_id: cid,
@@ -478,7 +485,9 @@ impl Api {
     /// exposes: `content`, `author_id`, `mentions`, `has:` (link/embed/file/
     /// image/video/sound), `channel_id`, `pinned`, and `before`/`after`
     /// snowflake cursors. All are optional. Builds the query manually since the
-    /// typed `SearchGuildMessages` route only carries `content`.
+    /// typed `SearchGuildMessages` route only carries `content`. Discord
+    /// returns at most 25 hits per request, so larger limits page with
+    /// `offset` (which Discord caps at 9975).
     #[allow(clippy::too_many_arguments)]
     pub async fn search_guild_messages_advanced(
         &self,
@@ -524,19 +533,29 @@ impl Api {
             parse_snowflake(a)?;
             params.push(format!("min_id={}", a));
         }
-        params.push(format!("limit={}", limit.min(25)));
-        let url = format!("guilds/{}/messages/search?{}", gid, params.join("&"));
-
-        let resp: SearchResponse = self
-            .http
-            .get::<SearchResponse>(Route::Custom(url.into()))
-            .await?;
+        const PAGE: u64 = 25;
+        const MAX_OFFSET: u64 = 9975;
+        let filters: String = params.iter().map(|p| format!("&{p}")).collect();
+        let limit = u64::from(limit);
         let mut results = Vec::new();
-        for group in &resp.messages {
-            for raw in group {
-                let ch = raw.channel_id.as_deref().unwrap_or("");
-                results.push(StoredMessage::from_raw(raw, ch));
+        let mut offset: u64 = 0;
+        while offset < limit && offset <= MAX_OFFSET {
+            let page_size = (limit - offset).min(PAGE);
+            let url =
+                format!("guilds/{gid}/messages/search?limit={page_size}&offset={offset}{filters}");
+            let resp = self.search(Route::Custom(url.into())).await?;
+            let hits = resp.messages.len() as u64;
+            for group in &resp.messages {
+                for raw in group {
+                    let ch = raw.channel_id.as_deref().unwrap_or("");
+                    results.push(StoredMessage::from_raw(raw, ch));
+                }
             }
+            offset += hits;
+            if hits < page_size || offset >= resp.total_results {
+                break;
+            }
+            polite_pause().await;
         }
         Ok(results)
     }
@@ -628,7 +647,10 @@ impl Api {
     pub async fn get_scheduled_events(&self, guild_id: &str) -> Result<Vec<ScheduledEventDto>> {
         let gid = parse_snowflake(guild_id)?;
         self.http
-            .get::<Vec<ScheduledEventDto>>(Route::GetGuildScheduledEvents { guild_id: gid })
+            .get::<Vec<ScheduledEventDto>>(Route::GetGuildScheduledEvents {
+                guild_id: gid,
+                with_user_count: false,
+            })
             .await
     }
 
@@ -637,25 +659,111 @@ impl Api {
             return Ok(guild.to_string());
         }
         let guilds = self.list_guilds().await?;
-        let needle = guild.to_lowercase();
-        let matches: Vec<_> = guilds
+        pick_guild(&guilds, guild)
+    }
+}
+
+/// The id of the guild `name` refers to: the one whose name matches it
+/// exactly (ignoring case), else the one whose name contains it.
+fn pick_guild(guilds: &[GuildSummary], name: &str) -> Result<String> {
+    let needle = name.to_lowercase();
+    let mut matches: Vec<&GuildSummary> = guilds
+        .iter()
+        .filter(|g| g.name.to_lowercase() == needle)
+        .collect();
+    if matches.is_empty() {
+        matches = guilds
             .iter()
             .filter(|g| g.name.to_lowercase().contains(&needle))
             .collect();
-        match matches.len() {
-            0 => Err(anyhow!("Guild '{}' not found.", guild)),
-            1 => Ok(matches[0].id.clone()),
-            n => {
-                let names: Vec<String> = matches.iter().map(|g| g.name.clone()).collect();
-                Err(anyhow!(
-                    "{} guilds match '{}': {}. Use a guild ID instead.",
-                    n,
-                    guild,
-                    names.join(", ")
-                ))
-            }
+    }
+    match matches.as_slice() {
+        [] => Err(anyhow!("Guild '{}' not found.", name)),
+        [guild] => Ok(guild.id.clone()),
+        many => {
+            let names: Vec<&str> = many.iter().map(|g| g.name.as_str()).collect();
+            Err(anyhow!(
+                "{} guilds match '{}': {}. Use a guild ID instead.",
+                many.len(),
+                name,
+                names.join(", ")
+            ))
         }
     }
+}
+
+/// Jittered pause between the requests of a multi-page read.
+async fn polite_pause() {
+    let sleep_ms = rand::rng().random_range(300u64..1000u64);
+    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+}
+
+/// The paging loop of [`Api::fetch_messages_page`]. `fetch` gets the
+/// `after` and `before` cursors and a page size, and returns that page.
+async fn paginate<Page: Future<Output = Result<Vec<StoredMessage>>>>(
+    mut after: Option<u64>,
+    mut before: Option<u64>,
+    limit: u32,
+    mut fetch: impl FnMut(Option<u64>, Option<u64>, u32) -> Page,
+    mut store: impl FnMut(&[StoredMessage]) -> Result<()>,
+) -> Result<FetchedPage> {
+    // With `after`, walk forward and leave `before` out.
+    let forward = after.is_some();
+    if forward {
+        before = None;
+    }
+    let mut all: Vec<StoredMessage> = Vec::new();
+    let mut remaining = limit;
+    let mut hit_limit = false;
+    let mut oldest_id: Option<u64> = None;
+
+    while remaining > 0 {
+        let batch_limit = remaining.min(100);
+        let mut page = fetch(after, before, batch_limit).await?;
+        if page.is_empty() {
+            break;
+        }
+        // Discord returns newest-first, or oldest-first with `after=`.
+        page.sort_by_key(|m| m.msg_id.parse::<u128>().unwrap_or(0));
+        store(&page)?;
+        let page_len = page.len() as u32;
+        remaining = remaining.saturating_sub(page_len);
+
+        let ids = page.iter().filter_map(|m| m.msg_id.parse::<u64>().ok());
+        let min_id_in_page = ids.clone().min();
+        let max_id_in_page = ids.max();
+        // `oldest_msg_id` is the resume cursor for *backward* pagination
+        // (`dc history`). A forward sync's minimum is the *start* of its
+        // window, not the tail to resume from.
+        if !forward {
+            if let Some(min) = min_id_in_page {
+                oldest_id = Some(oldest_id.map_or(min, |o| o.min(min)));
+            }
+        }
+        all.extend(page);
+
+        if page_len < batch_limit {
+            break;
+        }
+        if remaining == 0 {
+            // We exited because `limit` ran out; tell the caller.
+            hit_limit = true;
+            break;
+        }
+        if forward {
+            after = max_id_in_page;
+        } else {
+            before = min_id_in_page;
+        }
+        polite_pause().await;
+    }
+
+    all.sort_by_key(|m| m.msg_id.parse::<u128>().unwrap_or(0));
+    Ok(FetchedPage {
+        messages: all,
+        hit_limit,
+        oldest_msg_id: oldest_id.map(|n| n.to_string()),
+    })
 }
 
 /// Newtype that exposes the mutating verbs of `DiscordHttpClient`.
@@ -1026,6 +1134,31 @@ impl WriteApi {
             .await
     }
 
+    /// Fresh signed URLs for up to 50 attachment links
+    /// (`POST /attachments/refresh-urls`). Stored CDN URLs expire about a day
+    /// after they were fetched. Returns `(original, refreshed)` pairs.
+    pub async fn refresh_attachment_urls(&self, urls: &[String]) -> Result<Vec<(String, String)>> {
+        #[derive(serde::Deserialize)]
+        struct Refreshed {
+            original: String,
+            refreshed: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Response {
+            refreshed_urls: Vec<Refreshed>,
+        }
+        let body = serde_json::json!({ "attachment_urls": urls });
+        let response: Response = self
+            .http
+            .post(Route::Custom("attachments/refresh-urls".into()), body)
+            .await?;
+        Ok(response
+            .refreshed_urls
+            .into_iter()
+            .map(|r| (r.original, r.refreshed))
+            .collect())
+    }
+
     /// Raw HTTP handle for the per-domain write modules in `cli/api_*.rs`.
     ///
     /// These modules add `impl WriteApi` blocks that reach arbitrary endpoints
@@ -1062,5 +1195,123 @@ mod tests {
     fn parse_snowflake_err() {
         assert!(parse_snowflake("not-a-number").is_err());
         assert!(parse_snowflake("").is_err());
+    }
+
+    #[test]
+    fn content_limit_counts_characters_not_bytes() {
+        let vietnamese = "ệ".repeat(2000);
+        assert!(vietnamese.len() > 2000, "3 bytes per character");
+        assert!(validate_content(&vietnamese).is_ok());
+        assert!(validate_content(&"ệ".repeat(2001)).is_err());
+    }
+
+    #[test]
+    fn a_nonce_is_enforced() {
+        let opts = MessageOptions {
+            nonce: Some("abc".into()),
+            ..MessageOptions::default()
+        };
+        let mut body = serde_json::json!({});
+        opts.apply(&mut body);
+        assert_eq!(body["nonce"], "abc");
+        assert_eq!(
+            body["enforce_nonce"], true,
+            "otherwise Discord does not de-duplicate"
+        );
+    }
+
+    fn guild(id: &str, name: &str) -> GuildSummary {
+        GuildSummary {
+            id: id.into(),
+            name: name.into(),
+            owner: false,
+        }
+    }
+
+    #[test]
+    fn an_exact_guild_name_beats_a_longer_one_containing_it() {
+        let guilds = [guild("1", "Rust"), guild("2", "Rust Vietnam")];
+        assert_eq!(pick_guild(&guilds, "rust").unwrap(), "1");
+        assert_eq!(pick_guild(&guilds, "viet").unwrap(), "2");
+        assert!(pick_guild(&guilds, "ru").is_err(), "two partial matches");
+        assert!(pick_guild(&guilds, "go").is_err());
+    }
+
+    fn messages(ids: impl Iterator<Item = u64>) -> Vec<StoredMessage> {
+        ids.map(|id| StoredMessage {
+            msg_id: id.to_string(),
+            channel_id: "c".into(),
+            sender_id: None,
+            sender_name: "a".into(),
+            content: String::new(),
+            timestamp: chrono::Utc::now(),
+            guild_id: None,
+            guild_name: None,
+            channel_name: None,
+            edited_timestamp: None,
+            attachments: Vec::new(),
+        })
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn each_page_is_stored_before_the_next_request() {
+        let mut calls = Vec::new();
+        let mut stored: Vec<String> = Vec::new();
+        let result = paginate(
+            None,
+            Some(1000),
+            150,
+            |after, before, size| {
+                calls.push((after, before, size));
+                // Newest first, as Discord returns a backward page.
+                let page = if calls.len() == 1 {
+                    Ok(messages((900..1000).rev()))
+                } else {
+                    Err(anyhow!("503"))
+                };
+                async move { page }
+            },
+            |page| {
+                stored.extend(page.iter().map(|m| m.msg_id.clone()));
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result.is_err(), "the failure reaches the caller");
+        assert_eq!(
+            calls,
+            [(None, Some(1000), 100), (None, Some(900), 50)],
+            "the second page continues below the first"
+        );
+        assert_eq!(stored.len(), 100, "the first page is kept");
+        assert_eq!(stored[0], "900", "pages are stored oldest first");
+    }
+
+    #[tokio::test]
+    async fn a_forward_walk_reports_the_limit_and_no_history_cursor() {
+        let mut calls = Vec::new();
+        let page = paginate(
+            Some(10),
+            Some(5),
+            150,
+            |after, before, size| {
+                calls.push((after, before, size));
+                let start = after.unwrap_or(0) + 1;
+                let page = messages(start..start + u64::from(size));
+                async move { Ok(page) }
+            },
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls,
+            [(Some(10), None, 100), (Some(110), None, 50)],
+            "`before` is left out when walking forward"
+        );
+        assert!(page.hit_limit, "both pages were full");
+        assert_eq!(page.messages.len(), 150);
+        assert_eq!(page.oldest_msg_id, None, "only a backward walk moves it");
     }
 }

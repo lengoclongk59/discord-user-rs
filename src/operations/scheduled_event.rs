@@ -1,5 +1,8 @@
 //! Guild scheduled event CRUD operations for DiscordUser
 
+use serde_json::Value;
+
+use super::paging;
 use crate::{context::DiscordContext, error::Result, route::Route, types::*};
 
 impl<T: DiscordContext + Send + Sync> ScheduledEventOps for T {}
@@ -9,12 +12,17 @@ impl<T: DiscordContext + Send + Sync> ScheduledEventOps for T {}
 pub trait ScheduledEventOps: DiscordContext {
     /// List all scheduled events for a guild.
     ///
-    /// Set `with_user_count` to `true` to include subscriber counts in the
-    /// response.
-    async fn get_guild_scheduled_events(&self, guild_id: &GuildId) -> Result<Vec<ScheduledEvent>> {
+    /// Set `with_user_count` to `true` to fill in each event's `user_count`
+    /// (the number of subscribed users).
+    async fn get_guild_scheduled_events(
+        &self,
+        guild_id: &GuildId,
+        with_user_count: bool,
+    ) -> Result<Vec<ScheduledEvent>> {
         self.http()
             .get(Route::GetGuildScheduledEvents {
                 guild_id: guild_id.get(),
+                with_user_count,
             })
             .await
     }
@@ -109,7 +117,11 @@ pub trait ScheduledEventOps: DiscordContext {
             .await
     }
 
-    /// Get users who have subscribed to a scheduled event.
+    /// Get every user who has subscribed to a scheduled event, ascending by
+    /// user id.
+    ///
+    /// Discord returns at most 100 users per request; this pages through
+    /// all of them.
     ///
     /// # Errors
     /// Returns [`DiscordError::Http`] on HTTP failure.
@@ -117,12 +129,22 @@ pub trait ScheduledEventOps: DiscordContext {
         &self,
         guild_id: &GuildId,
         event_id: &ScheduledEventId,
-    ) -> Result<Vec<serde_json::Value>> {
-        self.http()
-            .get(Route::GetGuildScheduledEventUsers {
-                guild_id: guild_id.get(),
-                event_id: event_id.get(),
-            })
-            .await
+    ) -> Result<Vec<Value>> {
+        const PAGE_SIZE: u32 = 100;
+        let http = self.http();
+        let (guild_id, event_id) = (guild_id.get(), event_id.get());
+        paging::collect_after(
+            PAGE_SIZE as usize,
+            |after| {
+                http.get(Route::GetGuildScheduledEventUsers {
+                    guild_id,
+                    event_id,
+                    after,
+                    limit: Some(PAGE_SIZE),
+                })
+            },
+            |entry: &Value| entry.get("user")?.get("id")?.as_str()?.parse().ok(),
+        )
+        .await
     }
 }

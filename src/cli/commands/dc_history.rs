@@ -4,7 +4,7 @@
 //! interrupted backfill can resume from where it left off instead of
 //! re-fetching from the newest message every time.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::cli::api::{validate_limit, Api};
 use crate::cli::commands::Ctx;
@@ -47,15 +47,26 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32) -> Result<()> {
         ));
     }
 
+    // Store each page and move the cursor below it before the next request,
+    // so a failure or Ctrl+C keeps what was fetched and a re-run resumes.
+    let mut inserted = 0;
     let page = api
-        .fetch_messages_page(channel, None, resume_before.as_deref(), limit, &meta)
-        .await?;
+        .fetch_messages_page(
+            channel,
+            None,
+            resume_before.as_deref(),
+            limit,
+            &meta,
+            |messages| {
+                inserted += db.insert_history_page(channel, messages)?;
+                Ok(())
+            },
+        )
+        .await
+        .with_context(|| {
+            format!("stored {inserted} new messages before the failure; re-run to resume")
+        })?;
     let total = page.messages.len();
-    let inserted = db.insert_batch(&page.messages)?;
-
-    if let Some(oldest) = page.oldest_msg_id.as_deref() {
-        db.set_history_cursor(channel, oldest)?;
-    }
 
     if ctx.json {
         output::print_json(&serde_json::json!({

@@ -7,15 +7,15 @@
 //! Use [`ModalBuilder`] to construct the JSON payload to pass as the
 //! interaction response body.
 //!
-//! # Components V2 modal bodies — pending
+//! # Label-based modals
 //!
-//! Discord's Components V2 work introduces a `Label` (type 18) wrapper around
-//! `TextInput` (type 4) and allows a [`crate::components::Component::Section`]
-//! body inside modals as an alternative to the classic `ActionRow` + label
-//! arrangement.  This builder still emits the v1 layout (action row → text
-//! input).  Once the Components V2 fields stabilise upstream, [`ModalBuilder`]
-//! should grow `text_display_field` / `section_field` helpers that emit
-//! [`crate::components::Component`] bodies directly.
+//! This builder emits the original layout: an action row holding each text
+//! input. A modal with a select menu, a file upload, a radio group or a
+//! checkbox wraps each input in a `Label` (type 18) instead. Build those
+//! bodies from [`crate::components::Component`] values
+//! ([`Component::label`](crate::components::Component::label),
+//! [`Component::file_upload`](crate::components::Component::file_upload), …)
+//! and serialize them into the modal's `components` array yourself.
 //!
 //! # Example
 //! ```

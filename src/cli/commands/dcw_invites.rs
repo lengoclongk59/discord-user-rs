@@ -27,10 +27,13 @@ pub enum InviteCmd {
         #[arg(long)]
         unique: bool,
     },
-    /// Delete an invite by code.
+    /// Delete an invite by code (confirmation prompt unless -y).
     Delete {
         /// Invite code (e.g. `abc123`).
         code: String,
+        /// Skip confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// List all invites for a channel.
     ListChannel {
@@ -72,7 +75,10 @@ pub async fn dispatch(ctx: &Ctx, cmd: InviteCmd) -> Result<()> {
             }
         }
 
-        InviteCmd::Delete { code } => {
+        InviteCmd::Delete { code, yes } => {
+            if !yes {
+                output::confirm(&format!("Delete invite {}?", code))?;
+            }
             let result = api.invite_delete(&code).await?;
             if ctx.json {
                 output::print_json(&result);

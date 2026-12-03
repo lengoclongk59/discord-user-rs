@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+use super::paging;
 use crate::{context::DiscordContext, error::Result, route::Route, types::*};
 
 impl<T: DiscordContext + Send + Sync> ThreadOps for T {}
@@ -15,6 +16,9 @@ pub struct ThreadMember {
     pub user_id: Option<String>,
     pub join_timestamp: String,
     pub flags: u64,
+    /// The guild member, present when the request set `with_member`.
+    #[serde(default)]
+    pub member: Option<Member>,
 }
 
 /// Response from GET /guilds/{id}/threads/active
@@ -203,14 +207,13 @@ pub trait ThreadOps: DiscordContext {
 
     /// Get all members of a thread.
     ///
+    /// Same as [`list_all_thread_members`](Self::list_all_thread_members)
+    /// without `with_member`.
+    ///
     /// # Errors
     /// Returns [`DiscordError::Http`] on HTTP failure.
     async fn get_thread_members(&self, channel_id: &ChannelId) -> Result<Vec<ThreadMember>> {
-        self.http()
-            .get(Route::GetThreadMembers {
-                channel_id: channel_id.get(),
-            })
-            .await
+        self.list_all_thread_members(channel_id, false).await
     }
 
     /// Get all active (non-archived) threads in a guild.
@@ -325,11 +328,13 @@ pub trait ThreadOps: DiscordContext {
     /// `user_id` until Discord returns fewer than 100 members (signaling the
     /// final page).
     ///
-    /// `with_member` is forwarded to each underlying call. Members lacking a
-    /// `user_id` (which would otherwise be unable to advance the cursor) are
-    /// kept in the result but do not influence pagination — pagination stops
-    /// either when a short page is returned or when no member on the page
-    /// carries a numeric `user_id`.
+    /// `with_member` is forwarded to each underlying call. On API v10
+    /// Discord pages only when `with_member` is set and otherwise sends
+    /// every member at once; a repeated page is detected and dropped.
+    /// Members lacking a `user_id` (which would otherwise be unable to
+    /// advance the cursor) are kept in the result but do not influence
+    /// pagination — pagination stops either when a short page is returned or
+    /// when no member on the page carries a numeric `user_id`.
     ///
     /// # Errors
     /// Returns the first [`DiscordError::Http`] encountered while paging.
@@ -338,34 +343,12 @@ pub trait ThreadOps: DiscordContext {
         channel_id: &ChannelId,
         with_member: bool,
     ) -> Result<Vec<ThreadMember>> {
-        let mut all: Vec<ThreadMember> = Vec::new();
-        let mut after: Option<u64> = None;
-        loop {
-            let page = self
-                .list_thread_members(channel_id, with_member, after, Some(100))
-                .await?;
-            let page_len = page.len();
-
-            // Find the largest numeric user_id on this page to use as the
-            // next cursor. Discord returns members ordered by user_id
-            // ascending, so the last entry usually carries the max — but we
-            // scan to be defensive against unordered responses.
-            let next_after: Option<u64> = page
-                .iter()
-                .filter_map(|m| m.user_id.as_deref().and_then(|s| s.parse::<u64>().ok()))
-                .max();
-
-            all.extend(page);
-
-            // Termination conditions:
-            //   1. Fewer than 100 results → final page reached.
-            //   2. No advanceable cursor → would loop forever otherwise.
-            if page_len < 100 || next_after.is_none() {
-                break;
-            }
-            after = next_after;
-        }
-        Ok(all)
+        paging::collect_after(
+            100,
+            |after| self.list_thread_members(channel_id, with_member, after, Some(100)),
+            |member: &ThreadMember| member.user_id.as_deref()?.parse().ok(),
+        )
+        .await
     }
 
     /// List public archived threads in a channel.

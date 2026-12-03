@@ -6,13 +6,14 @@
 //! and `rand` in with every input. That is what lets the unit tests at the
 //! bottom of this file drive every transition with exact timings and no socket.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tracing::{debug, info, warn};
 
 use super::{GatewayPayload, Opcode};
-use crate::types::ConnectionStage;
+use crate::types::{ConnectionStage, GatewayIntents};
 
 /// Heartbeat interval assumed before HELLO arrives (Discord's usual value).
 pub(crate) const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(41_250);
@@ -127,8 +128,12 @@ pub(crate) struct GatewayCore {
     /// When the current connection last showed a sign of life (opened, or a
     /// frame arrived). The read timeout counts from here.
     last_frame_at: Option<Instant>,
-    /// Guilds from READY still awaiting their GUILD_CREATE.
-    pending_guilds: usize,
+    /// Ids of the guilds a bot's READY sent as unavailable, still awaiting their
+    /// GUILD_CREATE or GUILD_DELETE.
+    pending_guilds: HashSet<String>,
+    /// The last IDENTIFY asked for the GUILDS intent, or sent no intents.
+    /// Without it a bot gets no GUILD_CREATE for the guilds READY lists.
+    guilds_intent: bool,
     /// The current connection reached READY or RESUMED.
     live: bool,
     /// The current connection has had a heartbeat acknowledged since going
@@ -152,7 +157,8 @@ impl GatewayCore {
             last_heartbeat_sent: None,
             latency: None,
             last_frame_at: None,
-            pending_guilds: 0,
+            pending_guilds: HashSet::new(),
+            guilds_intent: true,
             live: false,
             stable: false,
             backoff: BACKOFF_MIN,
@@ -181,12 +187,21 @@ impl GatewayCore {
     }
 
     /// The URL the next connection should open: READY's resume URL while a
-    /// session is held, the base URL otherwise.
+    /// session is held and no connect to it has failed, the base URL
+    /// otherwise.
     pub(crate) fn connect_url(&self) -> &str {
         match &self.resume_url {
             Some(url) if self.has_session() => url,
             _ => &self.base_url,
         }
+    }
+
+    /// Opening a socket at [`Self::connect_url`] failed. A held session
+    /// RESUMEs through the base URL from now on: the resume host may be what
+    /// is unreachable, and the base URL may be a proxy that the resume host
+    /// bypasses. Discord accepts a RESUME there, with more disconnects.
+    pub(crate) fn connect_failed(&mut self) {
+        self.resume_url = None;
     }
 
     /// Use `token` for the next connection. A held session belongs to the
@@ -199,6 +214,12 @@ impl GatewayCore {
             self.clear_session();
             self.token = token;
         }
+    }
+
+    /// The supervisor sent IDENTIFY with the payload `d`.
+    pub(crate) fn identified(&mut self, d: &Value) {
+        let guilds = u64::from(GatewayIntents::GUILDS.bits());
+        self.guilds_intent = d["intents"].as_u64().is_none_or(|bits| bits & guilds != 0);
     }
 
     /// The supervisor is about to open a new socket.
@@ -268,7 +289,7 @@ impl GatewayCore {
     /// Handle one inbound text frame.
     pub(crate) fn frame(&mut self, text: &str, now: Instant, rand: f64) -> Vec<Action> {
         self.last_frame_at = Some(now);
-        let payload: GatewayPayload = match serde_json::from_str(text) {
+        let payload: GatewayPayload = match crate::json::from_str(text) {
             Ok(p) => p,
             Err(e) => {
                 warn!(error = %e, "Undecodable gateway frame ignored");
@@ -381,19 +402,30 @@ impl GatewayCore {
                     self.resume_url = d["resume_gateway_url"]
                         .as_str()
                         .map(|url| with_query_of(url, &self.base_url));
-                    self.pending_guilds = d["guilds"].as_array().map_or(0, Vec::len);
+                    // Only a bot with the GUILDS intent gets a GUILD_CREATE
+                    // per guild READY lists as unavailable. A user's READY
+                    // already carries every available guild in full, and
+                    // nothing documents when its outage guilds return.
+                    self.pending_guilds = if d["user"]["bot"] == true && self.guilds_intent {
+                        unavailable_guild_ids(d)
+                    } else {
+                        HashSet::new()
+                    };
                     debug!(
-                        "READY: waiting for {} GUILD_CREATE(s) before CACHE_READY",
-                        self.pending_guilds
+                        "READY: waiting for {} unavailable guild(s) before CACHE_READY",
+                        self.pending_guilds.len()
                     );
-                    cache_is_ready = self.pending_guilds == 0;
+                    cache_is_ready = self.pending_guilds.is_empty();
                 }
             }
-            // GUILD_CREATE before READY (counter at 0) is ignored on purpose:
-            // READY sets the counter.
-            "GUILD_CREATE" if self.pending_guilds > 0 => {
-                self.pending_guilds -= 1;
-                if self.pending_guilds == 0 {
+            // A pending guild resolves with its GUILD_CREATE, or with a
+            // GUILD_DELETE when it is in an outage or the user left it. Other
+            // guild ids (a guild joined after READY) do not count.
+            "GUILD_CREATE" | "GUILD_DELETE" => {
+                let id = d.as_ref().and_then(|d| d["id"].as_str());
+                if id.is_some_and(|id| self.pending_guilds.remove(id))
+                    && self.pending_guilds.is_empty()
+                {
                     info!("All guilds received — firing CACHE_READY");
                     cache_is_ready = true;
                 }
@@ -483,10 +515,31 @@ impl GatewayCore {
 /// `Authorization` header (see `client::DiscordHttpClient::auth_header_value`),
 /// so it is stripped here for gateway payloads only.
 pub(crate) fn gateway_token(token: &str) -> &str {
+    let token = token.trim_start();
     token
         .strip_prefix("Bot ")
         .or_else(|| token.strip_prefix("Bearer "))
         .unwrap_or(token)
+}
+
+/// Whether `token` is a bot token, which IDENTIFYs as a bot rather than as a
+/// user client. Leading whitespace is ignored, as the HTTP client does.
+pub(crate) fn is_bot_token(token: &str) -> bool {
+    token.trim_start().starts_with("Bot ")
+}
+
+/// Ids of the guilds a bot's READY sent as unavailable, which arrive later
+/// through GUILD_CREATE. Geo-restricted guilds never become available, so
+/// they are not awaited.
+fn unavailable_guild_ids(ready: &Value) -> HashSet<String> {
+    let Some(guilds) = ready["guilds"].as_array() else {
+        return HashSet::new();
+    };
+    guilds
+        .iter()
+        .filter(|g| g["unavailable"] == true && g["geo_restricted"] != true)
+        .filter_map(|g| g["id"].as_str().map(str::to_owned))
+        .collect()
 }
 
 /// `url` with `base`'s query string, unless `url` already has one.
@@ -634,32 +687,45 @@ mod tests {
         assert!(core.has_session());
     }
 
+    fn bot_ready(guilds: Value) -> String {
+        let user = json!({ "id": "1", "username": "bot", "bot": true });
+        dispatch(
+            "READY",
+            1,
+            json!({ "session_id": "s", "user": user, "guilds": guilds }),
+        )
+    }
+
+    fn user_ready(guilds: Value) -> String {
+        let user = json!({ "id": "1", "username": "me" });
+        dispatch(
+            "READY",
+            1,
+            json!({ "session_id": "s", "user": user, "guilds": guilds }),
+        )
+    }
+
+    fn guild_event(t: &str, s: u64, id: &str) -> String {
+        dispatch(t, s, json!({ "id": id }))
+    }
+
     #[test]
-    fn cache_ready_waits_for_every_guild() {
+    fn cache_ready_waits_for_every_unavailable_guild() {
+        // Bot sessions: READY lists every guild as unavailable.
         let (mut core, t0) = after_hello(45_000);
-        frame(
+        let ready = frame(
             &mut core,
-            &dispatch(
-                "READY",
-                1,
-                json!({ "session_id": "s", "guilds": [{ "id": "1" }, { "id": "2" }] }),
-            ),
+            &bot_ready(json!([
+                { "id": "1", "unavailable": true },
+                { "id": "2", "unavailable": true }
+            ])),
             t0,
             0.5,
         );
-        let first = frame(
-            &mut core,
-            &dispatch("GUILD_CREATE", 2, json!({ "id": "1" })),
-            t0,
-            0.5,
-        );
+        assert!(!ready.contains(&cache_ready()), "two guilds are pending");
+        let first = frame(&mut core, &guild_event("GUILD_CREATE", 2, "1"), t0, 0.5);
         assert_eq!(first.len(), 1);
-        let second = frame(
-            &mut core,
-            &dispatch("GUILD_CREATE", 3, json!({ "id": "2" })),
-            t0,
-            0.5,
-        );
+        let second = frame(&mut core, &guild_event("GUILD_CREATE", 3, "2"), t0, 0.5);
         assert_eq!(second.len(), 2);
         assert!(
             matches!(&second[0], Action::Dispatch { event_type, .. } if event_type == "GUILD_CREATE")
@@ -669,6 +735,138 @@ mod tests {
             cache_ready(),
             "CACHE_READY follows the last GUILD_CREATE"
         );
+    }
+
+    #[test]
+    fn cache_ready_follows_a_ready_with_full_guilds() {
+        // User sessions: READY already carries the full guilds.
+        let (mut core, t0) = after_hello(45_000);
+        let ready = frame(
+            &mut core,
+            &user_ready(json!([
+                { "id": "1", "properties": { "name": "one" }, "channels": [] },
+                { "id": "2", "properties": { "name": "two" }, "channels": [] }
+            ])),
+            t0,
+            0.5,
+        );
+        assert_eq!(ready.last(), Some(&cache_ready()), "nothing is pending");
+        let later = frame(&mut core, &guild_event("GUILD_CREATE", 2, "1"), t0, 0.5);
+        assert_eq!(later.len(), 1, "CACHE_READY fires once per READY");
+    }
+
+    #[test]
+    fn a_guild_ready_did_not_list_does_not_count() {
+        let (mut core, t0) = after_hello(45_000);
+        frame(
+            &mut core,
+            &bot_ready(json!([{ "id": "1", "unavailable": true }])),
+            t0,
+            0.5,
+        );
+        let joined = frame(&mut core, &guild_event("GUILD_CREATE", 2, "9"), t0, 0.5);
+        assert_eq!(joined.len(), 1, "a newly joined guild is not a pending one");
+        let pending = frame(&mut core, &guild_event("GUILD_CREATE", 3, "1"), t0, 0.5);
+        assert_eq!(pending.last(), Some(&cache_ready()));
+    }
+
+    #[test]
+    fn guild_delete_resolves_a_pending_guild() {
+        // An outage at connect, or a kick before the GUILD_CREATE, sends
+        // GUILD_DELETE and no GUILD_CREATE.
+        let (mut core, t0) = after_hello(45_000);
+        frame(
+            &mut core,
+            &bot_ready(json!([
+                { "id": "1", "unavailable": true },
+                { "id": "2", "unavailable": true }
+            ])),
+            t0,
+            0.5,
+        );
+        frame(&mut core, &guild_event("GUILD_CREATE", 2, "1"), t0, 0.5);
+        let deleted = frame(
+            &mut core,
+            &dispatch("GUILD_DELETE", 3, json!({ "id": "2", "unavailable": true })),
+            t0,
+            0.5,
+        );
+        assert_eq!(deleted.last(), Some(&cache_ready()));
+    }
+
+    #[test]
+    fn a_user_ready_does_not_wait_for_its_unavailable_guilds() {
+        // A user's outage guild may stay away for hours with no GUILD_DELETE,
+        // while every available guild is already in READY.
+        let (mut core, t0) = after_hello(45_000);
+        let ready = frame(
+            &mut core,
+            &user_ready(json!([
+                { "id": "1", "properties": { "name": "one" } },
+                { "id": "2", "unavailable": true }
+            ])),
+            t0,
+            0.5,
+        );
+        assert_eq!(ready.last(), Some(&cache_ready()), "nothing is pending");
+        let back = frame(&mut core, &guild_event("GUILD_CREATE", 2, "2"), t0, 0.5);
+        assert_eq!(back.len(), 1, "CACHE_READY fires once per READY");
+    }
+
+    #[test]
+    fn a_bot_without_the_guilds_intent_does_not_wait_for_its_guilds() {
+        let guilds = json!([{ "id": "1", "unavailable": true }]);
+        let (mut core, t0) = after_hello(45_000);
+        core.identified(&json!({ "intents": 33_280 }));
+        let ready = frame(&mut core, &bot_ready(guilds.clone()), t0, 0.5);
+        assert_eq!(
+            ready.last(),
+            Some(&cache_ready()),
+            "no GUILD_CREATE follows without the GUILDS intent"
+        );
+
+        core.identified(&json!({ "intents": 33_281 }));
+        let ready = frame(&mut core, &bot_ready(guilds), t0, 0.5);
+        assert!(
+            !ready.contains(&cache_ready()),
+            "GUILDS is back, guild 1 is pending"
+        );
+    }
+
+    #[test]
+    fn a_bot_ready_does_not_wait_for_a_geo_restricted_guild() {
+        let (mut core, t0) = after_hello(45_000);
+        let ready = frame(
+            &mut core,
+            &bot_ready(json!([
+                { "id": "2", "unavailable": true },
+                { "id": "3", "unavailable": true, "geo_restricted": true }
+            ])),
+            t0,
+            0.5,
+        );
+        assert!(!ready.contains(&cache_ready()), "guild 2 is pending");
+        let created = frame(&mut core, &guild_event("GUILD_CREATE", 2, "2"), t0, 0.5);
+        assert_eq!(
+            created.last(),
+            Some(&cache_ready()),
+            "a geo-restricted guild never becomes available, so it is not awaited"
+        );
+    }
+
+    #[test]
+    fn a_fresh_ready_replaces_the_pending_guilds() {
+        let (mut core, t0) = after_hello(45_000);
+        frame(
+            &mut core,
+            &bot_ready(json!([{ "id": "1", "unavailable": true }])),
+            t0,
+            0.5,
+        );
+        let ready = frame(&mut core, &bot_ready(json!([])), t0, 0.5);
+        assert_eq!(ready.last(), Some(&cache_ready()));
+        let stale = frame(&mut core, &guild_event("GUILD_CREATE", 2, "1"), t0, 0.5);
+        assert_eq!(stale.len(), 1, "the earlier READY's pending guild is gone");
     }
 
     #[test]
@@ -707,6 +905,18 @@ mod tests {
             serde_json::from_str::<Value>(text).unwrap()["d"]["token"],
             "tok"
         );
+    }
+
+    #[test]
+    fn token_helpers_ignore_leading_whitespace_like_the_http_client() {
+        assert!(is_bot_token(" Bot tok"));
+        assert_eq!(gateway_token(" Bot tok"), "tok");
+        assert_eq!(gateway_token("\tBearer tok"), "tok");
+        assert!(
+            !is_bot_token("Bearer tok"),
+            "only `Bot ` IDENTIFYs as a bot"
+        );
+        assert_eq!(gateway_token("tok"), "tok");
     }
 
     #[test]
@@ -868,6 +1078,23 @@ mod tests {
             core.connect_url(),
             "wss://resume.example/?encoding=json&v=9"
         );
+    }
+
+    #[test]
+    fn a_failed_connect_resumes_through_the_base_url() {
+        let (mut core, t0) = after_hello(45_000);
+        frame(&mut core, &ready("sess"), t0, 0.5);
+        core.connection_lost(false);
+        core.connecting();
+        core.connect_failed();
+        assert_eq!(
+            core.connect_url(),
+            URL,
+            "an unreachable resume host is not retried forever"
+        );
+        core.opened(t0);
+        let handshake = frame(&mut core, &hello(45_000), t0, 1.0);
+        assert!(sends_op(&handshake[0], 6), "the session is kept");
     }
 
     #[test]

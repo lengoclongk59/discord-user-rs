@@ -111,8 +111,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: StageCmd) -> Result<()> {
         }
 
         StageCmd::Stop { channel, yes } => {
-            if !yes && !output::confirm(&format!("Stop stage instance in channel {}?", channel))? {
-                return Ok(());
+            if !yes {
+                output::confirm(&format!("Stop stage instance in channel {}?", channel))?;
             }
             api.stage_stop(&channel).await?;
             if ctx.json {

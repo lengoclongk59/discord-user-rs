@@ -150,8 +150,13 @@ pub enum Route<'a> {
     },
     /// Kick a guild member (DELETE /guilds/{guild_id}/members/{user_id})
     KickMember { guild_id: u64, user_id: u64 },
-    /// Get all guild bans
-    GetGuildBans { guild_id: u64 },
+    /// Get guild bans (paginated, ascending by user id): GET
+    /// /guilds/{guild_id}/bans
+    GetGuildBans {
+        guild_id: u64,
+        after: Option<u64>,
+        limit: Option<u32>,
+    },
     /// Get a single guild ban
     GetGuildBan { guild_id: u64, user_id: u64 },
     /// Create guild ban (PUT /guilds/{guild_id}/bans/{user_id})
@@ -328,12 +333,14 @@ pub enum Route<'a> {
     SendSoundboardSound { channel_id: u64 },
 
     // Polls
-    /// Get voters for a poll answer: GET
+    /// Get voters for a poll answer (paginated): GET
     /// /channels/{id}/polls/{message_id}/answers/{answer_id}
     GetPollAnswerVoters {
         channel_id: u64,
         message_id: u64,
         answer_id: u64,
+        after: Option<u64>,
+        limit: Option<u32>,
     },
     /// End a poll early: POST /channels/{id}/polls/{message_id}/expire
     EndPoll { channel_id: u64, message_id: u64 },
@@ -354,7 +361,10 @@ pub enum Route<'a> {
 
     // Scheduled events
     /// List guild scheduled events: GET /guilds/{id}/scheduled-events
-    GetGuildScheduledEvents { guild_id: u64 },
+    GetGuildScheduledEvents {
+        guild_id: u64,
+        with_user_count: bool,
+    },
     /// Get a scheduled event: GET /guilds/{id}/scheduled-events/{event_id}
     GetGuildScheduledEvent { guild_id: u64, event_id: u64 },
     /// Create a scheduled event: POST /guilds/{id}/scheduled-events
@@ -364,8 +374,14 @@ pub enum Route<'a> {
     /// Delete a scheduled event: DELETE
     /// /guilds/{id}/scheduled-events/{event_id}
     DeleteGuildScheduledEvent { guild_id: u64, event_id: u64 },
-    /// Get users subscribed to a scheduled event
-    GetGuildScheduledEventUsers { guild_id: u64, event_id: u64 },
+    /// Get users subscribed to a scheduled event (paginated, ascending by
+    /// user id): GET /guilds/{id}/scheduled-events/{event_id}/users
+    GetGuildScheduledEventUsers {
+        guild_id: u64,
+        event_id: u64,
+        after: Option<u64>,
+        limit: Option<u32>,
+    },
 
     // Stage instances
     /// Get stage instance: GET /stage-instances/{channel_id}
@@ -631,8 +647,9 @@ pub enum Route<'a> {
     Lobbies,
     /// Get / Modify / Delete a lobby: /lobbies/{lobby_id}
     Lobby { lobby_id: u64 },
-    /// List / add lobby members: /lobbies/{lobby_id}/members
-    LobbyMembers { lobby_id: u64 },
+    /// Bulk add, update or remove lobby members: POST
+    /// /lobbies/{lobby_id}/members/bulk
+    BulkUpdateLobbyMembers { lobby_id: u64 },
     /// Add / Remove a lobby member: /lobbies/{lobby_id}/members/{user_id}
     LobbyMember { lobby_id: u64, user_id: u64 },
     /// Leave a lobby (current user): DELETE
@@ -883,7 +900,14 @@ impl<'a> Route<'a> {
             Route::KickMember { guild_id, user_id } => {
                 Cow::Owned(format!("guilds/{}/members/{}", guild_id, user_id))
             }
-            Route::GetGuildBans { guild_id } => Cow::Owned(format!("guilds/{}/bans", guild_id)),
+            Route::GetGuildBans {
+                guild_id,
+                after,
+                limit,
+            } => with_query(
+                format!("guilds/{}/bans", guild_id),
+                &[("after", *after), ("limit", limit.map(u64::from))],
+            ),
             Route::GetGuildBan { guild_id, user_id }
             | Route::CreateGuildBan { guild_id, user_id }
             | Route::RemoveGuildBan { guild_id, user_id } => {
@@ -1069,10 +1093,15 @@ impl<'a> Route<'a> {
                 channel_id,
                 message_id,
                 answer_id,
-            } => Cow::Owned(format!(
-                "channels/{}/polls/{}/answers/{}",
-                channel_id, message_id, answer_id
-            )),
+                after,
+                limit,
+            } => with_query(
+                format!(
+                    "channels/{}/polls/{}/answers/{}",
+                    channel_id, message_id, answer_id
+                ),
+                &[("after", *after), ("limit", limit.map(u64::from))],
+            ),
             Route::EndPoll {
                 channel_id,
                 message_id,
@@ -1094,7 +1123,17 @@ impl<'a> Route<'a> {
             )),
 
             // Scheduled events
-            Route::GetGuildScheduledEvents { guild_id }
+            Route::GetGuildScheduledEvents {
+                guild_id,
+                with_user_count: true,
+            } => Cow::Owned(format!(
+                "guilds/{}/scheduled-events?with_user_count=true",
+                guild_id
+            )),
+            Route::GetGuildScheduledEvents {
+                guild_id,
+                with_user_count: false,
+            }
             | Route::CreateGuildScheduledEvent { guild_id } => {
                 Cow::Owned(format!("guilds/{}/scheduled-events", guild_id))
             }
@@ -1103,10 +1142,15 @@ impl<'a> Route<'a> {
             | Route::DeleteGuildScheduledEvent { guild_id, event_id } => {
                 Cow::Owned(format!("guilds/{}/scheduled-events/{}", guild_id, event_id))
             }
-            Route::GetGuildScheduledEventUsers { guild_id, event_id } => Cow::Owned(format!(
-                "guilds/{}/scheduled-events/{}/users",
-                guild_id, event_id
-            )),
+            Route::GetGuildScheduledEventUsers {
+                guild_id,
+                event_id,
+                after,
+                limit,
+            } => with_query(
+                format!("guilds/{}/scheduled-events/{}/users", guild_id, event_id),
+                &[("after", *after), ("limit", limit.map(u64::from))],
+            ),
 
             // Stage instances
             Route::GetStageInstance { channel_id }
@@ -1611,7 +1655,9 @@ impl<'a> Route<'a> {
             )),
             Route::Lobbies => Cow::Borrowed("lobbies"),
             Route::Lobby { lobby_id } => Cow::Owned(format!("lobbies/{}", lobby_id)),
-            Route::LobbyMembers { lobby_id } => Cow::Owned(format!("lobbies/{}/members", lobby_id)),
+            Route::BulkUpdateLobbyMembers { lobby_id } => {
+                Cow::Owned(format!("lobbies/{}/members/bulk", lobby_id))
+            }
             Route::LobbyMember { lobby_id, user_id } => {
                 Cow::Owned(format!("lobbies/{}/members/{}", lobby_id, user_id))
             }
@@ -1661,4 +1707,17 @@ impl<'a> Route<'a> {
             }
         }
     }
+}
+
+/// Appends the query parameters that are set to `path`, in the given order.
+fn with_query(mut path: String, params: &[(&str, Option<u64>)]) -> Cow<'static, str> {
+    let mut separator = '?';
+    for (name, value) in params {
+        if let Some(value) = value {
+            path.push(separator);
+            path.push_str(&format!("{name}={value}"));
+            separator = '&';
+        }
+    }
+    Cow::Owned(path)
 }

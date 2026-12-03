@@ -73,7 +73,7 @@ pub trait SlashCommandOps: DiscordContext {
         &self,
         application_id: &ApplicationId,
         command_id: &CommandId,
-        req: CreateCommandRequest,
+        req: EditCommandRequest,
     ) -> Result<ApplicationCommand> {
         self.http()
             .patch(
@@ -174,7 +174,7 @@ pub trait SlashCommandOps: DiscordContext {
         application_id: &ApplicationId,
         guild_id: &GuildId,
         command_id: &CommandId,
-        req: CreateCommandRequest,
+        req: EditCommandRequest,
     ) -> Result<ApplicationCommand> {
         self.http()
             .patch(

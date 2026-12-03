@@ -1,7 +1,5 @@
 //! `discord dc channel ...` — channel management.
 
-use std::io::{self, Write};
-
 use anyhow::Result;
 use clap::Subcommand;
 
@@ -159,14 +157,7 @@ pub async fn dispatch(ctx: &Ctx, cmd: ChannelCmd) -> Result<()> {
             reason,
         } => {
             if !yes {
-                print!("Delete channel {}? Type 'yes' to confirm: ", channel);
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+                output::confirm(&format!("Delete channel {}?", channel))?;
             }
             api.channel_delete(&channel, reason.as_deref()).await?;
             if ctx.json {

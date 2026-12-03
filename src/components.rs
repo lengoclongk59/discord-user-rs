@@ -7,9 +7,11 @@
 //! Pass the assembled rows to [`MessageBuilder::components`].
 //!
 //! # Example
-//! ```ignore
+//! ```no_run
 //! use discord_user::components::{CreateActionRow, CreateButton, ButtonStyle};
+//! use discord_user::operations::MessageOps;
 //!
+//! # async fn example(user: &discord_user::DiscordUser, channel_id: &str) -> discord_user::Result<()> {
 //! let row = CreateActionRow::buttons(vec![
 //!     CreateButton::new("confirm", ButtonStyle::Success).label("Confirm"),
 //!     CreateButton::new("cancel",  ButtonStyle::Danger).label("Cancel"),
@@ -20,6 +22,8 @@
 //!     .components(vec![row])
 //!     .send()
 //!     .await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -54,7 +58,7 @@ pub enum ButtonStyle {
 /// Mirrors serenity's `CreateButton`.
 ///
 /// # Example
-/// ```ignore
+/// ```
 /// use discord_user::components::{CreateButton, ButtonStyle};
 /// let btn = CreateButton::new("my_btn", ButtonStyle::Primary)
 ///     .label("Click me")
@@ -143,10 +147,11 @@ impl CreateButton {
 // ── Select menu option
 // ────────────────────────────────────────────────────────
 
-/// A single option within a [`CreateSelectMenu`].
+/// A single option within a [`CreateSelectMenu`] or a
+/// [`Component::StringSelect`].
 ///
 /// Mirrors serenity's `CreateSelectMenuOption`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateSelectMenuOption {
     /// Displayed text.
     pub label: String,
@@ -196,7 +201,7 @@ impl CreateSelectMenuOption {
 /// Mirrors serenity's `CreateSelectMenu`.
 ///
 /// # Example
-/// ```ignore
+/// ```
 /// use discord_user::components::{CreateSelectMenu, CreateSelectMenuOption};
 /// let menu = CreateSelectMenu::new("pick_color")
 ///     .placeholder("Choose a color")
@@ -524,11 +529,13 @@ impl RadioOption {
 /// auto-populated select menu variants introduced alongside it.
 ///
 /// The classic v1 builders ([`CreateButton`], [`CreateSelectMenu`],
-/// [`CreateActionRow`]) remain available — they emit the same wire format and
-/// can be mixed freely inside [`Component::ActionRow`] payloads.
+/// [`CreateActionRow`]) remain available — they emit the same wire format,
+/// and `Component::from` turns a [`CreateButton`] or [`CreateSelectMenu`]
+/// into a [`Component::Button`] or [`Component::StringSelect`].
 ///
 /// Custom `Serialize` / `Deserialize` impls handle the `type: <u8>` tag, since
-/// serde's `#[serde(tag = "...")]` only supports string discriminators.
+/// serde's `#[serde(tag = "...")]` only supports string discriminators. A
+/// type this crate does not know reads as [`Component::Unknown`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Component {
     /// Layout container for child interactive components.
@@ -536,6 +543,57 @@ pub enum Component {
         /// Child components (buttons or a single select menu).
         components: Vec<Component>,
         /// Optional 32-bit identifier echoed back in submissions.
+        id: Option<u32>,
+    },
+
+    /// Clickable button.
+    Button {
+        /// Discord's button style number: a [`ButtonStyle`] value, or 6 for a
+        /// premium button, which carries `sku_id` instead of `custom_id`.
+        style: u8,
+        label: Option<String>,
+        /// Partial emoji object (`id`, `name`, `animated`).
+        emoji: Option<Value>,
+        /// Developer identifier echoed in interactions; absent on link and
+        /// premium buttons.
+        custom_id: Option<String>,
+        /// SKU sold by a premium button.
+        sku_id: Option<String>,
+        /// Target of a link button.
+        url: Option<String>,
+        disabled: Option<bool>,
+        id: Option<u32>,
+    },
+
+    /// Select menu of pre-defined string options.
+    StringSelect {
+        custom_id: String,
+        /// Up to 25 options.
+        options: Vec<CreateSelectMenuOption>,
+        placeholder: Option<String>,
+        min_values: Option<u8>,
+        max_values: Option<u8>,
+        /// Whether an answer is required (modals only).
+        required: Option<bool>,
+        /// Whether the menu is greyed out (messages only).
+        disabled: Option<bool>,
+        id: Option<u32>,
+    },
+
+    /// Text input inside a modal.
+    TextInput {
+        custom_id: String,
+        /// `1` = single line, `2` = paragraph.
+        style: u8,
+        /// Deprecated by Discord in favour of a wrapping
+        /// [`Component::Label`]; v1 modals (action row → text input) use it.
+        label: Option<String>,
+        min_length: Option<u16>,
+        max_length: Option<u16>,
+        required: Option<bool>,
+        /// Pre-filled text.
+        value: Option<String>,
+        placeholder: Option<String>,
         id: Option<u32>,
     },
 
@@ -551,8 +609,11 @@ pub enum Component {
         min_values: Option<u8>,
         /// Maximum number of selections (default 1, range 1–25).
         max_values: Option<u8>,
-        /// Whether the menu is greyed-out / unclickable.
+        /// Whether an answer is required (modals only).
+        required: Option<bool>,
+        /// Whether the menu is greyed-out / unclickable (messages only).
         disabled: Option<bool>,
+        id: Option<u32>,
     },
 
     /// Auto-populated select menu of roles.
@@ -562,7 +623,9 @@ pub enum Component {
         default_values: Option<Vec<DefaultValue>>,
         min_values: Option<u8>,
         max_values: Option<u8>,
+        required: Option<bool>,
         disabled: Option<bool>,
+        id: Option<u32>,
     },
 
     /// Auto-populated select menu of users **and** roles.
@@ -572,7 +635,9 @@ pub enum Component {
         default_values: Option<Vec<DefaultValue>>,
         min_values: Option<u8>,
         max_values: Option<u8>,
+        required: Option<bool>,
         disabled: Option<bool>,
+        id: Option<u32>,
     },
 
     /// Auto-populated select menu of channels.
@@ -585,7 +650,9 @@ pub enum Component {
         default_values: Option<Vec<DefaultValue>>,
         min_values: Option<u8>,
         max_values: Option<u8>,
+        required: Option<bool>,
         disabled: Option<bool>,
+        id: Option<u32>,
     },
 
     /// V2 — Section combining text components with an optional accessory.
@@ -667,6 +734,9 @@ pub enum Component {
         max_values: Option<u8>,
         /// Whether the input is required.
         required: Option<bool>,
+        /// File types accepted: `image`, `video`, `audio` or a dot-prefixed
+        /// extension such as `.pdf` (up to 10).
+        file_types: Option<Vec<String>>,
         id: Option<u32>,
     },
 
@@ -689,20 +759,23 @@ pub enum Component {
         min_values: Option<u8>,
         /// Maximum number of selections.
         max_values: Option<u8>,
+        /// Whether a selection is required (Discord defaults to `true`).
+        required: Option<bool>,
         id: Option<u32>,
     },
 
-    /// V2 — Individual checkbox.
+    /// V2 — Individual checkbox. Its text comes from a wrapping
+    /// [`Component::Label`].
     Checkbox {
         custom_id: String,
-        /// Visible label.
-        label: String,
-        /// Optional helper text.
-        description: Option<String>,
         /// Whether the checkbox is checked by default.
         default: Option<bool>,
         id: Option<u32>,
     },
+
+    /// A component of a type this crate does not know, kept as received and
+    /// sent back unchanged.
+    Unknown(Value),
 }
 
 // Custom (de)serialization for the integer `type` tag.
@@ -726,13 +799,104 @@ impl Serialize for Component {
                 );
                 insert_opt(&mut obj, "id", id.as_ref().map(|x| json!(x)));
             }
+            Component::Button {
+                style,
+                label,
+                emoji,
+                custom_id,
+                sku_id,
+                url,
+                disabled,
+                id,
+            } => {
+                obj.insert("type".into(), json!(ComponentType::Button as u8));
+                obj.insert("style".into(), json!(style));
+                insert_opt(&mut obj, "label", label.as_ref().map(|x| json!(x)));
+                insert_opt(&mut obj, "emoji", emoji.clone());
+                insert_opt(&mut obj, "custom_id", custom_id.as_ref().map(|x| json!(x)));
+                insert_opt(&mut obj, "sku_id", sku_id.as_ref().map(|x| json!(x)));
+                insert_opt(&mut obj, "url", url.as_ref().map(|x| json!(x)));
+                insert_opt(&mut obj, "disabled", disabled.as_ref().map(|x| json!(x)));
+                insert_opt(&mut obj, "id", id.as_ref().map(|x| json!(x)));
+            }
+            Component::StringSelect {
+                custom_id,
+                options,
+                placeholder,
+                min_values,
+                max_values,
+                required,
+                disabled,
+                id,
+            } => {
+                obj.insert("type".into(), json!(ComponentType::StringSelect as u8));
+                obj.insert("custom_id".into(), json!(custom_id));
+                obj.insert(
+                    "options".into(),
+                    serde_json::to_value(options).map_err(serde::ser::Error::custom)?,
+                );
+                insert_opt(
+                    &mut obj,
+                    "placeholder",
+                    placeholder.as_ref().map(|x| json!(x)),
+                );
+                insert_opt(
+                    &mut obj,
+                    "min_values",
+                    min_values.as_ref().map(|x| json!(x)),
+                );
+                insert_opt(
+                    &mut obj,
+                    "max_values",
+                    max_values.as_ref().map(|x| json!(x)),
+                );
+                insert_opt(&mut obj, "required", required.as_ref().map(|x| json!(x)));
+                insert_opt(&mut obj, "disabled", disabled.as_ref().map(|x| json!(x)));
+                insert_opt(&mut obj, "id", id.as_ref().map(|x| json!(x)));
+            }
+            Component::TextInput {
+                custom_id,
+                style,
+                label,
+                min_length,
+                max_length,
+                required,
+                value,
+                placeholder,
+                id,
+            } => {
+                obj.insert("type".into(), json!(ComponentType::TextInput as u8));
+                obj.insert("custom_id".into(), json!(custom_id));
+                obj.insert("style".into(), json!(style));
+                insert_opt(&mut obj, "label", label.as_ref().map(|x| json!(x)));
+                insert_opt(
+                    &mut obj,
+                    "min_length",
+                    min_length.as_ref().map(|x| json!(x)),
+                );
+                insert_opt(
+                    &mut obj,
+                    "max_length",
+                    max_length.as_ref().map(|x| json!(x)),
+                );
+                insert_opt(&mut obj, "required", required.as_ref().map(|x| json!(x)));
+                insert_opt(&mut obj, "value", value.as_ref().map(|x| json!(x)));
+                insert_opt(
+                    &mut obj,
+                    "placeholder",
+                    placeholder.as_ref().map(|x| json!(x)),
+                );
+                insert_opt(&mut obj, "id", id.as_ref().map(|x| json!(x)));
+            }
             Component::UserSelect {
                 custom_id,
                 placeholder,
                 default_values,
                 min_values,
                 max_values,
+                required,
                 disabled,
+                id,
             } => {
                 obj.insert("type".into(), json!(ComponentType::UserSelect as u8));
                 obj.insert("custom_id".into(), json!(custom_id));
@@ -758,7 +922,9 @@ impl Serialize for Component {
                     "max_values",
                     max_values.as_ref().map(|x| json!(x)),
                 );
+                insert_opt(&mut obj, "required", required.as_ref().map(|x| json!(x)));
                 insert_opt(&mut obj, "disabled", disabled.as_ref().map(|x| json!(x)));
+                insert_opt(&mut obj, "id", id.as_ref().map(|x| json!(x)));
             }
             Component::RoleSelect {
                 custom_id,
@@ -766,7 +932,9 @@ impl Serialize for Component {
                 default_values,
                 min_values,
                 max_values,
+                required,
                 disabled,
+                id,
             } => {
                 obj.insert("type".into(), json!(ComponentType::RoleSelect as u8));
                 obj.insert("custom_id".into(), json!(custom_id));
@@ -792,7 +960,9 @@ impl Serialize for Component {
                     "max_values",
                     max_values.as_ref().map(|x| json!(x)),
                 );
+                insert_opt(&mut obj, "required", required.as_ref().map(|x| json!(x)));
                 insert_opt(&mut obj, "disabled", disabled.as_ref().map(|x| json!(x)));
+                insert_opt(&mut obj, "id", id.as_ref().map(|x| json!(x)));
             }
             Component::MentionableSelect {
                 custom_id,
@@ -800,7 +970,9 @@ impl Serialize for Component {
                 default_values,
                 min_values,
                 max_values,
+                required,
                 disabled,
+                id,
             } => {
                 obj.insert("type".into(), json!(ComponentType::MentionableSelect as u8));
                 obj.insert("custom_id".into(), json!(custom_id));
@@ -826,7 +998,9 @@ impl Serialize for Component {
                     "max_values",
                     max_values.as_ref().map(|x| json!(x)),
                 );
+                insert_opt(&mut obj, "required", required.as_ref().map(|x| json!(x)));
                 insert_opt(&mut obj, "disabled", disabled.as_ref().map(|x| json!(x)));
+                insert_opt(&mut obj, "id", id.as_ref().map(|x| json!(x)));
             }
             Component::ChannelSelect {
                 custom_id,
@@ -835,7 +1009,9 @@ impl Serialize for Component {
                 default_values,
                 min_values,
                 max_values,
+                required,
                 disabled,
+                id,
             } => {
                 obj.insert("type".into(), json!(ComponentType::ChannelSelect as u8));
                 obj.insert("custom_id".into(), json!(custom_id));
@@ -866,7 +1042,9 @@ impl Serialize for Component {
                     "max_values",
                     max_values.as_ref().map(|x| json!(x)),
                 );
+                insert_opt(&mut obj, "required", required.as_ref().map(|x| json!(x)));
                 insert_opt(&mut obj, "disabled", disabled.as_ref().map(|x| json!(x)));
+                insert_opt(&mut obj, "id", id.as_ref().map(|x| json!(x)));
             }
             Component::Section {
                 components,
@@ -980,6 +1158,7 @@ impl Serialize for Component {
                 min_values,
                 max_values,
                 required,
+                file_types,
                 id,
             } => {
                 obj.insert("type".into(), json!(ComponentType::FileUpload as u8));
@@ -995,6 +1174,11 @@ impl Serialize for Component {
                     max_values.as_ref().map(|x| json!(x)),
                 );
                 insert_opt(&mut obj, "required", required.as_ref().map(|x| json!(x)));
+                insert_opt(
+                    &mut obj,
+                    "file_types",
+                    file_types.as_ref().map(|x| json!(x)),
+                );
                 insert_opt(&mut obj, "id", id.as_ref().map(|x| json!(x)));
             }
             Component::RadioGroup {
@@ -1017,6 +1201,7 @@ impl Serialize for Component {
                 options,
                 min_values,
                 max_values,
+                required,
                 id,
             } => {
                 obj.insert("type".into(), json!(ComponentType::CheckboxGroup as u8));
@@ -1035,26 +1220,20 @@ impl Serialize for Component {
                     "max_values",
                     max_values.as_ref().map(|x| json!(x)),
                 );
+                insert_opt(&mut obj, "required", required.as_ref().map(|x| json!(x)));
                 insert_opt(&mut obj, "id", id.as_ref().map(|x| json!(x)));
             }
             Component::Checkbox {
                 custom_id,
-                label,
-                description,
                 default,
                 id,
             } => {
                 obj.insert("type".into(), json!(ComponentType::Checkbox as u8));
                 obj.insert("custom_id".into(), json!(custom_id));
-                obj.insert("label".into(), json!(label));
-                insert_opt(
-                    &mut obj,
-                    "description",
-                    description.as_ref().map(|x| json!(x)),
-                );
                 insert_opt(&mut obj, "default", default.as_ref().map(|x| json!(x)));
                 insert_opt(&mut obj, "id", id.as_ref().map(|x| json!(x)));
             }
+            Component::Unknown(raw) => return raw.serialize(serializer),
         }
         Value::Object(obj).serialize(serializer)
     }
@@ -1069,8 +1248,7 @@ impl<'de> Deserialize<'de> for Component {
         let ty = obj
             .get("type")
             .and_then(|v| v.as_u64())
-            .ok_or_else(|| serde::de::Error::custom("missing/invalid integer `type`"))?
-            as u8;
+            .ok_or_else(|| serde::de::Error::custom("missing/invalid integer `type`"))?;
 
         let take_str = |k: &str| -> Result<String, D::Error> {
             obj.get(k)
@@ -1080,6 +1258,11 @@ impl<'de> Deserialize<'de> for Component {
         };
         let opt_str = |k: &str| obj.get(k).and_then(|v| v.as_str()).map(String::from);
         let opt_u8 = |k: &str| obj.get(k).and_then(|v| v.as_u64()).map(|x| x as u8);
+        let take_u8 = |k: &str| -> Result<u8, D::Error> {
+            opt_u8(k)
+                .ok_or_else(|| serde::de::Error::custom(format!("missing integer field `{k}`")))
+        };
+        let opt_u16 = |k: &str| obj.get(k).and_then(|v| v.as_u64()).map(|x| x as u16);
         let opt_u32 = |k: &str| obj.get(k).and_then(|v| v.as_u64()).map(|x| x as u32);
         let opt_bool = |k: &str| obj.get(k).and_then(|v| v.as_bool());
         let opt_default_values = |k: &str| -> Result<Option<Vec<DefaultValue>>, D::Error> {
@@ -1104,6 +1287,13 @@ impl<'de> Deserialize<'de> for Component {
                 })
                 .ok_or_else(|| serde::de::Error::custom(format!("missing `{k}` object")))?
         };
+        let opt_strings = |k: &str| -> Option<Vec<String>> {
+            obj.get(k).and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+        };
         let opt_channel_types = |k: &str| -> Option<Vec<u8>> {
             obj.get(k).and_then(|v| v.as_array()).map(|arr| {
                 arr.iter()
@@ -1117,13 +1307,56 @@ impl<'de> Deserialize<'de> for Component {
                 components: opt_components("components")?,
                 id: opt_u32("id"),
             },
+            2 => Component::Button {
+                style: take_u8("style")?,
+                label: opt_str("label"),
+                emoji: obj.get("emoji").cloned(),
+                custom_id: opt_str("custom_id"),
+                sku_id: opt_str("sku_id"),
+                url: opt_str("url"),
+                disabled: opt_bool("disabled"),
+                id: opt_u32("id"),
+            },
+            3 => {
+                let options = obj
+                    .get("options")
+                    .map(|v| {
+                        serde_json::from_value::<Vec<CreateSelectMenuOption>>(v.clone())
+                            .map_err(serde::de::Error::custom)
+                    })
+                    .transpose()?
+                    .ok_or_else(|| serde::de::Error::custom("missing `options` array"))?;
+                Component::StringSelect {
+                    custom_id: take_str("custom_id")?,
+                    options,
+                    placeholder: opt_str("placeholder"),
+                    min_values: opt_u8("min_values"),
+                    max_values: opt_u8("max_values"),
+                    required: opt_bool("required"),
+                    disabled: opt_bool("disabled"),
+                    id: opt_u32("id"),
+                }
+            }
+            4 => Component::TextInput {
+                custom_id: take_str("custom_id")?,
+                style: take_u8("style")?,
+                label: opt_str("label"),
+                min_length: opt_u16("min_length"),
+                max_length: opt_u16("max_length"),
+                required: opt_bool("required"),
+                value: opt_str("value"),
+                placeholder: opt_str("placeholder"),
+                id: opt_u32("id"),
+            },
             5 => Component::UserSelect {
                 custom_id: take_str("custom_id")?,
                 placeholder: opt_str("placeholder"),
                 default_values: opt_default_values("default_values")?,
                 min_values: opt_u8("min_values"),
                 max_values: opt_u8("max_values"),
+                required: opt_bool("required"),
                 disabled: opt_bool("disabled"),
+                id: opt_u32("id"),
             },
             6 => Component::RoleSelect {
                 custom_id: take_str("custom_id")?,
@@ -1131,7 +1364,9 @@ impl<'de> Deserialize<'de> for Component {
                 default_values: opt_default_values("default_values")?,
                 min_values: opt_u8("min_values"),
                 max_values: opt_u8("max_values"),
+                required: opt_bool("required"),
                 disabled: opt_bool("disabled"),
+                id: opt_u32("id"),
             },
             7 => Component::MentionableSelect {
                 custom_id: take_str("custom_id")?,
@@ -1139,7 +1374,9 @@ impl<'de> Deserialize<'de> for Component {
                 default_values: opt_default_values("default_values")?,
                 min_values: opt_u8("min_values"),
                 max_values: opt_u8("max_values"),
+                required: opt_bool("required"),
                 disabled: opt_bool("disabled"),
+                id: opt_u32("id"),
             },
             8 => Component::ChannelSelect {
                 custom_id: take_str("custom_id")?,
@@ -1148,7 +1385,9 @@ impl<'de> Deserialize<'de> for Component {
                 default_values: opt_default_values("default_values")?,
                 min_values: opt_u8("min_values"),
                 max_values: opt_u8("max_values"),
+                required: opt_bool("required"),
                 disabled: opt_bool("disabled"),
+                id: opt_u32("id"),
             },
             9 => {
                 let accessory = obj
@@ -1225,6 +1464,7 @@ impl<'de> Deserialize<'de> for Component {
                 min_values: opt_u8("min_values"),
                 max_values: opt_u8("max_values"),
                 required: opt_bool("required"),
+                file_types: opt_strings("file_types"),
                 id: opt_u32("id"),
             },
             21 => {
@@ -1257,23 +1497,48 @@ impl<'de> Deserialize<'de> for Component {
                     options,
                     min_values: opt_u8("min_values"),
                     max_values: opt_u8("max_values"),
+                    required: opt_bool("required"),
                     id: opt_u32("id"),
                 }
             }
             23 => Component::Checkbox {
                 custom_id: take_str("custom_id")?,
-                label: take_str("label")?,
-                description: opt_str("description"),
                 default: opt_bool("default"),
                 id: opt_u32("id"),
             },
-            other => {
-                return Err(serde::de::Error::custom(format!(
-                    "unsupported component type tag: {other}"
-                )))
-            }
+            _ => Component::Unknown(v.clone()),
         };
         Ok(comp)
+    }
+}
+
+impl From<CreateButton> for Component {
+    fn from(button: CreateButton) -> Self {
+        Self::Button {
+            style: button.style as u8,
+            label: button.label,
+            emoji: button.emoji,
+            custom_id: button.custom_id,
+            sku_id: None,
+            url: button.url,
+            disabled: Some(button.disabled),
+            id: None,
+        }
+    }
+}
+
+impl From<CreateSelectMenu> for Component {
+    fn from(menu: CreateSelectMenu) -> Self {
+        Self::StringSelect {
+            custom_id: menu.custom_id,
+            options: menu.options,
+            placeholder: menu.placeholder,
+            min_values: menu.min_values,
+            max_values: menu.max_values,
+            required: None,
+            disabled: Some(menu.disabled),
+            id: None,
+        }
     }
 }
 
@@ -1297,8 +1562,9 @@ impl Component {
         }
     }
 
-    /// Construct a [`Component::Section`] with an accessory (typically a
-    /// [`Component::Thumbnail`] or a button represented as a `Component`).
+    /// Construct a [`Component::Section`] with an accessory: a
+    /// [`Component::Thumbnail`] or a [`Component::Button`] (which
+    /// `Component::from(CreateButton)` builds).
     pub fn section_with_accessory(components: Vec<Component>, accessory: Component) -> Self {
         Self::Section {
             components,
@@ -1369,6 +1635,7 @@ impl Component {
             min_values: None,
             max_values: None,
             required: None,
+            file_types: None,
             id: None,
         }
     }
@@ -1390,16 +1657,16 @@ impl Component {
             options,
             min_values: None,
             max_values: None,
+            required: None,
             id: None,
         }
     }
 
-    /// Construct a single [`Component::Checkbox`].
-    pub fn checkbox(custom_id: impl Into<String>, label: impl Into<String>) -> Self {
+    /// Construct a single [`Component::Checkbox`]; wrap it in
+    /// [`Component::label`] to give it text.
+    pub fn checkbox(custom_id: impl Into<String>) -> Self {
         Self::Checkbox {
             custom_id: custom_id.into(),
-            label: label.into(),
-            description: None,
             default: None,
             id: None,
         }
@@ -1427,7 +1694,9 @@ mod component_tests {
             default_values: Some(vec![DefaultValue::user("123")]),
             min_values: Some(1),
             max_values: Some(3),
+            required: None,
             disabled: Some(false),
+            id: Some(4),
         };
         let v = serde_json::to_value(&c).unwrap();
         assert_eq!(v["type"], 5);
@@ -1446,7 +1715,9 @@ mod component_tests {
             default_values: None,
             min_values: None,
             max_values: None,
+            required: None,
             disabled: None,
+            id: None,
         };
         let v = serde_json::to_value(&c).unwrap();
         assert_eq!(v["type"], 8);
@@ -1482,6 +1753,116 @@ mod component_tests {
         assert_eq!(v["components"][1]["divider"], true);
         assert_eq!(v["components"][2]["type"], 12);
         assert_eq!(v["components"][2]["items"][1]["spoiler"], true);
+    }
+
+    #[test]
+    fn every_documented_component_type_round_trips() {
+        let payloads = [
+            json!({ "type": 1, "components": [] }),
+            json!({ "type": 2, "style": 1, "custom_id": "b" }),
+            json!({ "type": 2, "style": 6, "sku_id": "123" }),
+            json!({ "type": 3, "custom_id": "s", "options": [{ "label": "A", "value": "a" }] }),
+            json!({ "type": 4, "custom_id": "t", "style": 2 }),
+            json!({ "type": 5, "custom_id": "u", "required": false, "id": 1 }),
+            json!({ "type": 6, "custom_id": "r", "required": true, "id": 2 }),
+            json!({ "type": 7, "custom_id": "m", "id": 3 }),
+            json!({ "type": 8, "custom_id": "c", "required": false, "id": 4 }),
+            json!({
+                "type": 9,
+                "components": [{ "type": 10, "content": "x" }],
+                "accessory": { "type": 11, "media": { "url": "u" } }
+            }),
+            json!({ "type": 10, "content": "c" }),
+            json!({ "type": 11, "media": { "url": "u" } }),
+            json!({ "type": 12, "items": [] }),
+            json!({ "type": 13, "file": { "url": "attachment://a.txt" } }),
+            json!({ "type": 14 }),
+            json!({ "type": 17, "components": [] }),
+            json!({ "type": 18, "label": "L", "component": { "type": 4, "custom_id": "t", "style": 1 } }),
+            json!({ "type": 19, "custom_id": "f", "file_types": ["image", ".pdf"] }),
+            json!({ "type": 21, "custom_id": "r", "options": [] }),
+            json!({ "type": 22, "custom_id": "g", "options": [], "required": false }),
+            json!({ "type": 23, "custom_id": "c" }),
+        ];
+        for payload in payloads {
+            let component: Component = serde_json::from_value(payload.clone())
+                .unwrap_or_else(|e| panic!("{payload} must parse: {e}"));
+            assert!(
+                !matches!(component, Component::Unknown(_)),
+                "{payload} is a documented type"
+            );
+            assert_eq!(serde_json::to_value(&component).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn a_real_message_row_parses_and_unknown_types_are_kept() {
+        let components = json!([
+            {
+                "type": 1,
+                "id": 1,
+                "components": [
+                    { "type": 2, "id": 2, "style": 1, "label": "Yes", "custom_id": "yes",
+                      "emoji": { "name": "🔥" } },
+                    { "type": 2, "id": 3, "style": 5, "label": "Docs", "url": "https://x.test" },
+                    { "type": 99, "id": 4, "future": true }
+                ]
+            },
+            { "type": 1, "id": 5, "components": [{
+                "type": 3, "id": 6, "custom_id": "pick", "placeholder": "Pick",
+                "options": [{ "label": "A", "value": "a", "emoji": { "name": "🅰" }, "default": true }]
+            }]},
+            { "type": 300, "id": 7 }
+        ]);
+        let parsed: Vec<Component> =
+            serde_json::from_value(components.clone()).expect("a real message's rows parse");
+        let Component::ActionRow {
+            components: row, ..
+        } = &parsed[0]
+        else {
+            panic!("expected an action row, got {:?}", parsed[0]);
+        };
+        assert!(
+            matches!(&row[1], Component::Button { url: Some(url), .. } if url == "https://x.test")
+        );
+        assert_eq!(
+            row[2],
+            Component::Unknown(json!({ "type": 99, "id": 4, "future": true }))
+        );
+        assert_eq!(
+            parsed[2],
+            Component::Unknown(json!({ "type": 300, "id": 7 }))
+        );
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            components,
+            "re-serializing keeps every field"
+        );
+    }
+
+    #[test]
+    fn v1_builders_convert_into_components() {
+        let section = Component::section_with_accessory(
+            vec![Component::text_display("Ready?")],
+            CreateButton::new("go", ButtonStyle::Success)
+                .label("Go")
+                .into(),
+        );
+        let v = serde_json::to_value(&section).unwrap();
+        assert_eq!(v["accessory"]["type"], 2);
+        assert_eq!(v["accessory"]["style"], 3);
+        assert_eq!(v["accessory"]["custom_id"], "go");
+
+        let menu = CreateSelectMenu::new("pick").add_option(CreateSelectMenuOption::new("A", "a"));
+        let row = Component::ActionRow {
+            components: vec![menu.clone().into()],
+            id: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&row).unwrap(),
+            CreateActionRow::select_menu(menu).to_json(),
+            "both paths emit the same wire format"
+        );
     }
 
     #[test]

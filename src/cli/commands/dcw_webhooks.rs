@@ -1,7 +1,5 @@
 //! `discord dc webhook ...` — webhook management.
 
-use std::io::{self, Write};
-
 use anyhow::Result;
 use clap::Subcommand;
 
@@ -102,14 +100,7 @@ pub async fn dispatch(ctx: &Ctx, cmd: WebhookCmd) -> Result<()> {
 
         WebhookCmd::Delete { webhook_id, yes } => {
             if !yes {
-                print!("Delete webhook {}? Type 'yes' to confirm: ", webhook_id);
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+                output::confirm(&format!("Delete webhook {}?", webhook_id))?;
             }
             api.webhook_delete(&webhook_id).await?;
             if ctx.json {

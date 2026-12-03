@@ -20,14 +20,15 @@ pub enum GatewayEvent {
         t: Option<String>,
         raw: String,
     },
-    /// The connection status changed. Never repeated for an unchanged
-    /// status.
+    /// The connection status changed. Not repeated for an unchanged status,
+    /// except right after a [`GatewayEvent::Lagged`] that counts it.
     Status {
         status: GatewayStatus,
         detail: Option<String>,
     },
     /// `dropped` events did not fit a bounded channel. Only sent on a
-    /// [`FrameBuffer::Bounded`] stream.
+    /// [`FrameBuffer::Bounded`] stream. When a status change was among them,
+    /// the latest one is sent again right after this.
     Lagged { dropped: u64 },
 }
 
@@ -97,6 +98,12 @@ const STOPPED_GRACE: Duration = Duration::from_secs(1);
 pub(crate) struct EventSink {
     tx: Sender,
     dropped: u64,
+    /// The latest status event that did not fit. An unchanged status is not
+    /// reported again, so it is resent after the next `Lagged`.
+    dropped_status: Option<GatewayEvent>,
+    /// A dropped status whose `Lagged` went out without it. It goes before
+    /// anything else, or every later `Lagged` would take its place.
+    owed_status: Option<GatewayEvent>,
     last_status: Option<GatewayStatus>,
 }
 
@@ -122,6 +129,8 @@ impl EventSink {
             Self {
                 tx,
                 dropped: 0,
+                dropped_status: None,
+                owed_status: None,
                 last_status: None,
             },
             GatewayEvents { rx },
@@ -136,20 +145,41 @@ impl EventSink {
                 let _ = tx.send(event);
             }
             Sender::Bounded(tx) => {
-                if self.dropped > 0 {
-                    match tx.try_send(GatewayEvent::Lagged {
-                        dropped: self.dropped,
-                    }) {
-                        Ok(()) => self.dropped = 0,
-                        Err(TrySendError::Full(_)) => {
-                            self.dropped += 1;
-                            return;
-                        }
+                if let Some(status) = self.owed_status.take() {
+                    match tx.try_send(status) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(status)) => self.owed_status = Some(status),
                         Err(TrySendError::Closed(_)) => return,
                     }
                 }
-                if let Err(TrySendError::Full(_)) = tx.try_send(event) {
-                    self.dropped += 1;
+                if self.dropped > 0 && self.owed_status.is_none() {
+                    match tx.try_send(GatewayEvent::Lagged {
+                        dropped: self.dropped,
+                    }) {
+                        Ok(()) => {
+                            self.dropped = 0;
+                            if let Some(status) = self.dropped_status.take() {
+                                if let Err(TrySendError::Full(status)) = tx.try_send(status) {
+                                    self.owed_status = Some(status);
+                                }
+                            }
+                        }
+                        Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Closed(_)) => return,
+                    }
+                }
+                // Nothing overtakes a lag report or the status it owes.
+                let event = if self.dropped > 0 || self.owed_status.is_some() {
+                    event
+                } else {
+                    match tx.try_send(event) {
+                        Err(TrySendError::Full(event)) => event,
+                        Ok(()) | Err(TrySendError::Closed(_)) => return,
+                    }
+                };
+                self.dropped += 1;
+                if let GatewayEvent::Status { .. } = event {
+                    self.dropped_status = Some(event);
                 }
             }
         }
@@ -274,6 +304,64 @@ mod tests {
                 GatewayStatus::Live,
                 GatewayStatus::Connecting
             ]
+        );
+    }
+
+    #[test]
+    fn a_dropped_status_follows_the_lag_report() {
+        let status = |status| GatewayEvent::Status {
+            status,
+            detail: None,
+        };
+        let (mut sink, mut events) = EventSink::channel(FrameBuffer::Bounded(2));
+        sink.status(GatewayStatus::Connecting, None);
+        sink.emit(frame(0));
+        sink.status(GatewayStatus::Live, None);
+        assert_eq!(
+            drain(&mut events),
+            [status(GatewayStatus::Connecting), frame(0)]
+        );
+        sink.emit(frame(1));
+        assert_eq!(
+            drain(&mut events),
+            [
+                GatewayEvent::Lagged { dropped: 1 },
+                status(GatewayStatus::Live)
+            ],
+            "Live is never reported again, so the consumer must get it here"
+        );
+        sink.emit(frame(2));
+        assert_eq!(
+            drain(&mut events),
+            [GatewayEvent::Lagged { dropped: 1 }, frame(2)]
+        );
+    }
+
+    #[test]
+    fn a_status_that_missed_its_lag_report_goes_out_next() {
+        let live = GatewayEvent::Status {
+            status: GatewayStatus::Live,
+            detail: None,
+        };
+        let (mut sink, mut events) = EventSink::channel(FrameBuffer::Bounded(1));
+        sink.emit(frame(0));
+        sink.emit(live.clone());
+        let mut got = Vec::new();
+        // The consumer drains the channel before every frame.
+        for n in 1..4 {
+            got.extend(drain(&mut events));
+            sink.emit(frame(n));
+        }
+        got.extend(drain(&mut events));
+        assert_eq!(
+            got,
+            [
+                frame(0),
+                GatewayEvent::Lagged { dropped: 1 },
+                live,
+                GatewayEvent::Lagged { dropped: 2 }
+            ],
+            "each new Lagged used to take the only slot, so Live never arrived"
         );
     }
 

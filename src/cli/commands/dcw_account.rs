@@ -5,7 +5,9 @@
 //! `PATCH /users/@me/profile`. Each request is skipped entirely when none of
 //! its fields were supplied.
 
-use anyhow::{anyhow, Result};
+use std::io;
+
+use anyhow::{anyhow, bail, Result};
 use clap::Subcommand;
 
 use crate::cli::api::WriteApi;
@@ -17,9 +19,14 @@ use crate::cli::output;
 pub enum AccountCmd {
     /// Edit your own profile/account. Pass at least one field to change.
     Edit {
-        /// New username.
+        /// New username. Needs --password-stdin, and Discord also wants a
+        /// signed-in client (an open Gateway session) for this change.
         #[arg(long)]
         username: Option<String>,
+        /// Read your current password from the first line of stdin, which
+        /// must be a pipe or a file: a terminal would echo it.
+        #[arg(long = "password-stdin")]
+        password_stdin: bool,
         /// New global display name (the non-unique name shown in chat).
         #[arg(long = "global-name")]
         global_name: Option<String>,
@@ -54,12 +61,15 @@ pub enum AccountCmd {
         #[arg(long = "show-activity")]
         show_activity: Option<bool>,
     },
-    /// Remove a third-party linked account.
+    /// Remove a third-party linked account (confirmation prompt unless -y).
     ConnectionRemove {
         /// Connection type (e.g. steam, spotify, github).
         conn_type: String,
         /// Connection account ID.
         conn_id: String,
+        /// Skip confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Get your private note on a user.
     NoteGet {
@@ -79,6 +89,7 @@ pub async fn dispatch(ctx: &Ctx, cmd: AccountCmd) -> Result<()> {
     match cmd {
         AccountCmd::Edit {
             username,
+            password_stdin,
             global_name,
             bio,
             pronouns,
@@ -109,21 +120,32 @@ pub async fn dispatch(ctx: &Ctx, cmd: AccountCmd) -> Result<()> {
                 }
             }
 
+            if username.is_some() && !password_stdin {
+                bail!("changing the username needs your current password: pass --password-stdin");
+            }
+            let password = password_stdin.then(read_password).transpose()?;
+
             let token = config::resolve_token(ctx.token_flag.clone())?;
             let api = WriteApi::new(&token);
 
             let account = api
                 .edit_account(
                     username.as_deref(),
+                    password.as_deref(),
                     global_name.as_deref(),
                     avatar.as_deref(),
                     banner.as_deref(),
                     accent_color,
                 )
                 .await?;
-            let profile = api
-                .edit_profile(bio.as_deref(), pronouns.as_deref())
-                .await?;
+            let profile = match api.edit_profile(bio.as_deref(), pronouns.as_deref()).await {
+                Err(e) if account.is_some() => {
+                    return Err(
+                        e.context("the account fields were saved, but the profile update failed")
+                    );
+                }
+                result => result?,
+            };
 
             if ctx.json {
                 output::print_json(&serde_json::json!({
@@ -203,7 +225,14 @@ pub async fn dispatch(ctx: &Ctx, cmd: AccountCmd) -> Result<()> {
             }
         }
 
-        AccountCmd::ConnectionRemove { conn_type, conn_id } => {
+        AccountCmd::ConnectionRemove {
+            conn_type,
+            conn_id,
+            yes,
+        } => {
+            if !yes {
+                output::confirm(&format!("Remove connection {}/{}?", conn_type, conn_id))?;
+            }
             let token = config::resolve_token(ctx.token_flag.clone())?;
             let api = WriteApi::new(&token);
             api.delete_connection(&conn_type, &conn_id).await?;
@@ -227,7 +256,7 @@ pub async fn dispatch(ctx: &Ctx, cmd: AccountCmd) -> Result<()> {
                 if note.is_empty() {
                     output::dim(&format!("No note on user {}", user));
                 } else {
-                    println!("{}", note);
+                    println!("{}", output::sanitize(note));
                 }
             }
         }
@@ -247,4 +276,23 @@ pub async fn dispatch(ctx: &Ctx, cmd: AccountCmd) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The first line of stdin, without its line ending.
+fn read_password() -> Result<String> {
+    use std::io::IsTerminal;
+
+    if io::stdin().is_terminal() {
+        bail!(
+            "--password-stdin reads a pipe or a file, not the terminal, \
+             where the password would show as it is typed"
+        );
+    }
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let password = line.trim_end_matches(['\r', '\n']);
+    if password.is_empty() {
+        bail!("--password-stdin: no password on stdin");
+    }
+    Ok(password.to_string())
 }

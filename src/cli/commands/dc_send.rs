@@ -4,9 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Result};
 
-use crate::cli::api::{
-    parse_snowflake, validate_content, validate_file_size, MessageOptions, WriteApi,
-};
+use crate::cli::api::{parse_snowflake, validate_content, MessageOptions, WriteApi};
 use crate::cli::commands::Ctx;
 use crate::cli::config;
 use crate::cli::output;
@@ -26,10 +24,8 @@ pub async fn run(
         parse_snowflake(reply_id)?;
     }
     validate_content(content)?;
-
-    // Validate file sizes
-    for file in files {
-        validate_file_size(file)?;
+    if opts.nonce.as_ref().is_some_and(|n| n.chars().count() > 25) {
+        bail!("--nonce is limited to 25 characters");
     }
 
     // Validate sticker constraints before making any network requests.

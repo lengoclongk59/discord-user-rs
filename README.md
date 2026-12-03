@@ -131,7 +131,7 @@ client.init().await?;
 | `builder` | yes | Type-state message builder helpers |
 | `cache` | yes | In-memory event-driven cache and `CacheHttp` |
 | `framework` | yes | Prefix-command framework with before/after hooks |
-| `simd_json` | no | SIMD JSON parsing for gateway messages (needs AVX2); API unchanged |
+| `simd_json` | no | simd-json for gateway frames (AVX2/SSE4.2 detected at run time, scalar otherwise); API unchanged |
 | `cli` | no | The `discord` binary (see below) |
 
 ## Event System

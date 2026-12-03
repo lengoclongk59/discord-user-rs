@@ -1,7 +1,5 @@
 //! `discord dc delete <CHANNEL> <MESSAGE> [-y]` — delete a message.
 
-use std::io::{self, Write};
-
 use anyhow::Result;
 
 use crate::cli::api::{parse_snowflake, WriteApi};
@@ -15,17 +13,10 @@ pub async fn run(ctx: &Ctx, channel: &str, message: &str, yes: bool) -> Result<(
     parse_snowflake(message)?;
 
     if !yes {
-        print!(
-            "Delete message {} in channel {}? Type 'yes' to confirm: ",
+        output::confirm(&format!(
+            "Delete message {} in channel {}?",
             message, channel
-        );
-        io::stdout().flush()?;
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        if input.trim() != "yes" {
-            output::dim("Aborted.");
-            return Ok(());
-        }
+        ))?;
     }
 
     let token = config::resolve_token(ctx.token_flag.clone())?;

@@ -731,8 +731,9 @@ pub struct AutoModerationRule {
     pub creator_id: String,
     /// Event type that triggers evaluation: 1=MESSAGE_SEND, 2=MEMBER_UPDATE.
     pub event_type: u8,
-    /// Trigger type: 1=KEYWORD, 2=SPAM, 3=KEYWORD_PRESET, 4=MENTION_SPAM,
-    /// 5=MEMBER_PROFILE.
+    /// Trigger type: 1=KEYWORD, 3=SPAM, 4=KEYWORD_PRESET, 5=MENTION_SPAM,
+    /// 6=MEMBER_PROFILE, as in
+    /// [`AutoModerationTriggerType`](crate::types::AutoModerationTriggerType).
     pub trigger_type: u8,
     /// Trigger metadata (keyword lists, presets, thresholds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -983,7 +984,7 @@ bitflags::bitflags! {
     /// Bitfield helpers for [`Role::flags`].
     ///
     /// See <https://discord.com/developers/docs/topics/permissions#role-object-role-flags>.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct RoleFlags: u64 {
         /// Role can be selected by members in an onboarding prompt.
         const IN_PROMPT = 1 << 0;

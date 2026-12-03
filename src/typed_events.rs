@@ -4,11 +4,12 @@
 //! event structs that are automatically deserialized from gateway dispatch
 //! events.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::types::{
-    AuditLogChange, Channel, Guild, Member, Message, PartialApplication, Relationship, Role, User,
+    AuditLogChange, Channel, Guild, Member, Message, MessageSnapshot, PartialApplication, Poll,
+    Relationship, Role, SoundboardSoundId, StickerItem, User,
 };
 
 // ==================== Typed Event Structs ====================
@@ -70,6 +71,13 @@ pub struct MessageUpdateEvent {
     pub embeds: Vec<Value>,
     #[serde(default)]
     pub attachments: Vec<Value>,
+    #[serde(default)]
+    pub sticker_items: Option<Vec<StickerItem>>,
+    #[serde(default)]
+    pub poll: Option<Poll>,
+    /// A forward's copy of its source message.
+    #[serde(default)]
+    pub message_snapshots: Option<Vec<MessageSnapshot>>,
 }
 
 /// MESSAGE_DELETE event data
@@ -209,6 +217,28 @@ pub struct MessageReactionAddEvent {
     pub burst: bool,
 }
 
+/// MESSAGE_REACTION_ADD_MANY event data: reactions added to one message in
+/// quick succession, batched into one event.
+///
+/// With the DEBOUNCE_MESSAGE_REACTIONS capability, which the default
+/// capabilities include, Discord sends this instead of a
+/// MESSAGE_REACTION_ADD per reaction.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageReactionAddManyEvent {
+    pub channel_id: String,
+    pub message_id: String,
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    pub reactions: Vec<DebouncedReaction>,
+}
+
+/// The users who reacted with one emoji, in a [`MessageReactionAddManyEvent`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct DebouncedReaction {
+    pub users: Vec<String>,
+    pub emoji: ReactionEmoji,
+}
+
 /// MESSAGE_REACTION_REMOVE event data
 #[derive(Debug, Clone, Deserialize)]
 pub struct MessageReactionRemoveEvent {
@@ -314,12 +344,20 @@ pub struct UserUpdateEvent {
 /// Mirrors Discord's [Interaction](https://discord.com/developers/docs/interactions/receiving-and-responding#interaction-object)
 /// object. The [`Interaction`] type alias points at this struct so consumers
 /// can refer to either name.
+///
+/// A user-account session gets only `id` and `nonce` for an interaction it
+/// created, so there `application_id` is empty, `interaction_type` is 0 and
+/// every optional field is `None`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InteractionCreateEvent {
     pub id: String,
+    #[serde(default)]
     pub application_id: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub interaction_type: u8,
+    /// The nonce the user client sent with the interaction; user sessions only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<InteractionData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +401,32 @@ pub struct InteractionCreateEvent {
 /// `InteractionCreateEvent` and `Interaction` are the same struct — the alias
 /// exists so consumers can refer to the type by either name.
 pub type Interaction = InteractionCreateEvent;
+
+/// INTERACTION_SUCCESS event data: an interaction this user session created
+/// succeeded. User sessions only.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InteractionSuccessEvent {
+    /// The interaction's id, as in its INTERACTION_CREATE.
+    pub id: String,
+    /// The nonce the client sent with the interaction.
+    #[serde(default)]
+    pub nonce: Option<String>,
+}
+
+/// INTERACTION_FAILURE event data: an interaction this user session created
+/// failed. User sessions only.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InteractionFailureEvent {
+    /// The interaction's id, as in its INTERACTION_CREATE.
+    pub id: String,
+    /// The nonce the client sent with the interaction.
+    #[serde(default)]
+    pub nonce: Option<String>,
+    /// Why it failed: 1 unknown, 2 timed out, 3 and up an activity that
+    /// could not be launched.
+    #[serde(default)]
+    pub reason_code: Option<u32>,
+}
 
 /// Inner `data` payload of an interaction.
 ///
@@ -879,10 +943,18 @@ pub struct VoiceChannelEffectSendEvent {
     pub animation_type: Option<u8>,
     #[serde(default)]
     pub animation_id: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "snowflake_or_integer")]
     pub sound_id: Option<String>,
     #[serde(default)]
     pub sound_volume: Option<f64>,
+}
+
+/// Reads an ID Discord sends as a snowflake string or, for a default
+/// soundboard sound, as a bare integer.
+fn snowflake_or_integer<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<SoundboardSoundId>::deserialize(deserializer)?.map(|id| id.to_string()))
 }
 
 /// GUILD_EMOJIS_UPDATE event data — guild's emoji list changed
@@ -1240,31 +1312,45 @@ pub struct ConversationSummary {
     pub source: Option<u8>,
 }
 
-/// EMBEDDED_ACTIVITY_UPDATE_V2 event data — published when an embedded
-/// (voice-channel) activity instance changes state. Inner `state` is left
-/// as raw JSON because the schema is large and evolves frequently.
+/// EMBEDDED_ACTIVITY_UPDATE_V2 event data — an embedded activity instance
+/// was created, updated or deleted. The payload is the instance itself.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EmbeddedActivityUpdateV2Event {
-    pub guild_id: String,
-    pub channel_id: String,
-    #[serde(default)]
-    pub users: Vec<String>,
-    pub embedded_activity: EmbeddedActivity,
-}
-
-/// Inner `embedded_activity` payload of [`EmbeddedActivityUpdateV2Event`].
-#[derive(Debug, Clone, Deserialize)]
-pub struct EmbeddedActivity {
     pub application_id: String,
     pub instance_id: String,
+    /// Unique ID of the instance within its channel.
+    #[serde(default)]
+    pub composite_instance_id: Option<String>,
     #[serde(default)]
     pub launch_id: Option<String>,
+    pub location: EmbeddedActivityLocation,
     #[serde(default)]
-    pub user_ids: Vec<String>,
-    /// Opaque/evolving inner state (users with current_room_id, rooms,
-    /// premium_tier_requirement, etc.).
+    pub participants: Vec<EmbeddedActivityParticipant>,
+}
+
+/// Where an embedded activity instance runs.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbeddedActivityLocation {
+    pub id: String,
+    /// `"gc"` for a guild channel, `"pc"` for a private channel.
+    pub kind: String,
+    pub channel_id: String,
+    /// `None` for an activity in a private channel.
     #[serde(default)]
-    pub state: Value,
+    pub guild_id: Option<String>,
+}
+
+/// A user taking part in an embedded activity instance.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbeddedActivityParticipant {
+    pub user_id: String,
+    /// Present when the activity runs in a guild.
+    #[serde(default)]
+    pub member: Option<Member>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub nonce: Option<String>,
 }
 
 /// CHANNEL_INFO event data — sent in response to opcode 43 (Request Channel
@@ -1354,6 +1440,8 @@ pub enum TypedEvent {
     GuildMemberUpdate(GuildMemberUpdateEvent),
     /// Reaction added to a message
     MessageReactionAdd(MessageReactionAddEvent),
+    /// Reactions added to a message in quick succession, batched
+    MessageReactionAddMany(MessageReactionAddManyEvent),
     /// Reaction removed from a message
     MessageReactionRemove(MessageReactionRemoveEvent),
     /// All reactions removed from a message
@@ -1392,6 +1480,10 @@ pub enum TypedEvent {
     UserUpdate(UserUpdateEvent),
     /// Interaction received
     InteractionCreate(Box<InteractionCreateEvent>),
+    /// An interaction this user session created succeeded
+    InteractionSuccess(InteractionSuccessEvent),
+    /// An interaction this user session created failed
+    InteractionFailure(InteractionFailureEvent),
     /// Thread created
     ThreadCreate(ThreadCreateEvent),
     /// Thread updated
@@ -1541,6 +1633,18 @@ pub enum TypedEvent {
     Unknown { event_type: String, data: Value },
 }
 
+/// The [`TypedEvent::Unknown`] for a known event whose payload did not parse.
+///
+/// Logged, since callers cannot tell it from an event this crate does not
+/// model: a payload shape change otherwise drops that event type silently.
+fn unparsed(event_type: &str, data: Value, error: serde_json::Error) -> TypedEvent {
+    tracing::warn!(event_type, error = %error, "Typed event did not parse; delivered as Unknown");
+    TypedEvent::Unknown {
+        event_type: event_type.to_string(),
+        data,
+    }
+}
+
 impl TypedEvent {
     /// Parse a raw dispatch event into a typed event
     pub fn from_raw(event_type: &str, data: Value) -> Self {
@@ -1548,10 +1652,7 @@ impl TypedEvent {
             ($variant:ident) => {
                 serde_json::from_value(data.clone())
                     .map(TypedEvent::$variant)
-                    .unwrap_or_else(|_| TypedEvent::Unknown {
-                        event_type: event_type.to_string(),
-                        data,
-                    })
+                    .unwrap_or_else(|e| unparsed(event_type, data, e))
             };
         }
         match event_type {
@@ -1559,10 +1660,7 @@ impl TypedEvent {
             "RESUMED" => TypedEvent::Resumed(ResumedEvent {}),
             "MESSAGE_CREATE" => serde_json::from_value(data.clone())
                 .map(|e| TypedEvent::MessageCreate(Box::new(e)))
-                .unwrap_or_else(|_| TypedEvent::Unknown {
-                    event_type: event_type.to_string(),
-                    data,
-                }),
+                .unwrap_or_else(|e| unparsed(event_type, data, e)),
             "MESSAGE_UPDATE" => parse!(MessageUpdate),
             "MESSAGE_DELETE" => parse!(MessageDelete),
             "MESSAGE_DELETE_BULK" => parse!(MessageDeleteBulk),
@@ -1574,6 +1672,7 @@ impl TypedEvent {
             "GUILD_MEMBER_REMOVE" => parse!(GuildMemberRemove),
             "GUILD_MEMBER_UPDATE" => parse!(GuildMemberUpdate),
             "MESSAGE_REACTION_ADD" => parse!(MessageReactionAdd),
+            "MESSAGE_REACTION_ADD_MANY" => parse!(MessageReactionAddMany),
             "MESSAGE_REACTION_REMOVE" => parse!(MessageReactionRemove),
             "MESSAGE_REACTION_REMOVE_ALL" => parse!(MessageReactionRemoveAll),
             "MESSAGE_REACTION_REMOVE_EMOJI" => parse!(MessageReactionRemoveEmoji),
@@ -1593,10 +1692,9 @@ impl TypedEvent {
             "USER_UPDATE" => parse!(UserUpdate),
             "INTERACTION_CREATE" => serde_json::from_value(data.clone())
                 .map(|e| TypedEvent::InteractionCreate(Box::new(e)))
-                .unwrap_or_else(|_| TypedEvent::Unknown {
-                    event_type: event_type.to_string(),
-                    data,
-                }),
+                .unwrap_or_else(|e| unparsed(event_type, data, e)),
+            "INTERACTION_SUCCESS" => parse!(InteractionSuccess),
+            "INTERACTION_FAILURE" => parse!(InteractionFailure),
             "THREAD_CREATE" => parse!(ThreadCreate),
             "THREAD_UPDATE" => parse!(ThreadUpdate),
             "THREAD_DELETE" => parse!(ThreadDelete),
@@ -1622,10 +1720,7 @@ impl TypedEvent {
             "SOUNDBOARD_SOUND_DELETE" => parse!(SoundboardSoundDelete),
             "GUILD_MEMBERS_CHUNK" => serde_json::from_value(data.clone())
                 .map(|e| TypedEvent::GuildMembersChunk(Box::new(e)))
-                .unwrap_or_else(|_| TypedEvent::Unknown {
-                    event_type: event_type.to_string(),
-                    data,
-                }),
+                .unwrap_or_else(|e| unparsed(event_type, data, e)),
             "MESSAGE_POLL_VOTE_ADD" => parse!(MessagePollVoteAdd),
             "MESSAGE_POLL_VOTE_REMOVE" => parse!(MessagePollVoteRemove),
             "ENTITLEMENT_CREATE" => parse!(EntitlementCreate),
@@ -1654,10 +1749,7 @@ impl TypedEvent {
             "CONTENT_INVENTORY_INBOX_STALE" => parse!(ContentInventoryInboxStale),
             "READY_SUPPLEMENTAL" => serde_json::from_value(data.clone())
                 .map(|e| TypedEvent::ReadySupplemental(Box::new(e)))
-                .unwrap_or_else(|_| TypedEvent::Unknown {
-                    event_type: event_type.to_string(),
-                    data,
-                }),
+                .unwrap_or_else(|e| unparsed(event_type, data, e)),
             "USER_SETTINGS_PROTO_UPDATE" => parse!(UserSettingsProtoUpdate),
             "CONVERSATION_SUMMARY_UPDATE" => parse!(ConversationSummaryUpdate),
             "EMBEDDED_ACTIVITY_UPDATE_V2" => parse!(EmbeddedActivityUpdateV2),
@@ -1669,10 +1761,7 @@ impl TypedEvent {
             "CHANNEL_RECIPIENT_REMOVE" => parse!(ChannelRecipientRemove),
             "NOTIFICATION_CENTER_ITEM_CREATE" => serde_json::from_value(data.clone())
                 .map(|e| TypedEvent::NotificationCenterItemCreate(Box::new(e)))
-                .unwrap_or_else(|_| TypedEvent::Unknown {
-                    event_type: event_type.to_string(),
-                    data,
-                }),
+                .unwrap_or_else(|e| unparsed(event_type, data, e)),
             "REACTION_NOTIFICATION_SENT" => parse!(ReactionNotificationSent),
             "GENERIC_PUSH_NOTIFICATION_SENT" => parse!(GenericPushNotificationSent),
             "RELATIONSHIP_UPDATE" => parse!(RelationshipUpdate),
@@ -1708,6 +1797,7 @@ impl TypedEvent {
             TypedEvent::GuildMemberRemove(_) => "GUILD_MEMBER_REMOVE",
             TypedEvent::GuildMemberUpdate(_) => "GUILD_MEMBER_UPDATE",
             TypedEvent::MessageReactionAdd(_) => "MESSAGE_REACTION_ADD",
+            TypedEvent::MessageReactionAddMany(_) => "MESSAGE_REACTION_ADD_MANY",
             TypedEvent::MessageReactionRemove(_) => "MESSAGE_REACTION_REMOVE",
             TypedEvent::MessageReactionRemoveAll(_) => "MESSAGE_REACTION_REMOVE_ALL",
             TypedEvent::MessageReactionRemoveEmoji(_) => "MESSAGE_REACTION_REMOVE_EMOJI",
@@ -1726,6 +1816,8 @@ impl TypedEvent {
             TypedEvent::GuildBanRemove(_) => "GUILD_BAN_REMOVE",
             TypedEvent::UserUpdate(_) => "USER_UPDATE",
             TypedEvent::InteractionCreate(_) => "INTERACTION_CREATE",
+            TypedEvent::InteractionSuccess(_) => "INTERACTION_SUCCESS",
+            TypedEvent::InteractionFailure(_) => "INTERACTION_FAILURE",
             TypedEvent::ThreadCreate(_) => "THREAD_CREATE",
             TypedEvent::ThreadUpdate(_) => "THREAD_UPDATE",
             TypedEvent::ThreadDelete(_) => "THREAD_DELETE",
@@ -1804,5 +1896,271 @@ impl TypedEvent {
             TypedEvent::GuildAppliedBoostsUpdate(_) => "GUILD_APPLIED_BOOSTS_UPDATE",
             TypedEvent::Unknown { event_type, .. } => event_type,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::types::MessageType;
+
+    #[test]
+    fn from_raw_parses_a_known_event() {
+        let event = TypedEvent::from_raw("MESSAGE_DELETE", json!({ "id": "1", "channel_id": "2" }));
+        assert!(matches!(event, TypedEvent::MessageDelete(e) if e.id == "1"));
+    }
+
+    #[test]
+    fn from_raw_keeps_the_payload_of_an_event_that_does_not_parse() {
+        let data = json!({ "id": 5 });
+        let event = TypedEvent::from_raw("MESSAGE_DELETE", data.clone());
+        assert!(
+            matches!(&event, TypedEvent::Unknown { event_type, data: d }
+                if event_type == "MESSAGE_DELETE" && *d == data),
+            "got {event:?}"
+        );
+    }
+
+    /// Parses `data` as `event_type`, failing the test when it falls back to
+    /// [`TypedEvent::Unknown`] or comes back as another event.
+    fn parse(event_type: &str, data: Value) -> TypedEvent {
+        let event = TypedEvent::from_raw(event_type, data);
+        assert!(
+            !matches!(event, TypedEvent::Unknown { .. }) && event.event_type() == event_type,
+            "the {event_type} fixture must parse into its own variant, got {event:?}"
+        );
+        event
+    }
+
+    #[test]
+    fn user_ready_in_its_normalized_form_parses() {
+        // As `normalize_dispatch` leaves it: the deduplicated relationship got
+        // its `user` back from `users`, and the guild's `properties` were lifted.
+        let event = parse(
+            "READY",
+            json!({
+                "v": 9,
+                "user": { "id": "7", "username": "me" },
+                "session_id": "s",
+                "users": [{ "id": "8", "username": "friend" }],
+                "relationships": [{
+                    "id": "8", "type": 1, "user_id": "8",
+                    "user": { "id": "8", "username": "friend" }
+                }],
+                "guilds": [{
+                    "id": "g1", "name": "Guild", "data_mode": "full",
+                    "properties": { "id": "g1", "name": "Guild" },
+                    "channels": [{ "id": "c1", "type": 0, "guild_id": "g1" }]
+                }]
+            }),
+        );
+        let TypedEvent::Ready(ready) = event else {
+            unreachable!("parse checked the variant")
+        };
+        assert_eq!(ready.session_id, "s");
+        assert_eq!(
+            ready.relationships[0]
+                .user
+                .as_ref()
+                .map(|u| u.username.as_str()),
+            Some("friend")
+        );
+        assert_eq!(ready.guilds.len(), 1);
+    }
+
+    #[test]
+    fn user_guild_create_in_its_normalized_form_parses() {
+        let event = parse(
+            "GUILD_CREATE",
+            json!({
+                "id": "g1", "name": "Guild", "owner_id": "7", "data_mode": "full",
+                "properties": { "id": "g1", "name": "Guild", "owner_id": "7" },
+                "channels": [
+                    { "id": "c1", "type": 0, "guild_id": "g1" },
+                    { "id": "c2", "type": 99, "guild_id": "g1" }
+                ],
+                "roles": [{ "id": "g1", "name": "@everyone", "permissions": "1024" }]
+            }),
+        );
+        let TypedEvent::GuildCreate(created) = event else {
+            unreachable!("parse checked the variant")
+        };
+        assert_eq!(created.guild.name.as_deref(), Some("Guild"));
+        assert_eq!(
+            created.guild.channels.len(),
+            2,
+            "an unknown channel type is kept"
+        );
+        assert_eq!(created.guild.channels[0].guild_id.as_deref(), Some("g1"));
+    }
+
+    #[test]
+    fn message_update_carries_stickers_polls_and_snapshots() {
+        let event = parse(
+            "MESSAGE_UPDATE",
+            json!({
+                "id": "1", "channel_id": "9", "content": "fwd",
+                "edited_timestamp": "2026-01-01T00:00:01+00:00",
+                "message_snapshots": [{ "message": {
+                    "type": 0, "content": "original", "timestamp": "2026-01-01T00:00:00+00:00"
+                }}],
+                "sticker_items": [{ "id": "4", "name": "wave", "format_type": 1 }],
+                "poll": { "question": { "text": "lunch?" }, "answers": [] }
+            }),
+        );
+        let TypedEvent::MessageUpdate(update) = event else {
+            unreachable!("parse checked the variant")
+        };
+        assert_eq!(
+            update.sticker_items.as_ref().map(|s| s[0].name.as_str()),
+            Some("wave")
+        );
+        assert_eq!(
+            update
+                .poll
+                .as_ref()
+                .and_then(|p| p.question.text.as_deref()),
+            Some("lunch?")
+        );
+        assert_eq!(
+            update
+                .message_snapshots
+                .as_ref()
+                .and_then(|s| s[0].message.content.as_deref()),
+            Some("original")
+        );
+    }
+
+    #[test]
+    fn reaction_add_and_its_debounced_batch_parse() {
+        let single = parse(
+            "MESSAGE_REACTION_ADD",
+            json!({
+                "user_id": "7", "channel_id": "9", "message_id": "1", "guild_id": "g1",
+                "emoji": { "id": null, "name": "👍" }, "burst": false, "type": 0
+            }),
+        );
+        assert!(matches!(single, TypedEvent::MessageReactionAdd(e) if e.user_id == "7"));
+
+        let batch = parse(
+            "MESSAGE_REACTION_ADD_MANY",
+            json!({
+                "channel_id": "9", "message_id": "1", "guild_id": "g1",
+                "reactions": [
+                    { "users": ["7", "8"], "emoji": { "id": null, "name": "👍" } },
+                    { "users": ["9"], "emoji": { "id": "5", "name": "party", "animated": true } }
+                ]
+            }),
+        );
+        let TypedEvent::MessageReactionAddMany(batch) = batch else {
+            unreachable!("parse checked the variant")
+        };
+        assert_eq!(batch.message_id, "1");
+        assert_eq!(batch.reactions[0].users, ["7", "8"]);
+        assert_eq!(batch.reactions[1].emoji.id.as_deref(), Some("5"));
+    }
+
+    #[test]
+    fn interaction_success_and_failure_parse() {
+        let success = parse("INTERACTION_SUCCESS", json!({ "id": "1", "nonce": "42" }));
+        assert!(
+            matches!(&success, TypedEvent::InteractionSuccess(e)
+                if e.id == "1" && e.nonce.as_deref() == Some("42")),
+            "got {success:?}"
+        );
+        let failure = parse(
+            "INTERACTION_FAILURE",
+            json!({ "id": "1", "nonce": "42", "reason_code": 2 }),
+        );
+        assert!(
+            matches!(&failure, TypedEvent::InteractionFailure(e) if e.reason_code == Some(2)),
+            "got {failure:?}"
+        );
+    }
+
+    #[test]
+    fn interaction_create_parses_for_a_user_session_and_a_bot() {
+        let user = parse("INTERACTION_CREATE", json!({ "id": "1", "nonce": "42" }));
+        assert!(
+            matches!(&user, TypedEvent::InteractionCreate(i)
+                if i.nonce.as_deref() == Some("42") && i.application_id.is_empty()),
+            "got {user:?}"
+        );
+
+        let bot = parse(
+            "INTERACTION_CREATE",
+            json!({
+                "id": "1", "application_id": "2", "type": 3, "token": "t", "version": 1,
+                "channel_id": "9",
+                "data": { "custom_id": "ok", "component_type": 2 }
+            }),
+        );
+        assert!(
+            matches!(&bot, TypedEvent::InteractionCreate(i)
+                if i.application_id == "2" && i.interaction_type == 3 && i.nonce.is_none()),
+            "got {bot:?}"
+        );
+    }
+
+    #[test]
+    fn voice_channel_effect_sound_id_may_be_an_integer() {
+        let effect = |sound_id: Value| {
+            let event = parse(
+                "VOICE_CHANNEL_EFFECT_SEND",
+                json!({
+                    "channel_id": "9", "guild_id": "g1", "user_id": "7",
+                    "animation_type": null, "animation_id": 0, "emoji": null,
+                    "sound_id": sound_id, "sound_volume": 0.5
+                }),
+            );
+            let TypedEvent::VoiceChannelEffectSend(effect) = event else {
+                unreachable!("parse checked the variant")
+            };
+            effect.sound_id
+        };
+        assert_eq!(effect(json!(3)).as_deref(), Some("3"), "a default sound");
+        assert_eq!(effect(json!("1234")).as_deref(), Some("1234"));
+        assert_eq!(effect(Value::Null), None);
+    }
+
+    #[test]
+    fn embedded_activity_update_v2_is_the_activity_instance() {
+        let event = parse(
+            "EMBEDDED_ACTIVITY_UPDATE_V2",
+            json!({
+                "application_id": "2", "instance_id": "3", "launch_id": "4",
+                "composite_instance_id": "2:3",
+                "location": { "id": "pc:9", "kind": "pc", "channel_id": "9" },
+                "participants": [{ "user_id": "7", "session_id": "s", "nonce": null }]
+            }),
+        );
+        let TypedEvent::EmbeddedActivityUpdateV2(activity) = event else {
+            unreachable!("parse checked the variant")
+        };
+        assert_eq!(activity.location.channel_id, "9");
+        assert_eq!(
+            activity.location.guild_id, None,
+            "a DM activity has no guild"
+        );
+        assert_eq!(activity.participants[0].user_id, "7");
+    }
+
+    #[test]
+    fn a_message_of_an_unknown_type_is_still_a_message_create() {
+        let event = TypedEvent::from_raw(
+            "MESSAGE_CREATE",
+            json!({
+                "id": "1", "channel_id": "9", "content": "", "type": 250,
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "author": { "id": "7", "username": "a" }
+            }),
+        );
+        assert!(
+            matches!(&event, TypedEvent::MessageCreate(e)
+                if e.message.message_type == MessageType::Unknown(250)),
+            "got {event:?}"
+        );
     }
 }

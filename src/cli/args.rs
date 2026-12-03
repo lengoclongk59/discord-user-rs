@@ -270,7 +270,8 @@ pub enum DcCmd {
         /// Don't ping anyone, even if the content @-mentions users/roles
         #[arg(long = "no-mentions")]
         no_mentions: bool,
-        /// Idempotency nonce (used by Discord to de-duplicate sends)
+        /// Idempotency nonce, at most 25 characters (Discord de-duplicates
+        /// sends with the same nonce)
         #[arg(long)]
         nonce: Option<String>,
     },
@@ -505,6 +506,9 @@ pub struct ExportArgs {
     /// Only messages from the last N hours
     #[arg(long)]
     pub hours: Option<i64>,
+    /// Overwrite an existing output file without asking
+    #[arg(short = 'y', long)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug)]

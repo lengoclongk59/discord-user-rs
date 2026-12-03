@@ -14,11 +14,11 @@
 //!     println!("Pong! from {}", ctx.author_id);
 //! });
 //!
-//! // Simulate an incoming message
-//! let handled = fw.dispatch("!ping", "user123", "chan1");
+//! // Simulate an incoming guild message
+//! let handled = fw.dispatch("!ping", "user123", "chan1", Some("guild1"));
 //! assert!(handled);
 //!
-//! let unhandled = fw.dispatch("!unknown", "user123", "chan1");
+//! let unhandled = fw.dispatch("!unknown", "user123", "chan1", Some("guild1"));
 //! assert!(!unhandled);
 //! ```
 
@@ -78,6 +78,8 @@ impl CommandFramework {
     }
 
     /// Whether to respond to commands sent in DM channels (default: `true`).
+    /// A message [`dispatch`](Self::dispatch)ed without a `guild_id` counts
+    /// as a DM.
     pub fn allow_dm(mut self, value: bool) -> Self {
         self.allow_dm = value;
         self
@@ -85,18 +87,15 @@ impl CommandFramework {
 
     /// Register a handler for a command name (without prefix).
     ///
-    /// If `case_insensitive` is `true` (the default), the name is stored
-    /// lower-cased and matched case-insensitively at dispatch time.
+    /// If `case_insensitive` is `true` (the default) when a message is
+    /// dispatched, the name matches in any case. Names that differ only in
+    /// case stay separate commands: the one typed exactly wins, and any other
+    /// spelling gets the first of them in byte order (`Ping` before `ping`).
     pub fn command<F>(&mut self, name: &str, handler: F)
     where
         F: Fn(CommandContext) + Send + Sync + 'static,
     {
-        let key = if self.case_insensitive {
-            name.to_lowercase()
-        } else {
-            name.to_string()
-        };
-        self.commands.insert(key, Arc::new(handler));
+        self.commands.insert(name.to_string(), Arc::new(handler));
     }
 
     /// Set a `before` hook that runs before every command.
@@ -130,13 +129,25 @@ impl CommandFramework {
     /// Dispatch a message.
     ///
     /// Returns `true` if the message was handled by a registered command,
-    /// `false` if it didn't start with the prefix or wasn't recognised.
+    /// `false` if it didn't start with the prefix, wasn't recognised, or is a
+    /// DM while [`allow_dm`](Self::allow_dm) is off.
     ///
     /// # Arguments
     /// * `content`    – Raw message text.
     /// * `author_id`  – Snowflake string of the message author.
     /// * `channel_id` – Snowflake string of the channel.
-    pub fn dispatch(&self, content: &str, author_id: &str, channel_id: &str) -> bool {
+    /// * `guild_id`   – The message's guild, as MESSAGE_CREATE carries it;
+    ///   `None` for a DM.
+    pub fn dispatch(
+        &self,
+        content: &str,
+        author_id: &str,
+        channel_id: &str,
+        guild_id: Option<&str>,
+    ) -> bool {
+        if guild_id.is_none() && !self.allow_dm {
+            return false;
+        }
         // Must start with prefix
         let rest = match content.strip_prefix(&self.prefix) {
             Some(r) => r.trim_start(),
@@ -170,7 +181,19 @@ impl CommandFramework {
             channel_id: channel_id.to_string(),
         };
 
-        if let Some(handler) = self.commands.get(&key) {
+        // An exact match wins. Names that differ only in case are then picked
+        // in a fixed order, not in the map's random one.
+        let handler = match self.commands.get(cmd_raw) {
+            Some(handler) => Some(handler),
+            None if self.case_insensitive => self
+                .commands
+                .iter()
+                .filter(|(name, _)| name.to_lowercase() == key)
+                .min_by_key(|(name, _)| name.as_str())
+                .map(|(_, handler)| handler),
+            None => None,
+        };
+        if let Some(handler) = handler {
             // Run before hook — abort if it returns false
             if let Some(before) = &self.before {
                 if !before(&ctx) {
@@ -209,7 +232,7 @@ mod tests {
         fw.command("ping", move |_ctx| {
             fired2.store(true, Ordering::Relaxed);
         });
-        assert!(fw.dispatch("!ping", "u1", "c1"));
+        assert!(fw.dispatch("!ping", "u1", "c1", Some("g1")));
         assert!(fired.load(Ordering::Relaxed));
     }
 
@@ -221,7 +244,7 @@ mod tests {
         fw.on_unrecognised(move |_ctx| {
             fired2.store(true, Ordering::Relaxed);
         });
-        assert!(!fw.dispatch("!unknown", "u1", "c1"));
+        assert!(!fw.dispatch("!unknown", "u1", "c1", Some("g1")));
         assert!(fired.load(Ordering::Relaxed));
     }
 
@@ -229,7 +252,7 @@ mod tests {
     fn no_prefix_not_dispatched() {
         let mut fw = CommandFramework::new("!");
         fw.command("ping", |_| {});
-        assert!(!fw.dispatch("ping", "u1", "c1"));
+        assert!(!fw.dispatch("ping", "u1", "c1", Some("g1")));
     }
 
     #[test]
@@ -240,7 +263,7 @@ mod tests {
         fw.command("echo", move |ctx| {
             *args_clone.lock().unwrap() = ctx.args.clone();
         });
-        fw.dispatch("!echo hello world", "u1", "c1");
+        fw.dispatch("!echo hello world", "u1", "c1", Some("g1"));
         assert_eq!(*args_out.lock().unwrap(), vec!["hello", "world"]);
     }
 
@@ -253,7 +276,7 @@ mod tests {
         fw.command("ping", move |_| {
             fired2.store(true, Ordering::Relaxed);
         });
-        assert!(!fw.dispatch("!ping", "u1", "c1"));
+        assert!(!fw.dispatch("!ping", "u1", "c1", Some("g1")));
         assert!(!fired.load(Ordering::Relaxed));
     }
 
@@ -266,7 +289,7 @@ mod tests {
         fw.after(move |_ctx| {
             c2.fetch_add(1, Ordering::Relaxed);
         });
-        fw.dispatch("!ping", "u1", "c1");
+        fw.dispatch("!ping", "u1", "c1", Some("g1"));
         assert_eq!(count.load(Ordering::Relaxed), 1);
     }
 
@@ -278,7 +301,54 @@ mod tests {
         fw.command("ping", move |_| {
             fired2.store(true, Ordering::Relaxed);
         });
-        assert!(fw.dispatch("!PING", "u1", "c1"));
+        assert!(fw.dispatch("!PING", "u1", "c1", Some("g1")));
         assert!(fired.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn allow_dm_false_ignores_direct_messages() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let c2 = Arc::clone(&count);
+        let mut fw = CommandFramework::new("!").allow_dm(false);
+        fw.command("purge", move |_| {
+            c2.fetch_add(1, Ordering::Relaxed);
+        });
+        fw.on_unrecognised(|_| panic!("a DM must not reach any hook"));
+        assert!(!fw.dispatch("!purge", "u1", "dm1", None));
+        assert!(!fw.dispatch("!other", "u1", "dm1", None));
+        assert!(fw.dispatch("!purge", "u1", "c1", Some("g1")));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn case_sensitivity_does_not_depend_on_call_order() {
+        let mut fw = CommandFramework::new("!");
+        fw.command("Ping", |_| {});
+        assert!(fw.dispatch("!pInG", "u1", "c1", Some("g1")));
+        let fw = fw.case_insensitive(false);
+        assert!(fw.dispatch("!Ping", "u1", "c1", Some("g1")));
+        assert!(!fw.dispatch("!ping", "u1", "c1", Some("g1")));
+    }
+
+    #[test]
+    fn names_differing_only_in_case_each_get_their_own_command() {
+        // Each framework hashes with its own random keys, so one run covers
+        // many map orders.
+        for _ in 0..16 {
+            let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut fw = CommandFramework::new("!");
+            for name in ["ping", "Ping"] {
+                let hits = Arc::clone(&hits);
+                fw.command(name, move |_| hits.lock().unwrap().push(name));
+            }
+            for typed in ["!ping", "!Ping", "!PING"] {
+                assert!(fw.dispatch(typed, "u1", "c1", Some("g1")));
+            }
+            assert_eq!(
+                *hits.lock().unwrap(),
+                ["ping", "Ping", "Ping"],
+                "an exact name wins; otherwise the same command every time"
+            );
+        }
     }
 }

@@ -1,6 +1,14 @@
 //! Soundboard operations for DiscordUser
 
+use serde::Deserialize;
+
 use crate::{context::DiscordContext, error::Result, route::Route, types::*};
+
+/// The `GET /guilds/{guild.id}/soundboard-sounds` body.
+#[derive(Deserialize)]
+struct GuildSoundboardSounds {
+    items: Vec<SoundboardSound>,
+}
 
 impl<T: DiscordContext + Send + Sync> SoundboardOps for T {}
 
@@ -23,11 +31,13 @@ pub trait SoundboardOps: DiscordContext {
         &self,
         guild_id: &GuildId,
     ) -> Result<Vec<SoundboardSound>> {
-        self.http()
+        let list: GuildSoundboardSounds = self
+            .http()
             .get(Route::GetGuildSoundboardSounds {
                 guild_id: guild_id.get(),
             })
-            .await
+            .await?;
+        Ok(list.items)
     }
 
     /// Get a single guild soundboard sound by ID.

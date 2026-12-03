@@ -2,9 +2,13 @@
 //! `simd-json` (when the `simd_json` feature flag is enabled).
 //!
 //! # Usage
-//! ```ignore
-//! use crate::json;
+//! ```
+//! use discord_user::json;
+//! # #[derive(serde::Deserialize)]
+//! # struct MyType {}
+//! # let text = "{}";
 //! let value: MyType = json::from_str(&text)?;
+//! # Ok::<(), json::Error>(())
 //! ```
 //!
 //! The feature flag is purely an implementation detail; callers always use the
@@ -12,9 +16,8 @@
 //! backend is active.
 //!
 //! # SIMD requirements
-//! `simd-json` requires a CPU with AVX2 support (most x86-64 chips from 2013
-//! onward).  On unsupported hardware the crate falls back automatically to a
-//! scalar path.
+//! None: simd-json is built with run-time detection, so it uses AVX2 or SSE4.2
+//! when the CPU has them and a scalar parser otherwise.
 
 // ── serde_json backend (default) ─────────────────────────────────────────────
 

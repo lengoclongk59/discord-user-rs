@@ -270,16 +270,13 @@ impl Member {
     pub fn user_id_typed(&self) -> Option<UserId> {
         self.user
             .as_ref()
-            .and_then(|u| u.id.parse().ok().map(UserId::new))
-            .or_else(|| self.user_id.as_deref()?.parse().ok().map(UserId::new))
+            .and_then(|u| u.id.parse().ok())
+            .or_else(|| self.user_id.as_deref()?.parse().ok())
     }
 
     /// Typed accessor for the member's roles as [`RoleId`] values.
     pub fn role_ids(&self) -> Vec<RoleId> {
-        self.roles
-            .iter()
-            .filter_map(|s| s.parse().ok().map(RoleId::new))
-            .collect()
+        self.roles.iter().filter_map(|s| s.parse().ok()).collect()
     }
 }
 
@@ -422,4 +419,20 @@ pub struct Connection {
     /// Visibility level: `0` = none (only the user), `1` = everyone.
     #[serde(default)]
     pub visibility: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn member_accessors_skip_zero_ids_instead_of_panicking() {
+        let member = Member {
+            user_id: Some("0".into()),
+            roles: vec!["0".into(), "5".into()],
+            ..Default::default()
+        };
+        assert_eq!(member.user_id_typed(), None);
+        assert_eq!(member.role_ids(), vec![RoleId::new(5)]);
+    }
 }

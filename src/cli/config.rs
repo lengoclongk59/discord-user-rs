@@ -3,7 +3,7 @@
 use std::{
     ffi::OsString,
     fs,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -50,13 +50,41 @@ pub fn resolve_token(cli_flag: Option<String>) -> Result<Zeroizing<String>> {
 /// best-effort 0600 on POSIX so the token isn't world-readable.
 pub fn write_token_to_env(token: &str) -> Result<PathBuf> {
     let path = Path::new(".env").to_path_buf();
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    upsert_token(&path, token)?;
+    Ok(path)
+}
+
+/// [`write_token_to_env`] for any `.env` path.
+fn upsert_token(path: &Path, token: &str) -> Result<()> {
+    // Only a missing file counts as empty: a file that cannot be read as UTF-8
+    // (e.g. UTF-16 from PowerShell 5.1) or at all would otherwise be replaced
+    // by a single `DISCORD_TOKEN` line, losing every other line.
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(anyhow!(
+                "refusing to rewrite {}: cannot read it ({e}); \
+                 fix or remove the file, or set DISCORD_TOKEN another way",
+                path.display()
+            ))
+        }
+    };
+    // A UTF-8 BOM (PowerShell's `-Encoding UTF8`) would hide a first-line
+    // `DISCORD_TOKEN`; dotenvy skips it too, so dropping it changes nothing.
+    let body = existing.strip_prefix('\u{feff}').unwrap_or(&existing);
 
     let mut found = false;
     let mut new_lines: Vec<String> = Vec::new();
-    for line in existing.lines() {
+    for line in body.lines() {
         let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("DISCORD_TOKEN") {
+        // dotenvy accepts `export KEY=...`; an unmatched one would win over
+        // the appended line, since dotenvy keeps the first definition.
+        let key = trimmed
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with([' ', '\t']))
+            .map_or(trimmed, str::trim_start);
+        if let Some(rest) = key.strip_prefix("DISCORD_TOKEN") {
             // Match either `DISCORD_TOKEN=...` or `DISCORD_TOKEN =...`
             let rest = rest.trim_start();
             if rest.starts_with('=') {
@@ -93,12 +121,12 @@ pub fn write_token_to_env(token: &str) -> Result<PathBuf> {
         let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
     }
 
-    tmp.persist(&path)
+    tmp.persist(path)
         .map_err(|e| anyhow!("persisting .env: {}", e))?;
 
     // Best-effort scrub of the in-memory copy.
     out.zeroize();
-    Ok(path)
+    Ok(())
 }
 
 /// Resolve the SQLite archive path when `--db` was not given:
@@ -288,5 +316,58 @@ mod tests {
     fn resolve_token_from_flag() {
         let got = resolve_token(Some("from-flag".to_string())).unwrap();
         assert_eq!(*got, "from-flag");
+    }
+
+    #[test]
+    fn upsert_token_replaces_the_token_and_keeps_other_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        fs::write(&path, "A=1\nDISCORD_TOKEN=old\nB=2\n").unwrap();
+        upsert_token(&path, "new").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "A=1\nDISCORD_TOKEN=new\nB=2\n"
+        );
+    }
+
+    #[test]
+    fn upsert_token_matches_a_line_behind_a_bom_or_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        fs::write(&path, "\u{feff}DISCORD_TOKEN=old\nA=1\n").unwrap();
+        upsert_token(&path, "new").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "DISCORD_TOKEN=new\nA=1\n"
+        );
+
+        fs::write(&path, "A=1\nexport DISCORD_TOKEN=old\n").unwrap();
+        upsert_token(&path, "new").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "A=1\nDISCORD_TOKEN=new\n"
+        );
+    }
+
+    #[test]
+    fn upsert_token_creates_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        upsert_token(&path, "new").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "DISCORD_TOKEN=new\n");
+    }
+
+    #[test]
+    fn upsert_token_leaves_a_non_utf8_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        // `A=1` in UTF-16LE with a BOM, as PowerShell 5.1 writes it.
+        let utf16 = [0xff, 0xfe, b'A', 0, b'=', 0, b'1', 0];
+        fs::write(&path, utf16).unwrap();
+        assert!(
+            upsert_token(&path, "new").is_err(),
+            "a .env that cannot be read must not be replaced"
+        );
+        assert_eq!(fs::read(&path).unwrap(), utf16);
     }
 }

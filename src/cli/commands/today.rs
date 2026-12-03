@@ -30,15 +30,15 @@ pub fn run(ctx: &Ctx, channel: Option<&str>) -> Result<()> {
             if !current_channel.is_empty() {
                 println!();
             }
-            println!("--- #{} ---", chan);
+            println!("--- #{} ---", output::sanitize(chan));
             current_channel = chan.to_string();
         }
         let time = m.timestamp.format("%H:%M:%S").to_string();
         println!(
             "  {} {}: {}",
             time,
-            m.sender_name,
-            m.content.replace('\n', " ")
+            output::sanitize(&m.sender_name),
+            output::sanitize(&m.content.replace('\n', " "))
         );
     }
     output::dim(&format!("\n{} messages today", msgs.len()));

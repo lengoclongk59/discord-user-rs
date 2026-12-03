@@ -75,7 +75,7 @@ pub struct Application {
 }
 
 bitflags::bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct ApplicationFlags: u64 {
         const APPLICATION_AUTO_MODERATION_RULE_CREATE_BADGE = 1 << 6;
         const GATEWAY_PRESENCE = 1 << 12;

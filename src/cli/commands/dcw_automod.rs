@@ -4,8 +4,6 @@
 //! `/guilds/{guild_id}/auto-moderation/rules`. Trigger and event type numbers
 //! are documented inline in the `--help` text.
 
-use std::io::{self, Write};
-
 use anyhow::{anyhow, Result};
 use clap::Subcommand;
 
@@ -64,7 +62,8 @@ pub enum AutomodCmd {
         #[arg(long)]
         exempt_channels: Option<String>,
     },
-    /// Edit an existing auto-moderation rule. Only provided flags are sent.
+    /// Edit an existing auto-moderation rule. Only provided flags change;
+    /// other trigger metadata (regex patterns, allow list) is kept.
     Edit {
         /// Guild ID (snowflake).
         guild: String,
@@ -130,7 +129,7 @@ fn build_trigger_metadata(
     keyword: Option<&str>,
     preset: Option<&str>,
     mention_limit: Option<u32>,
-) -> Result<Option<serde_json::Value>> {
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>> {
     let mut meta = serde_json::Map::new();
     if let Some(k) = keyword {
         meta.insert("keyword_filter".into(), serde_json::json!(split_csv(k)));
@@ -151,8 +150,20 @@ fn build_trigger_metadata(
     if meta.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(serde_json::Value::Object(meta)))
+        Ok(Some(meta))
     }
+}
+
+/// The rule's current `trigger_metadata` with the keys in `update` replaced.
+/// A PATCH sends the object whole, so the keys the CLI has no flag for
+/// (regex patterns, allow list, raid protection) are sent back as they are.
+fn merge_trigger_metadata(
+    current: &serde_json::Value,
+    update: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    let mut merged = current.as_object().cloned().unwrap_or_default();
+    merged.extend(update);
+    serde_json::Value::Object(merged)
 }
 
 pub async fn dispatch(ctx: &Ctx, cmd: AutomodCmd) -> Result<()> {
@@ -197,7 +208,7 @@ pub async fn dispatch(ctx: &Ctx, cmd: AutomodCmd) -> Result<()> {
             if let Some(meta) =
                 build_trigger_metadata(keyword.as_deref(), preset.as_deref(), mention_limit)?
             {
-                body.insert("trigger_metadata".into(), meta);
+                body.insert("trigger_metadata".into(), serde_json::Value::Object(meta));
             }
             if let Some(roles) = exempt_roles {
                 body.insert(
@@ -248,10 +259,14 @@ pub async fn dispatch(ctx: &Ctx, cmd: AutomodCmd) -> Result<()> {
             if let Some(e) = enabled {
                 body.insert("enabled".into(), serde_json::json!(e));
             }
-            if let Some(meta) =
+            if let Some(update) =
                 build_trigger_metadata(keyword.as_deref(), preset.as_deref(), mention_limit)?
             {
-                body.insert("trigger_metadata".into(), meta);
+                let rule = api.automod_get(&guild, &rule_id).await?;
+                body.insert(
+                    "trigger_metadata".into(),
+                    merge_trigger_metadata(&rule["trigger_metadata"], update),
+                );
             }
             if let Some(roles) = exempt_roles {
                 body.insert(
@@ -289,17 +304,10 @@ pub async fn dispatch(ctx: &Ctx, cmd: AutomodCmd) -> Result<()> {
             yes,
         } => {
             if !yes {
-                print!(
-                    "Delete auto-mod rule {} in guild {}? Type 'yes' to confirm: ",
+                output::confirm(&format!(
+                    "Delete auto-mod rule {} in guild {}?",
                     rule_id, guild
-                );
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+                ))?;
             }
             api.automod_delete(&guild, &rule_id).await?;
             if ctx.json {
@@ -314,4 +322,28 @@ pub async fn dispatch(ctx: &Ctx, cmd: AutomodCmd) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edit_keeps_the_metadata_it_does_not_change() {
+        let current = serde_json::json!({
+            "keyword_filter": ["scam"],
+            "regex_patterns": ["free +nitro"],
+            "allow_list": ["nitro-faq"],
+        });
+        let update = build_trigger_metadata(Some("scam,phish"), None, None)
+            .unwrap()
+            .unwrap();
+        let merged = merge_trigger_metadata(&current, update);
+        assert_eq!(
+            merged["keyword_filter"],
+            serde_json::json!(["scam", "phish"])
+        );
+        assert_eq!(merged["regex_patterns"], current["regex_patterns"]);
+        assert_eq!(merged["allow_list"], current["allow_list"]);
+    }
 }

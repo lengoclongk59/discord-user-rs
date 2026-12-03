@@ -12,7 +12,7 @@ pub struct Sku {
 }
 
 bitflags::bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct SkuFlags: u64 {
         const AVAILABLE = 1 << 2;
         const GUILD_SUBSCRIPTION = 1 << 7;

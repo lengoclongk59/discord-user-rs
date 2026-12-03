@@ -39,15 +39,14 @@ macro_rules! impl_id_type {
         pub struct $name(pub NonZeroU64);
 
         impl $name {
-            /// Create a new validated ID from a u64
-            /// Panics if the value is 0
+            /// Create a new validated ID from a u64. Use `try_from` for a
+            /// value that may be 0.
+            ///
+            /// # Panics
+            ///
+            /// Panics if the value is 0.
             pub fn new(id: u64) -> Self {
                 Self(NonZeroU64::new(id).expect(concat!("Invalid ", stringify!($name), ": 0")))
-            }
-
-            /// Create a new ID without validation
-            pub fn new_unchecked(id: u64) -> Self {
-                Self(NonZeroU64::new(id).unwrap_or(NonZeroU64::new(1).unwrap()))
             }
 
             /// Get the ID as a u64
@@ -71,9 +70,11 @@ macro_rules! impl_id_type {
             }
         }
 
-        impl From<u64> for $name {
-            fn from(id: u64) -> Self {
-                Self::new(id)
+        impl TryFrom<u64> for $name {
+            type Error = InvalidSnowflakeError;
+
+            fn try_from(id: u64) -> Result<Self, Self::Error> {
+                NonZeroU64::new(id).map(Self).ok_or_else(|| InvalidSnowflakeError(id.to_string()))
             }
         }
 
@@ -192,6 +193,17 @@ mod tests {
     #[should_panic(expected = "Invalid ChannelId: 0")]
     fn test_invalid_snowflake_zero() {
         ChannelId::new(0);
+    }
+
+    #[test]
+    fn zero_is_an_error_not_a_panic() {
+        assert_eq!(
+            ChannelId::try_from(0),
+            Err(InvalidSnowflakeError("0".into()))
+        );
+        assert_eq!(ChannelId::try_from(5).map(|id| id.get()), Ok(5));
+        assert!("0".parse::<UserId>().is_err());
+        assert!(serde_json::from_str::<UserId>(r#""0""#).is_err());
     }
 
     #[test]

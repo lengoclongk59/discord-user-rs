@@ -1,7 +1,5 @@
 //! `discord dc role ...` — guild role management.
 
-use std::io::{self, Write};
-
 use anyhow::Result;
 use clap::Subcommand;
 
@@ -160,17 +158,7 @@ pub async fn dispatch(ctx: &Ctx, cmd: RoleCmd) -> Result<()> {
 
         RoleCmd::Delete { guild, role, yes } => {
             if !yes {
-                print!(
-                    "Delete role {} in guild {}? Type 'yes' to confirm: ",
-                    role, guild
-                );
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+                output::confirm(&format!("Delete role {} in guild {}?", role, guild))?;
             }
             api.role_delete(&guild, &role).await?;
             if ctx.json {

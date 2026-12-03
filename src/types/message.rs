@@ -44,6 +44,11 @@ pub struct Message {
     pub flags: MessageFlags,
     #[serde(default)]
     pub referenced_message: Option<Box<Message>>,
+    /// Source of a reply, forward, pin notice, crosspost or thread starter.
+    /// It stays set when the replied-to message is deleted and
+    /// `referenced_message` is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_reference: Option<MessageReference>,
     #[serde(default)]
     pub components: Vec<serde_json::Value>,
     /// Attached poll, if this message contains one.
@@ -97,28 +102,26 @@ pub struct Message {
 impl Message {
     /// Typed accessor for the message's channel ID.
     pub fn channel_id_typed(&self) -> Option<ChannelId> {
-        self.channel_id.parse().ok().map(ChannelId::new)
+        self.channel_id.parse().ok()
     }
 
     /// Typed accessor for the message author's user ID.
     pub fn author_id(&self) -> Option<UserId> {
-        self.author.id.parse().ok().map(UserId::new)
+        self.author.id.parse().ok()
     }
 
     /// Typed accessor for the guild ID (None for DMs).
     pub fn guild_id_typed(&self) -> Option<GuildId> {
-        self.guild_id.as_deref()?.parse().ok().map(GuildId::new)
+        self.guild_id.as_deref()?.parse().ok()
     }
 
     /// Typed accessor for the message's own ID.
     pub fn message_id(&self) -> Option<MessageId> {
-        self.id.parse().ok().map(MessageId::new)
+        self.id.parse().ok()
     }
 
     /// Create a `MessageReference` pointing to this message, suitable for use
     /// as a reply in [`SendMessageRequest`].
-    ///
-    /// Returns `None` if the channel ID cannot be parsed.
     pub fn as_reference(&self) -> MessageReference {
         MessageReference {
             reference_type: None,
@@ -188,13 +191,24 @@ impl Message {
     }
 
     /// Whether this message is a reply to another message.
+    ///
+    /// Decided by the type alone: a thread starter message also carries
+    /// `referenced_message`, and a reply to a deleted message has none.
     pub fn is_reply(&self) -> bool {
-        matches!(self.message_type, MessageType::Reply) || self.referenced_message.is_some()
+        matches!(self.message_type, MessageType::Reply)
     }
 
     /// Whether the message has been crossposted to follower channels.
     pub fn is_crosspost(&self) -> bool {
         self.flags.contains(MessageFlags::IS_CROSSPOST)
+    }
+
+    /// Whether this message forwards another one (reference type 1); the
+    /// source is in `message_reference` and its copy in `message_snapshots`.
+    pub fn is_forward(&self) -> bool {
+        self.message_reference
+            .as_ref()
+            .is_some_and(|reference| reference.reference_type == Some(1))
     }
 }
 
@@ -348,10 +362,11 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    /// Decode the raw `flags` bitfield into typed [`AttachmentFlags`], if present.
+    /// Decode the raw `flags` bitfield into typed [`AttachmentFlags`], if
+    /// present. Bits this crate does not name are kept.
     pub fn flag_bits(&self) -> Option<crate::types::enums::AttachmentFlags> {
         self.flags
-            .and_then(crate::types::enums::AttachmentFlags::from_bits)
+            .map(crate::types::enums::AttachmentFlags::from_bits_retain)
     }
 }
 
@@ -574,4 +589,98 @@ pub struct MessageSnapshotInner {
     pub sticker_items: Option<Vec<StickerItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub components: Option<Vec<serde_json::Value>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::types::AttachmentFlags;
+
+    fn message(extra: serde_json::Value) -> Message {
+        let mut value = json!({
+            "id": "2", "channel_id": "9", "content": "", "type": 0,
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "author": { "id": "7", "username": "a" }
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(value).expect("message parses")
+    }
+
+    #[test]
+    fn a_forward_keeps_its_source_reference() {
+        let forward = message(json!({
+            "message_reference": { "type": 1, "message_id": "5", "channel_id": "6" }
+        }));
+        let reference = forward.message_reference.as_ref().expect("reference kept");
+        assert_eq!(reference.message_id.as_deref(), Some("5"));
+        assert_eq!(reference.channel_id.as_deref(), Some("6"));
+        assert!(forward.is_forward());
+        assert!(!message(json!({})).is_forward());
+    }
+
+    #[test]
+    fn a_reply_to_a_deleted_message_keeps_the_target_id() {
+        let reply = message(json!({
+            "type": 19,
+            "referenced_message": null,
+            "message_reference": { "message_id": "5", "channel_id": "9" }
+        }));
+        assert!(reply.referenced_message.is_none());
+        assert_eq!(
+            reply
+                .message_reference
+                .and_then(|r| r.message_id)
+                .as_deref(),
+            Some("5")
+        );
+    }
+
+    #[test]
+    fn a_thread_starter_message_is_not_a_reply() {
+        let starter = message(json!({
+            "type": 21,
+            "referenced_message": {
+                "id": "5", "channel_id": "6", "content": "topic", "type": 0,
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "author": { "id": "7", "username": "a" }
+            },
+            "message_reference": { "message_id": "5", "channel_id": "6" }
+        }));
+        assert!(starter.referenced_message.is_some());
+        assert!(
+            !starter.is_reply(),
+            "type 21 starts a thread, it replies to nothing"
+        );
+        assert!(message(json!({ "type": 19, "referenced_message": null })).is_reply());
+    }
+
+    #[test]
+    fn unknown_flag_bits_survive() {
+        let flags: u64 = (1 << 3) | (1 << 40);
+        let msg = message(json!({ "flags": flags }));
+        assert_eq!(msg.flags.bits(), flags);
+        assert_eq!(serde_json::to_value(msg.flags).unwrap(), json!(flags));
+        let attachment: Attachment = serde_json::from_value(json!({
+            "id": "1", "filename": "a.png", "size": 1, "url": "u", "proxy_url": "p",
+            "flags": (1 << 3) | (1 << 6)
+        }))
+        .unwrap();
+        assert!(attachment
+            .flag_bits()
+            .is_some_and(|bits| bits.contains(AttachmentFlags::IS_SPOILER)));
+    }
+
+    #[test]
+    fn a_zero_id_reads_as_none_instead_of_panicking() {
+        let msg = message(json!({ "id": "0", "channel_id": "0", "guild_id": "0" }));
+        assert_eq!(msg.message_id(), None);
+        assert_eq!(msg.channel_id_typed(), None);
+        assert_eq!(msg.guild_id_typed(), None);
+        assert_eq!(msg.author_id(), Some(UserId::new(7)));
+    }
 }

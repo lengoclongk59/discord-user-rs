@@ -26,17 +26,37 @@ pub struct EmbedSpec {
 }
 
 impl EmbedSpec {
-    fn is_empty(&self) -> bool {
-        self.title.is_none()
-            && self.description.is_none()
-            && self.color.is_none()
-            && self.url.is_none()
-            && self.footer.is_none()
-            && self.author.is_none()
-            && self.image.is_none()
-            && self.thumbnail.is_none()
-            && self.timestamp.is_none()
-            && self.fields.is_empty()
+    /// Whether the embed shows anything. Discord rejects an embed with only
+    /// a color, url or timestamp.
+    fn has_visible_field(&self) -> bool {
+        self.title.is_some()
+            || self.description.is_some()
+            || self.footer.is_some()
+            || self.author.is_some()
+            || self.image.is_some()
+            || self.thumbnail.is_some()
+            || !self.fields.is_empty()
+    }
+
+    /// The `embeds` value for a message: none when no embed field is set,
+    /// an error for a flag that cannot show without its parent.
+    fn embeds(&self) -> Result<Option<Value>> {
+        if self.footer_icon.is_some() && self.footer.is_none() {
+            return Err(anyhow!("--footer-icon needs --footer"));
+        }
+        if (self.author_url.is_some() || self.author_icon.is_some()) && self.author.is_none() {
+            return Err(anyhow!("--author-url and --author-icon need --author"));
+        }
+        if self.has_visible_field() {
+            return Ok(Some(json!([self.to_json()])));
+        }
+        if self.color.is_some() || self.url.is_some() || self.timestamp.is_some() {
+            return Err(anyhow!(
+                "--color, --url and --timestamp need a visible embed field: --title, \
+                 --description, --field, --author, --footer, --image or --thumbnail"
+            ));
+        }
+        Ok(None)
     }
 
     fn to_json(&self) -> Value {
@@ -105,12 +125,16 @@ impl WriteApi {
         files: &[std::path::PathBuf],
     ) -> Result<Value> {
         crate::cli::api::parse_snowflake(channel_id)?;
-        if spec.is_empty() && content.is_none() {
+        let embeds = spec.embeds()?;
+        if embeds.is_none() && content.is_none() && files.is_empty() {
             return Err(anyhow!(
                 "nothing to send: provide --content and/or at least one embed field"
             ));
         }
-        let mut body = json!({ "flags": 0, "embeds": [spec.to_json()] });
+        let mut body = json!({ "flags": 0 });
+        if let Some(embeds) = embeds {
+            body["embeds"] = embeds;
+        }
         if let Some(c) = content {
             body["content"] = json!(c);
         }
@@ -190,5 +214,35 @@ impl WriteApi {
             )
             .await
             .map_err(|e| anyhow!(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_alone_sends_no_embed() {
+        assert_eq!(EmbedSpec::default().embeds().unwrap(), None);
+    }
+
+    #[test]
+    fn style_only_or_orphaned_flags_are_refused() {
+        let color_only = EmbedSpec {
+            color: Some(1),
+            ..EmbedSpec::default()
+        };
+        assert!(color_only.embeds().is_err(), "Discord rejects it as empty");
+        let icon_only = EmbedSpec {
+            footer_icon: Some("https://x/i.png".into()),
+            ..EmbedSpec::default()
+        };
+        assert!(icon_only.embeds().is_err(), "the icon would be dropped");
+        let titled = EmbedSpec {
+            title: Some("t".into()),
+            color: Some(1),
+            ..EmbedSpec::default()
+        };
+        assert_eq!(titled.embeds().unwrap().unwrap()[0]["color"], 1);
     }
 }

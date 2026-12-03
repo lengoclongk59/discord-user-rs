@@ -14,7 +14,7 @@ pub async fn run(ctx: &Ctx, guild: &str) -> Result<()> {
     let guild_id = api.resolve_guild_id(guild).await?;
     let stickers = api.get_guild_stickers(&guild_id).await?;
 
-    if stickers.is_empty() {
+    if stickers.is_empty() && !ctx.json {
         output::dim("No custom stickers.");
         return Ok(());
     }

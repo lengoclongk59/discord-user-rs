@@ -45,7 +45,10 @@ impl Db {
     }
 
     fn init_schema(c: &Connection) -> Result<()> {
-        c.execute_batch("PRAGMA journal_mode=WAL;")?;
+        // First, so the migrations below (the v5 FTS rebuild can take a while)
+        // wait for another writer such as a running `dc tail` instead of
+        // failing at once with SQLITE_BUSY.
+        c.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode=WAL;")?;
         let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
 
         // Each migration step is wrapped in a single BEGIN…COMMIT batch so the
@@ -141,13 +144,6 @@ impl Db {
                     INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
                 END;",
             );
-            // Best-effort backfill of existing rows. Skipped silently if
-            // the virtual table does not exist (FTS5 unavailable).
-            let _ = c.execute_batch(
-                "INSERT INTO messages_fts(rowid, content)
-                    SELECT rowid, content FROM messages
-                    WHERE rowid NOT IN (SELECT rowid FROM messages_fts);",
-            );
         }
 
         if version < 4 {
@@ -162,13 +158,40 @@ impl Db {
             )?;
         }
 
+        if version < 5 {
+            // Index the rows stored before the FTS table existed. Releases
+            // that created it at v3 never did, so their archives searched
+            // without those rows, and an edit or purge of one corrupted the
+            // index; a rebuild also repairs that. A `rowid NOT IN (SELECT
+            // rowid FROM messages_fts)` filter matches nothing on an
+            // external-content table (its rowids are read from `messages`).
+            let has_fts = c
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            let rebuild = if has_fts {
+                "INSERT INTO messages_fts(messages_fts) VALUES('rebuild');"
+            } else {
+                ""
+            };
+            c.execute_batch(&format!(
+                "BEGIN;
+                {rebuild}
+                PRAGMA user_version = 5;
+                COMMIT;",
+            ))?;
+        }
+
         // Add performance PRAGMAs for better SQLite performance
         c.execute_batch(
             "PRAGMA synchronous = NORMAL;
              PRAGMA cache_size = -64000;
              PRAGMA temp_store = MEMORY;
-             PRAGMA mmap_size = 268435456;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA mmap_size = 268435456;",
         )?;
 
         Ok(())
@@ -291,21 +314,36 @@ impl Db {
 
     /// Apply a `MESSAGE_UPDATE` from the gateway to the local archive.
     /// No-op if the message is unknown (we only track edits to messages we
-    /// have already synced). Returns true iff a row was updated.
+    /// have already synced). Returns false iff no row has `msg_id`.
+    ///
+    /// Updates can arrive out of order, so one older than the stored edit,
+    /// or one for a message marked deleted, is ignored. An update without
+    /// `edited_at` describes a message never edited.
     pub fn apply_edit(
         &self,
         msg_id: &str,
         new_content: Option<&str>,
         edited_at: Option<&str>,
     ) -> Result<bool> {
-        let n = self.conn.execute(
+        let known = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE msg_id = ?1",
+                params![msg_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        self.conn.execute(
             "UPDATE messages
                 SET content = COALESCE(?2, content),
                     edited_timestamp = COALESCE(?3, edited_timestamp)
-                WHERE msg_id = ?1",
+                WHERE msg_id = ?1
+                  AND (edited_timestamp IS NULL OR edited_timestamp <= ?3)
+                  AND COALESCE(content, '') NOT LIKE '%[deleted]'",
             params![msg_id, new_content, edited_at],
         )?;
-        Ok(n > 0)
+        Ok(known)
     }
 
     /// Mark a message as deleted by appending `[deleted]` to its content.
@@ -352,12 +390,10 @@ impl Db {
             let mut stmt = self.conn.prepare(&sql)?;
             if let Some(cid) = channel_id {
                 stmt.query_map(params![phrase, cid, limit], row_to_msg)?
-                    .filter_map(|r| r.ok())
-                    .collect()
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             } else {
                 stmt.query_map(params![phrase, limit], row_to_msg)?
-                    .filter_map(|r| r.ok())
-                    .collect()
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             }
         } else {
             let pattern = format!("%{}%", keyword.to_lowercase());
@@ -376,12 +412,10 @@ impl Db {
             let mut stmt = self.conn.prepare(&sql)?;
             if let Some(cid) = channel_id {
                 stmt.query_map(params![pattern, cid, limit], row_to_msg)?
-                    .filter_map(|r| r.ok())
-                    .collect()
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             } else {
                 stmt.query_map(params![pattern, limit], row_to_msg)?
-                    .filter_map(|r| r.ok())
-                    .collect()
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             }
         };
         let mut out = rows;
@@ -424,12 +458,10 @@ impl Db {
         let rows: Vec<_> = match cutoff {
             Some(c) => stmt
                 .query_map(params![channel_id, c], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             None => stmt
                 .query_map(params![channel_id], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         Ok(rows)
     }
@@ -469,24 +501,43 @@ impl Db {
                     params![channel_id.unwrap(), cutoff.unwrap(), limit],
                     row_to_msg,
                 )?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (Some(_), None) => stmt
                 .query_map(params![channel_id.unwrap(), limit], row_to_msg)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (None, Some(_)) => stmt
                 .query_map(params![cutoff.unwrap(), limit], row_to_msg)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (None, None) => stmt
                 .query_map(params![limit], row_to_msg)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         let mut out = rows;
         out.reverse();
         Ok(out)
+    }
+
+    /// Every stored message of a channel, oldest first, optionally only the
+    /// last `hours`. Unlike [`Self::recent`] there is no row cap, and a row
+    /// that cannot be read fails the call instead of being left out, so an
+    /// export is never silently short.
+    pub fn channel_messages(
+        &self,
+        channel_id: &str,
+        hours: Option<i64>,
+    ) -> Result<Vec<StoredMessage>> {
+        let cutoff = hours.map(|h| (Utc::now() - chrono::Duration::hours(h)).to_rfc3339());
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, channel_id, sender_id, sender_name, content, timestamp,
+                    guild_id, guild_name, channel_name, edited_timestamp
+             FROM messages
+             WHERE channel_id = ?1 AND (?2 IS NULL OR timestamp >= ?2)
+             ORDER BY timestamp ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![channel_id, cutoff], row_to_msg)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn stats(&self) -> Result<Vec<(String, Option<String>, i64)>> {
@@ -504,8 +555,7 @@ impl Db {
                     r.get::<_, i64>(2)?,
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -517,8 +567,7 @@ impl Db {
         )?;
         let ids: Vec<String> = stmt
             .query_map(params![name], |r| r.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         match ids.len() {
             0 => {
                 // Check whether the local DB has any rows at all to give a better hint.
@@ -569,12 +618,10 @@ impl Db {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows: Vec<StoredMessage> = if let Some(cid) = channel_id {
             stmt.query_map(params![midnight, cid], row_to_msg)?
-                .filter_map(|r| r.ok())
-                .collect()
+                .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             stmt.query_map(params![midnight], row_to_msg)?
-                .filter_map(|r| r.ok())
-                .collect()
+                .collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(rows)
     }
@@ -619,20 +666,16 @@ impl Db {
         let rows: Vec<(String, i64, String, String)> = match (cid_pos, hours_pos) {
             (Some(_), Some(_)) => stmt
                 .query_map(params![channel_id.unwrap(), cutoff.unwrap(), limit], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (Some(_), None) => stmt
                 .query_map(params![channel_id.unwrap(), limit], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (None, Some(_)) => stmt
                 .query_map(params![cutoff.unwrap(), limit], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (None, None) => stmt
                 .query_map(params![limit], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         Ok(rows)
     }
@@ -684,17 +727,16 @@ impl Db {
         let rows: Vec<(String, i64)> = match (cid_pos, hours_pos) {
             (Some(_), Some(_)) => stmt
                 .query_map(params![channel_id.unwrap(), cutoff.unwrap()], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (Some(_), None) => stmt
                 .query_map(params![channel_id.unwrap()], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (None, Some(_)) => stmt
                 .query_map(params![cutoff.unwrap()], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
-            (None, None) => stmt.query_map([], mapper)?.filter_map(|r| r.ok()).collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            (None, None) => stmt
+                .query_map([], mapper)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         Ok(rows)
     }
@@ -708,12 +750,60 @@ impl Db {
         Ok(count)
     }
 
+    /// Deletes everything stored for a channel: its messages, their
+    /// attachment rows and the `dc history` cursor, which would otherwise
+    /// make a fresh archive resume past messages it never fetched. The
+    /// search index is merged so it drops their words, freed pages are
+    /// zeroed and the WAL truncated, so the bodies do not linger in the
+    /// file; a WAL another process keeps in use is reported, not truncated.
     pub fn purge(&self, channel_id: &str) -> Result<usize> {
-        let deleted = self.conn.execute(
+        self.conn.execute_batch("PRAGMA secure_delete = ON;")?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM attachments
+                WHERE msg_id IN (SELECT msg_id FROM messages WHERE channel_id = ?1)",
+            params![channel_id],
+        )?;
+        let deleted = tx.execute(
             "DELETE FROM messages WHERE channel_id = ?1",
             params![channel_id],
         )?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![format!("history_cursor:{}", channel_id)],
+        )?;
+        tx.commit()?;
+        // An FTS5 'delete' only adds a tombstone; the words stay in the old
+        // index segments until they are merged.
+        if deleted > 0 && self.has_fts() {
+            self.conn
+                .execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('optimize');")?;
+        }
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            crate::cli::output::warn(
+                "another process is using the archive, so its WAL file was not truncated; \
+                 the deleted messages stay in it until a later checkpoint",
+            );
+        }
         Ok(deleted)
+    }
+
+    /// Stores a page of a backward walk, oldest message first, and moves the
+    /// `dc history` cursor to that message, so an interrupted walk resumes
+    /// below it.
+    pub fn insert_history_page(
+        &mut self,
+        channel_id: &str,
+        msgs: &[StoredMessage],
+    ) -> Result<usize> {
+        let inserted = self.insert_batch(msgs)?;
+        if let Some(oldest) = msgs.first() {
+            self.set_history_cursor(channel_id, &oldest.msg_id)?;
+        }
+        Ok(inserted)
     }
 
     /// `dc history` resume cursor: oldest msg_id we've fetched per channel.
@@ -803,6 +893,7 @@ fn row_to_msg(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::types::StoredAttachment;
 
     fn make_msg(
         id: &str,
@@ -842,6 +933,10 @@ mod tests {
         ]
     }
 
+    fn ids(messages: &[StoredMessage]) -> Vec<&str> {
+        messages.iter().map(|m| m.msg_id.as_str()).collect()
+    }
+
     #[test]
     fn insert_and_query() {
         let mut db = Db::open_in_memory().unwrap();
@@ -876,6 +971,226 @@ mod tests {
         assert_eq!(db.last_msg_id("c1").unwrap(), Some("101".to_string()));
         assert_eq!(db.last_msg_id("c2").unwrap(), Some("200".to_string()));
         assert_eq!(db.last_msg_id("nope").unwrap(), None);
+    }
+
+    #[test]
+    fn channel_messages_returns_every_row_oldest_first() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut msgs = sample_messages();
+        msgs[1].timestamp = Utc::now() - chrono::Duration::hours(5);
+        db.insert_batch(&msgs).unwrap();
+        let ids = |rows: Vec<StoredMessage>| -> Vec<String> {
+            rows.into_iter().map(|m| m.msg_id).collect()
+        };
+        assert_eq!(
+            ids(db.channel_messages("c1", None).unwrap()),
+            ["101", "100"]
+        );
+        assert_eq!(ids(db.channel_messages("c1", Some(1)).unwrap()), ["100"]);
+    }
+
+    #[test]
+    fn purge_removes_attachments_and_the_history_cursor() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut msgs = sample_messages();
+        for m in msgs.iter_mut().filter(|m| m.msg_id != "101") {
+            m.attachments.push(StoredAttachment {
+                attach_id: format!("a{}", m.msg_id),
+                filename: "image.png".into(),
+                url: "https://cdn.discordapp.com/attachments/x".into(),
+                content_type: None,
+                size: 1,
+            });
+        }
+        db.insert_batch(&msgs).unwrap();
+        db.set_history_cursor("c1", "100").unwrap();
+        db.set_history_cursor("c2", "200").unwrap();
+
+        assert_eq!(db.purge("c1").unwrap(), 2);
+
+        let attachments: Vec<String> = db
+            .conn
+            .prepare("SELECT msg_id FROM attachments")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(attachments, ["200"], "only the other channel's rows stay");
+        assert_eq!(
+            db.history_cursor("c1").unwrap(),
+            None,
+            "a re-archive must not resume from the purged cursor"
+        );
+        assert_eq!(db.history_cursor("c2").unwrap().as_deref(), Some("200"));
+    }
+
+    #[test]
+    fn upgrading_an_archive_indexes_its_existing_messages() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                msg_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, sender_id TEXT,
+                sender_name TEXT, content TEXT, timestamp TEXT NOT NULL, guild_id TEXT,
+                guild_name TEXT, channel_name TEXT, edited_timestamp TEXT);
+            CREATE TABLE attachments (
+                msg_id TEXT NOT NULL, attach_id TEXT NOT NULL, filename TEXT, url TEXT,
+                content_type TEXT, size INTEGER, PRIMARY KEY (msg_id, attach_id));
+            INSERT INTO messages (msg_id, channel_id, sender_name, content, timestamp)
+                VALUES ('1', 'c1', 'alice', 'stored before fts', '2024-01-01T00:00:00+00:00');
+            PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        Db::init_schema(&conn).unwrap();
+        let db = Db { conn };
+        assert!(db.has_fts(), "this SQLite build has FTS5");
+        let check = |db: &Db| {
+            db.conn
+                .execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');")
+                .expect("the FTS index matches the messages table");
+        };
+
+        assert_eq!(db.search("before", None, 10).unwrap().len(), 1);
+        check(&db);
+        // The update and delete triggers remove the old index entry, which
+        // corrupts the index for a row that was never indexed.
+        db.apply_edit("1", Some("edited later"), None).unwrap();
+        assert!(db.search("before", None, 10).unwrap().is_empty());
+        assert_eq!(db.search("later", None, 10).unwrap().len(), 1);
+        check(&db);
+        db.purge("c1").unwrap();
+        assert!(db.search("later", None, 10).unwrap().is_empty());
+        check(&db);
+    }
+
+    #[test]
+    fn an_archive_indexed_by_an_older_release_is_reindexed() {
+        // What a v3/v4 archive of an older release holds: rows stored before
+        // the FTS table and its triggers existed, never indexed, and an edit
+        // of one, whose trigger deleted index entries it never had.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                msg_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, sender_id TEXT,
+                sender_name TEXT, content TEXT, timestamp TEXT NOT NULL, guild_id TEXT,
+                guild_name TEXT, channel_name TEXT, edited_timestamp TEXT);
+            CREATE TABLE attachments (
+                msg_id TEXT NOT NULL, attach_id TEXT NOT NULL, filename TEXT, url TEXT,
+                content_type TEXT, size INTEGER, PRIMARY KEY (msg_id, attach_id));
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO messages (msg_id, channel_id, sender_name, content, timestamp)
+                VALUES ('1', 'c1', 'alice', 'kept from the start', '2024-01-01T00:00:00+00:00'),
+                       ('2', 'c1', 'bob', 'soon edited', '2024-01-01T00:00:01+00:00');
+            CREATE VIRTUAL TABLE messages_fts
+                USING fts5(content, content='messages', content_rowid='rowid');
+            CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+            END;
+            CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content)
+                    VALUES ('delete', old.rowid, old.content);
+            END;
+            CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content)
+                    VALUES ('delete', old.rowid, old.content);
+                INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+            END;
+            INSERT INTO messages (msg_id, channel_id, sender_name, content, timestamp)
+                VALUES ('3', 'c1', 'carol', 'indexed later', '2024-01-01T00:00:02+00:00');
+            UPDATE messages SET content = 'edited text' WHERE msg_id = '2';
+            PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        // A rank of 1 also compares the index with the `messages` rows.
+        let integrity = |conn: &Connection| {
+            conn.execute_batch(
+                "INSERT INTO messages_fts(messages_fts, rank) VALUES('integrity-check', 1);",
+            )
+        };
+        assert!(integrity(&conn).is_err(), "the old index is corrupt");
+
+        Db::init_schema(&conn).unwrap();
+        let db = Db { conn };
+        let version: i64 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 5);
+        integrity(&db.conn).expect("the rebuilt index matches the messages table");
+        for (word, id) in [("start", "1"), ("edited", "2"), ("later", "3")] {
+            let found = db.search(word, None, 10).unwrap();
+            assert_eq!(ids(&found), [id], "searching {word:?}");
+        }
+        db.purge("c1").unwrap();
+        integrity(&db.conn).expect("deleting the rows keeps the index consistent");
+    }
+
+    #[test]
+    fn out_of_order_updates_do_not_undo_newer_ones() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.insert_batch(&sample_messages()).unwrap();
+        let content = |db: &Db, id: &str| -> String {
+            let rows = db.channel_messages("c1", None).unwrap();
+            rows.into_iter().find(|m| m.msg_id == id).unwrap().content
+        };
+
+        let newer = "2024-01-01T00:00:02.000000+00:00";
+        let older = "2024-01-01T00:00:01.000000+00:00";
+        assert!(db.apply_edit("100", Some("second"), Some(newer)).unwrap());
+        assert!(
+            db.apply_edit("100", Some("first"), Some(older)).unwrap(),
+            "a stored message is known even when the update is stale"
+        );
+        assert_eq!(content(&db, "100"), "second", "the older edit lost");
+        db.apply_edit("100", Some("unedited"), None).unwrap();
+        assert_eq!(content(&db, "100"), "second", "an update without an edit");
+
+        db.apply_delete("101").unwrap();
+        db.apply_edit("101", Some("edited before the delete"), Some(older))
+            .unwrap();
+        assert!(
+            content(&db, "101").ends_with("[deleted]"),
+            "the delete stays"
+        );
+
+        assert!(!db.apply_edit("999", Some("x"), Some(newer)).unwrap());
+    }
+
+    #[test]
+    fn purge_leaves_no_words_in_the_search_index() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut msgs = sample_messages();
+        msgs[0].content = "zyxwvsecret".into();
+        db.insert_batch(&msgs).unwrap();
+        let traces = |db: &Db| -> i64 {
+            db.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages_fts_data
+                     WHERE instr(block, CAST('zyxwvsecret' AS BLOB)) > 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert!(traces(&db) > 0, "the word is indexed");
+        db.purge("c1").unwrap();
+        assert_eq!(traces(&db), 0, "the purged word is gone from the index");
+        assert_eq!(db.search("another", None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_row_that_cannot_be_read_fails_the_query() {
+        let db = Db::open_in_memory().unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO messages (msg_id, channel_id, sender_name, content, timestamp)
+                 VALUES ('1', 'c1', 'alice', 'hello', 'not a date')",
+                [],
+            )
+            .unwrap();
+        assert!(db.recent(None, None, 10).is_err(), "not an empty result");
+        assert!(db.search("hello", None, 10).is_err());
+        assert!(db.today(None).is_err());
     }
 
     #[test]

@@ -10,8 +10,10 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 
+use crate::cli::api::WriteApi;
 use crate::cli::commands::resolve;
 use crate::cli::commands::Ctx;
+use crate::cli::config;
 use crate::cli::db::Db;
 use crate::cli::output;
 
@@ -33,25 +35,29 @@ pub async fn run(ctx: &Ctx, channel: &str, output_dir: &Path, hours: Option<i64>
     let output_dir_canonical = fs::canonicalize(output_dir)
         .map_err(|e| anyhow!("output dir {}: {}", output_dir.display(), e))?;
 
-    // Primary source: persisted attachment metadata.
+    // Primary source: persisted attachment metadata, as (url, id, name).
     let mut entries: Vec<(String, String, String)> = db
         .attachments_for_channel(&channel_id, hours)?
         .into_iter()
-        .map(|(_msg, _attach, filename, url, _ct, _size)| (url, filename, String::new()))
+        .map(|(_msg, attach_id, filename, url, _ct, _size)| (url, attach_id, filename))
         .collect();
 
     // Legacy fallback: scan stored content for embedded URLs (covers
     // archives synced before the attachments table existed).
     if entries.is_empty() {
-        let msgs = db.recent(Some(&channel_id), hours, 100_000)?;
+        let msgs = db.channel_messages(&channel_id, hours)?;
         for m in &msgs {
             for word in m.content.split_whitespace() {
                 if word.starts_with("https://cdn.discordapp.com/attachments/")
                     || word.starts_with("https://media.discordapp.net/attachments/")
                 {
-                    let clean = word.split('?').next().unwrap_or(word).to_string();
-                    let raw = clean.rsplit('/').next().unwrap_or("file").to_string();
-                    entries.push((clean, raw, String::new()));
+                    // `attachments/<channel>/<attachment>/<name>?ex=..&hm=..`:
+                    // the query is the signature, so the URL keeps it.
+                    let path = word.split('?').next().unwrap_or(word);
+                    let mut segments = path.rsplit('/');
+                    let raw = segments.next().unwrap_or("file").to_string();
+                    let attach_id = segments.next().unwrap_or_default().to_string();
+                    entries.push((word.to_string(), attach_id, raw));
                 }
             }
         }
@@ -62,42 +68,20 @@ pub async fn run(ctx: &Ctx, channel: &str, output_dir: &Path, hours: Option<i64>
         return Ok(());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()?;
     let mut downloaded = 0usize;
+    let mut skipped = 0usize;
     let mut errors = 0usize;
-    let mut name_counter: HashMap<String, usize> = HashMap::new();
+    let mut pending: Vec<(&str, String, PathBuf)> = Vec::new();
 
-    for (url, raw_name, _) in &entries {
-        let base = match safe_filename(raw_name) {
-            Some(s) => s,
-            None => {
-                output::err(&format!("Skipping unsafe filename: {:?}", raw_name));
-                errors += 1;
-                continue;
-            }
+    for (url, attach_id, raw_name) in &entries {
+        let Some(filename) = local_name(attach_id, raw_name) else {
+            output::err(&format!(
+                "Skipping attachment {:?} with unsafe name {:?}",
+                attach_id, raw_name
+            ));
+            errors += 1;
+            continue;
         };
-
-        let count = name_counter.entry(base.clone()).or_insert(0);
-        let filename = if *count == 0 {
-            base.clone()
-        } else {
-            let stem = Path::new(&base)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file");
-            let ext = Path::new(&base)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("");
-            if ext.is_empty() {
-                format!("{}_{}", stem, count)
-            } else {
-                format!("{}_{}.{}", stem, count, ext)
-            }
-        };
-        *count += 1;
 
         let dest = output_dir_canonical.join(&filename);
         // Enforce containment after canonicalization. The result is the
@@ -112,9 +96,20 @@ pub async fn run(ctx: &Ctx, channel: &str, output_dir: &Path, hours: Option<i64>
             continue;
         }
         if dest.exists() {
+            skipped += 1;
             continue;
         }
+        pending.push((url, filename, dest));
+    }
 
+    let urls: Vec<String> = pending.iter().map(|(url, ..)| url.to_string()).collect();
+    let refreshed = refresh_urls(ctx, &urls).await;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()?;
+
+    for (url, filename, dest) in &pending {
+        let url = refreshed.get(*url).map_or(*url, String::as_str);
         match client.get(url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 if let Some(len) = resp.content_length() {
@@ -130,7 +125,13 @@ pub async fn run(ctx: &Ctx, channel: &str, output_dir: &Path, hours: Option<i64>
                 }
                 match resp.bytes().await {
                     Ok(bytes) => {
-                        if let Err(e) = fs::write(&dest, &bytes) {
+                        // An existing file counts as downloaded, so a partly
+                        // written one must never take the final name.
+                        let part = dest.with_file_name(format!("{}.part", filename));
+                        if let Err(e) =
+                            fs::write(&part, &bytes).and_then(|()| fs::rename(&part, dest))
+                        {
+                            let _ = fs::remove_file(&part);
                             output::err(&format!("Write failed {}: {}", filename, e));
                             errors += 1;
                         } else {
@@ -158,18 +159,63 @@ pub async fn run(ctx: &Ctx, channel: &str, output_dir: &Path, hours: Option<i64>
         output::print_json(&serde_json::json!({
             "found": entries.len(),
             "downloaded": downloaded,
+            "already_present": skipped,
             "errors": errors,
             "output_dir": output_dir_canonical.display().to_string(),
         }));
     } else {
         output::success(&format!(
-            "Downloaded {} files to {} ({} errors)",
+            "Downloaded {} files to {} ({} already present, {} errors)",
             downloaded,
             output_dir_canonical.display(),
+            skipped,
             errors,
         ));
     }
     Ok(())
+}
+
+/// Signed CDN URLs expire about a day after they were fetched, so ask Discord
+/// for fresh ones. Best effort: without a token, or when the call fails, the
+/// stored URLs are used, which work while they are still fresh.
+async fn refresh_urls(ctx: &Ctx, urls: &[String]) -> HashMap<String, String> {
+    let mut refreshed = HashMap::new();
+    if urls.is_empty() {
+        return refreshed;
+    }
+    let token = match config::resolve_token(ctx.token_flag.clone()) {
+        Ok(token) => token,
+        Err(e) => {
+            output::warn(&format!(
+                "Not refreshing attachment URLs ({e}); expired ones will fail"
+            ));
+            return refreshed;
+        }
+    };
+    let api = WriteApi::new(&token);
+    // Discord's per-request limit.
+    for chunk in urls.chunks(50) {
+        match api.refresh_attachment_urls(chunk).await {
+            Ok(pairs) => refreshed.extend(pairs),
+            Err(e) => {
+                output::warn(&format!(
+                    "Could not refresh attachment URLs ({e}); using the stored ones"
+                ));
+                break;
+            }
+        }
+    }
+    refreshed
+}
+
+/// The local file name for an attachment: `<attachment id>_<safe name>`.
+/// The id makes the name unique, so an existing file is this attachment,
+/// already downloaded, and not another channel's `image.png`.
+fn local_name(attach_id: &str, raw_name: &str) -> Option<String> {
+    if attach_id.is_empty() || !attach_id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("{}_{}", attach_id, safe_filename(raw_name)?))
 }
 
 /// Reduce a possibly-arbitrary string to a safe local filename or reject.
@@ -200,20 +246,21 @@ fn safe_filename(input: &str) -> Option<String> {
         return None;
     }
     if s.len() > MAX_FILENAME_LEN {
-        // Preserve extension when we have to truncate.
+        // Preserve a reasonably short extension when we have to truncate.
         let ext = Path::new(&s)
             .extension()
             .and_then(|e| e.to_str())
+            .filter(|e| e.len() <= MAX_FILENAME_LEN / 2)
             .unwrap_or("");
-        let stem = Path::new(&s)
-            .file_stem()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-        let keep = MAX_FILENAME_LEN.saturating_sub(ext.len() + 1);
         s = if ext.is_empty() {
-            stem.chars().take(MAX_FILENAME_LEN).collect()
+            prefix_within(&s, MAX_FILENAME_LEN).to_string()
         } else {
-            format!("{}.{}", stem.chars().take(keep).collect::<String>(), ext)
+            let stem = Path::new(&s)
+                .file_stem()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            let keep = MAX_FILENAME_LEN - ext.len() - 1;
+            format!("{}.{}", prefix_within(stem, keep), ext)
         };
     }
     let stem = Path::new(&s)
@@ -227,9 +274,30 @@ fn safe_filename(input: &str) -> Option<String> {
     Some(s)
 }
 
+/// The longest prefix of `s` that fits in `max_bytes` without splitting a
+/// character.
+fn prefix_within(s: &str, max_bytes: usize) -> &str {
+    let end = s
+        .char_indices()
+        .map(|(i, c)| i + c.len_utf8())
+        .take_while(|&end| end <= max_bytes)
+        .last()
+        .unwrap_or(0);
+    &s[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caps_length_in_bytes_for_multibyte_names() {
+        let long = "ệ".repeat(150);
+        let s = safe_filename(&format!("{long}.png")).unwrap();
+        assert!(s.len() <= MAX_FILENAME_LEN, "{} bytes", s.len());
+        assert!(s.ends_with(".png"));
+        assert!(safe_filename(&long).unwrap().len() <= MAX_FILENAME_LEN);
+    }
 
     #[test]
     fn rejects_traversal() {
@@ -280,6 +348,26 @@ mod tests {
         let s = safe_filename(&long).unwrap();
         assert!(s.len() <= MAX_FILENAME_LEN);
         assert!(s.ends_with(".png"));
+    }
+
+    #[test]
+    fn local_names_are_unique_per_attachment() {
+        // Two channels' pasted screenshots are both `image.png`.
+        assert_eq!(
+            local_name("111", "image.png").as_deref(),
+            Some("111_image.png")
+        );
+        assert_eq!(
+            local_name("222", "image.png").as_deref(),
+            Some("222_image.png")
+        );
+        assert_eq!(
+            local_name("333", "a/../nul.png").as_deref(),
+            Some("333__nul.png")
+        );
+        assert!(local_name("", "image.png").is_none(), "no id to key on");
+        assert!(local_name("1/..", "image.png").is_none());
+        assert!(local_name("1", "..").is_none());
     }
 
     #[test]

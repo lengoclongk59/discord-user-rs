@@ -1,6 +1,7 @@
 //! Discord WebSocket Gateway connection
 
 use std::{
+    mem,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -16,7 +17,9 @@ use tokio::{
     sync::{broadcast, mpsc, RwLock},
 };
 use tokio_tungstenite::{
-    connect_async, tungstenite::protocol::Message as WsMessage, MaybeTlsStream, WebSocketStream,
+    connect_async,
+    tungstenite::protocol::{frame::coding::CloseCode, CloseFrame, Message as WsMessage},
+    MaybeTlsStream, WebSocketStream,
 };
 use tracing::{error, info, warn};
 
@@ -26,6 +29,7 @@ pub use futures::future::BoxFuture;
 pub use self::hooks::{
     default_close_verdict, CloseVerdict, DefaultHooks, GatewayHooks, IdentifyDefaults,
 };
+pub(crate) use self::machine::is_bot_token;
 pub use self::machine::{
     plan_reconnect, ReconnectCause, BACKOFF_MAX, BACKOFF_MIN, FAST_RECONNECT, INVALID_SESSION_MAX,
     INVALID_SESSION_MIN,
@@ -34,7 +38,7 @@ use self::machine::{Action, GatewayCore};
 use self::stream::EventSink;
 pub use self::stream::{FrameBuffer, GatewayEvent, GatewayEvents, GatewayStatus};
 use crate::{
-    error::Result,
+    error::{DiscordError, Result},
     events::DispatchEvent,
     types::{ConnectionStage, ReconnectType, UserStatus},
 };
@@ -50,8 +54,8 @@ const GATEWAY_URL: &str = "wss://gateway-us-east1-c.discord.gg/?encoding=json&v=
 const GATEWAY_URL_ZSTD: &str =
     "wss://gateway-us-east1-c.discord.gg/?encoding=json&v=9&compress=zstd-stream";
 
-/// Capabilities bitmask for the IDENTIFY payload (user-account equivalent of
-/// gateway intents). 16381 is the value the official Discord web client has
+/// Gateway capabilities bitfield sent in a user-token IDENTIFY; unrelated to
+/// gateway intents. 16381 is the value the official Discord web client has
 /// shipped at time of writing; it enables every capability bit the user
 /// surface depends on. Bump it if Discord rolls a new client default.
 const DEFAULT_CAPABILITIES: u32 = 16381;
@@ -93,43 +97,62 @@ pub enum CompressionKind {
 /// Fallback build number used when the live fetch fails.
 const CLIENT_BUILD_NUMBER_FALLBACK: u32 = 534982;
 
-/// Fetch the Discord client build number from the login page once, then cache
-/// it.
+/// How long the build-number fetch may take, body included.
+const BUILD_NUMBER_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Fetch the Discord client build number from the login page, and cache it
+/// once fetched.
 ///
 /// Discord embeds `"BUILD_NUMBER":"<digits>"` in the login page's inline
 /// script. Falls back to `CLIENT_BUILD_NUMBER_FALLBACK` on any network or parse
-/// error.
-async fn client_build_number() -> u32 {
+/// error or after `BUILD_NUMBER_FETCH_TIMEOUT`; the fallback is not cached, so
+/// a later call tries again. The page is fetched with `http` (a REST
+/// client's, so its proxy applies), or with a plain client when `None`.
+pub(crate) async fn client_build_number(http: Option<&reqwest::Client>) -> u32 {
     static CACHED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     if let Some(&n) = CACHED.get() {
         return n;
     }
-    let n = fetch_build_number_from_discord().await.unwrap_or_else(|| {
-        warn!(
-            "Could not fetch Discord build number, using fallback {CLIENT_BUILD_NUMBER_FALLBACK}"
-        );
-        CLIENT_BUILD_NUMBER_FALLBACK
-    });
-    info!("Discord client build number: {n}");
-    let _ = CACHED.set(n);
-    n
+    match fetch_build_number_from_discord(http).await {
+        Some(n) => {
+            info!("Discord client build number: {n}");
+            *CACHED.get_or_init(|| n)
+        }
+        None => {
+            warn!(
+                "Could not fetch Discord build number, using fallback {CLIENT_BUILD_NUMBER_FALLBACK}"
+            );
+            CLIENT_BUILD_NUMBER_FALLBACK
+        }
+    }
 }
 
-async fn fetch_build_number_from_discord() -> Option<u32> {
-    let html = reqwest::get("https://discord.com/login")
-        .await
-        .ok()?
-        .text()
-        .await
-        .ok()?;
+async fn fetch_build_number_from_discord(http: Option<&reqwest::Client>) -> Option<u32> {
+    const LOGIN_PAGE: &str = "https://discord.com/login";
+    let response = http
+        .cloned()
+        .unwrap_or_default()
+        .get(LOGIN_PAGE)
+        .timeout(BUILD_NUMBER_FETCH_TIMEOUT)
+        .send()
+        .await;
+    let html = response.ok()?.text().await.ok()?;
     let marker = "\"BUILD_NUMBER\":\"";
     let start = html.find(marker)? + marker.len();
     let end = html[start..].find('"')? + start;
     html[start..end].parse().ok()
 }
 
-type WsWriter = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, WsMessage>;
-type WsReader = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
+/// The wait after failed attempt `attempt` (from 0) of
+/// [`Gateway::connect_with_auto_reconnect`], before jitter: 1 s, doubling up
+/// to 60 s.
+fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs(2u64.saturating_pow(attempt).min(60))
+}
+
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type WsWriter = SplitSink<WsStream, WsMessage>;
+type WsReader = SplitStream<WsStream>;
 
 /// Gateway opcodes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,23 +241,47 @@ fn with_sink(slot: &Mutex<EventSlot>, f: impl FnOnce(&mut EventSink)) {
     }
 }
 
-async fn send_text(writer: &Arc<RwLock<Option<WsWriter>>>, text: String) -> Result<()> {
-    if let Some(ref mut w) = *writer.write().await {
-        w.send(WsMessage::Text(text.into())).await?;
+/// End the [`Gateway::frames`] stream, if one is open, with
+/// [`GatewayStatus::Stopped`].
+async fn finish_stream(slot: &Mutex<EventSlot>, detail: String) {
+    let sink = slot.lock().unwrap_or_else(|e| e.into_inner()).sink.take();
+    if let Some(sink) = sink {
+        sink.finish(Some(detail)).await;
     }
-    Ok(())
+}
+
+/// The presence the caller last asked for. Every IDENTIFY carries it, and a
+/// connection that goes live sends it if it has not reached Discord yet.
+#[derive(Debug, Default)]
+struct PresenceSlot {
+    /// The op-3 `d` object.
+    presence: Option<Value>,
+    /// `presence` has not reached Discord on the current session.
+    unsent: bool,
+}
+
+fn lock_presence(slot: &Mutex<PresenceSlot>) -> std::sync::MutexGuard<'_, PresenceSlot> {
+    // Nothing panics while holding the lock: it only assigns and clones.
+    slot.lock().expect("the presence lock is never poisoned")
+}
+
+/// Write `text` to the socket, or fail with
+/// [`DiscordError::GatewayConnection`] when none is open.
+async fn send_text(writer: &RwLock<Option<WsWriter>>, text: String) -> Result<()> {
+    match writer.write().await.as_mut() {
+        Some(w) => Ok(w.send(WsMessage::Text(text.into())).await?),
+        None => Err(DiscordError::GatewayConnection("not connected".to_string())),
+    }
 }
 
 /// Gateway connection manager
 pub struct Gateway {
     token: String,
     custom_status: UserStatus,
-    /// Capabilities bitmask sent in the IDENTIFY payload (user-account
-    /// equivalent of intents)
+    /// Gateway capabilities bitfield sent in a user-token IDENTIFY. Bot
+    /// tokens send none.
     capabilities: u32,
-    /// Optional gateway intents bitmask for bot-token connections. When
-    /// `Some`, the IDENTIFY payload includes an `intents` field alongside
-    /// `capabilities` so the same struct can drive both user and bot tokens.
+    /// Gateway intents sent in IDENTIFY. See [`Gateway::with_intents`].
     intents: Option<u64>,
     /// `large_threshold` value sent in IDENTIFY (50–250). Discord uses this
     /// to decide whether a guild's full member list is delivered in
@@ -251,16 +298,21 @@ pub struct Gateway {
     /// Client build number pinned for IDENTIFY. `None` fetches it from
     /// discord.com once per process.
     client_build_number: Option<u32>,
+    /// Client for that fetch (a REST client's, so its proxy applies); `None`
+    /// uses a plain one.
+    build_number_http: Option<reqwest::Client>,
     hooks: Arc<dyn GatewayHooks>,
     writer: Arc<RwLock<Option<WsWriter>>>,
     event_sender: broadcast::Sender<DispatchEvent>,
     shared: Arc<Mutex<Shared>>,
     events: Arc<Mutex<EventSlot>>,
+    presence: Arc<Mutex<PresenceSlot>>,
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
 
 impl Gateway {
-    /// Create a new gateway connection
+    /// Create a new gateway connection. The [`DispatchEvent`] broadcast
+    /// holds `event_buffer_size` events, at least 1.
     pub fn new(
         token: String,
         custom_status: UserStatus,
@@ -276,17 +328,18 @@ impl Gateway {
 
     /// Create a gateway connection with a custom capabilities bitmask.
     ///
-    /// The `capabilities` value is sent as the `capabilities` field in the
-    /// IDENTIFY payload — the user-account equivalent of gateway intents.
-    /// Use [`GatewayIntents`](crate::types::GatewayIntents) bits or a raw
-    /// `u32`.
+    /// The `capabilities` value is sent as the `capabilities` field of a
+    /// user-token IDENTIFY. Capabilities are unrelated to gateway intents. A
+    /// bot token (`Bot ` prefix) IDENTIFYs as a bot and sends no
+    /// capabilities.
     pub fn new_with_capabilities(
         token: String,
         custom_status: UserStatus,
         event_buffer_size: usize,
         capabilities: u32,
     ) -> (Self, broadcast::Receiver<DispatchEvent>) {
-        let (event_sender, event_receiver) = broadcast::channel(event_buffer_size);
+        // `broadcast::channel` panics on 0.
+        let (event_sender, event_receiver) = broadcast::channel(event_buffer_size.max(1));
 
         (
             Self {
@@ -299,23 +352,24 @@ impl Gateway {
                 shard: None,
                 url: None,
                 client_build_number: None,
+                build_number_http: None,
                 hooks: Arc::new(DefaultHooks),
                 writer: Arc::new(RwLock::new(None)),
                 event_sender,
                 shared: Arc::new(Mutex::new(Shared::default())),
                 events: Arc::new(Mutex::new(EventSlot::default())),
+                presence: Arc::new(Mutex::new(PresenceSlot::default())),
                 shutdown_tx: None,
             },
             event_receiver,
         )
     }
 
-    /// Set gateway intents for bot-token connections.
+    /// Set the gateway intents sent in IDENTIFY.
     ///
-    /// When set, the IDENTIFY payload will include an `intents` field
-    /// alongside the existing `capabilities` field, allowing the same
-    /// gateway to drive bot tokens. User-token semantics are unaffected
-    /// when this is left as `None` (the default).
+    /// A bot token (`Bot ` prefix) always sends intents; when this is unset,
+    /// it sends every non-privileged intent. A user token sends intents only
+    /// when this is set.
     pub fn with_intents(mut self, intents: u64) -> Self {
         self.intents = Some(intents);
         self
@@ -352,6 +406,10 @@ impl Gateway {
     /// The URL replaces the one [`Self::with_compression`] would pick, query
     /// string included, so it should carry the same `encoding` and `v`
     /// parameters. Intended for tests against a local server and for proxies.
+    ///
+    /// A RESUME connects to READY's `resume_gateway_url` instead, as Discord
+    /// asks, so a proxy stays in that path only if it rewrites the field. When
+    /// a connect to that URL fails, the session RESUMEs through `url`.
     pub fn with_url(mut self, url: impl Into<String>) -> Self {
         self.url = Some(url.into());
         self
@@ -359,10 +417,19 @@ impl Gateway {
 
     /// Pin the `client_build_number` sent in IDENTIFY.
     ///
-    /// Without it, the first IDENTIFY in the process fetches the number from
-    /// `https://discord.com/login` and caches it.
+    /// Without it, [`Self::connect`] with a user token fetches the number from
+    /// `https://discord.com/login` (giving up after 5 s for a fallback
+    /// number), and the process caches a fetched number.
     pub fn with_client_build_number(mut self, build_number: u32) -> Self {
         self.client_build_number = Some(build_number);
+        self
+    }
+
+    /// Fetch the client build number with `http` instead of a plain client.
+    /// Unlike a pinned number, a failed fetch is tried again by the next
+    /// [`Self::connect`].
+    pub(crate) fn with_build_number_http(mut self, http: reqwest::Client) -> Self {
+        self.build_number_http = Some(http);
         self
     }
 
@@ -379,8 +446,8 @@ impl Gateway {
     ///
     /// The receiver can be taken once; a later call returns `None`. Call it
     /// before [`Self::connect`] to see the first frames. The stream ends with
-    /// [`GatewayStatus::Stopped`] when the supervisor exits, and does not
-    /// carry over to a later `connect()`.
+    /// [`GatewayStatus::Stopped`] when the supervisor exits or `connect()`
+    /// fails, and does not carry over to a later `connect()`.
     ///
     /// The supervisor never waits on this stream. With
     /// [`FrameBuffer::Bounded`], events that do not fit are dropped and
@@ -438,17 +505,36 @@ impl Gateway {
     /// only on [`Self::disconnect`] or when the close policy says stop (by
     /// default 4004 auth failure, 4014 disallowed intents, etc.).
     ///
+    /// A supervisor already running is stopped first. On failure the stage
+    /// is [`ConnectionStage::Disconnected`] and the [`Self::frames`] stream
+    /// ends.
+    ///
     /// Fails with [`DiscordError::GatewayConnection`](crate::DiscordError::GatewayConnection)
     /// when [`GatewayHooks::token`] has no credential.
     pub async fn connect(&mut self) -> Result<()> {
+        let opened = self.open().await;
+        if let Err(e) = &opened {
+            self.stop_after_failed_connect(e).await;
+        }
+        opened
+    }
+
+    /// One connect attempt: [`Self::connect`] without the failure report.
+    async fn open(&mut self) -> Result<()> {
+        self.stop_supervisor().await;
         with_sink(&self.events, |sink| {
             sink.status(GatewayStatus::Connecting, None)
         });
         let token = self.hooks.token(&self.token).await.ok_or_else(|| {
-            crate::error::DiscordError::GatewayConnection(
-                "no gateway credential available".to_string(),
-            )
+            DiscordError::GatewayConnection("no gateway credential available".to_string())
         })?;
+        let mut identify = self.identify_defaults();
+        // Fetched now: at IDENTIFY the supervisor would stop reading frames,
+        // heartbeating and watching for shutdown while it waits.
+        if identify.client_build_number.is_none() && !is_bot_token(&token) {
+            let http = self.build_number_http.as_ref();
+            identify.client_build_number = Some(client_build_number(http).await);
+        }
         let mut core = GatewayCore::new(self.gateway_url().to_string(), token);
         core.connecting();
         self.shared().stage = core.stage();
@@ -465,15 +551,44 @@ impl Gateway {
             core,
             configured_token: self.token.clone(),
             hooks: Arc::clone(&self.hooks),
-            identify: self.identify_defaults(),
+            identify,
             writer: Arc::clone(&self.writer),
             event_sender: self.event_sender.clone(),
             shared: Arc::clone(&self.shared),
             events: Arc::clone(&self.events),
+            presence: Arc::clone(&self.presence),
         };
         tokio::spawn(supervisor.run(reader, shutdown_rx));
 
         Ok(())
+    }
+
+    /// Report a connect that started no supervisor the way a stopped
+    /// supervisor reports itself.
+    async fn stop_after_failed_connect(&mut self, error: &DiscordError) {
+        self.shared().stage = ConnectionStage::Disconnected;
+        finish_stream(&self.events, error.to_string()).await;
+    }
+
+    /// Stop the running supervisor, if any, close its socket and detach
+    /// from it. It may be inside a connect and exit later, so the gateway
+    /// takes fresh state instead of sharing what that supervisor still
+    /// writes; the supervisor ends the frames stream it was started with.
+    async fn stop_supervisor(&mut self) {
+        let Some(tx) = self.shutdown_tx.take() else {
+            return;
+        };
+        let _ = tx.send(()).await;
+        let writer = mem::take(&mut self.writer);
+        self.shared = Arc::default();
+        let taken = self.events.lock().unwrap_or_else(|e| e.into_inner()).taken;
+        self.events = Arc::new(Mutex::new(EventSlot { sink: None, taken }));
+        // Closed here too: a supervisor busy in a slow `GatewayHooks::identify`
+        // sees the shutdown only afterwards, and would IDENTIFY on it first.
+        let open = writer.write().await.take();
+        if let Some(mut w) = open {
+            let _ = w.close().await;
+        }
     }
 
     /// Connect to the gateway with automatic reconnection and exponential
@@ -492,11 +607,8 @@ impl Gateway {
     /// - Exponential multiplier: 2x after each failure
     /// - Added jitter: random 0-500ms to prevent thundering herd
     pub async fn connect_with_auto_reconnect(&mut self, max_retries: u32) -> Result<()> {
-        let base_delay_secs = 1u64;
-        let max_delay_secs = 60u64;
-
         for attempt in 0..max_retries {
-            match self.connect().await {
+            match self.open().await {
                 Ok(_) => {
                     info!("Gateway connected successfully on attempt {}", attempt + 1);
                     return Ok(());
@@ -504,17 +616,13 @@ impl Gateway {
                 Err(e) => {
                     if attempt + 1 >= max_retries {
                         error!(error = %e, max_retries = max_retries, "Failed to connect, giving up");
+                        self.stop_after_failed_connect(&e).await;
                         return Err(e);
                     }
 
-                    // Calculate exponential backoff delay
-                    let delay_secs =
-                        std::cmp::min(base_delay_secs * 2u64.pow(attempt), max_delay_secs);
-
                     // Add jitter (0-500ms) to prevent thundering herd
                     let jitter_ms = rand::random::<u64>() % 500;
-                    let total_delay =
-                        Duration::from_secs(delay_secs) + Duration::from_millis(jitter_ms);
+                    let total_delay = retry_delay(attempt) + Duration::from_millis(jitter_ms);
 
                     warn!(
                         "Connection attempt {} failed: {}. Retrying in {:?}",
@@ -540,6 +648,10 @@ impl Gateway {
     ///
     /// Mirrors serenity's `VoiceGatewayManager::join()`; Discord responds with
     /// a `VOICE_STATE_UPDATE` dispatch event containing the assigned session.
+    ///
+    /// Like every sender but [`Self::update_presence`], fails with
+    /// [`DiscordError::GatewayConnection`] while no connection is open
+    /// (before `connect()`, while reconnecting, after `disconnect()`).
     pub async fn send_voice_state_update(
         &self,
         guild_id: u64,
@@ -556,28 +668,83 @@ impl Gateway {
                 "self_deaf": self_deaf,
             }
         });
-        if let Some(ref mut w) = *self.writer.write().await {
-            w.send(WsMessage::Text(payload.to_string().into())).await?;
-        }
-        Ok(())
+        send_text(&self.writer, payload.to_string()).await
     }
 
-    /// Send a presence update (status change)
+    /// Set the status with no activity. See [`Self::update_presence`].
     pub async fn send_presence(&self, status: UserStatus) -> Result<()> {
-        let presence = json!({
-            "op": 3,
-            "d": {
-                "status": status.as_str(),
-                "since": 0,
-                "activities": [],
-                "afk": false
-            }
-        });
+        self.update_presence(json!({
+            "status": status.as_str(),
+            "since": 0,
+            "activities": [],
+            "afk": false
+        }))
+        .await
+    }
 
-        if let Some(ref mut w) = *self.writer.write().await {
-            w.send(WsMessage::Text(presence.to_string().into())).await?;
+    /// Set the presence: the op-3 `d` object (`status`, `since`, `activities`,
+    /// `afk`).
+    ///
+    /// The gateway keeps it until the next call. Every IDENTIFY carries it,
+    /// replacing any presence a custom [`GatewayHooks::identify`] puts there,
+    /// so a reconnect that starts a new session does not fall back to the
+    /// configured status. While the connection is live it is sent at once;
+    /// otherwise it goes out as soon as the connection is live again, since
+    /// an op 3 sent before IDENTIFY makes Discord close the socket (4003).
+    ///
+    /// # Errors
+    /// [`DiscordError::NotInitialized`](crate::DiscordError::NotInitialized)
+    /// before [`Self::connect`], after [`Self::disconnect`] or once the
+    /// connection stopped for good;
+    /// [`DiscordError::InvalidRequest`](crate::DiscordError::InvalidRequest)
+    /// when `presence` is not an object with a string `status` (or is a whole
+    /// op-3 frame);
+    /// [`DiscordError::WebSocket`](crate::DiscordError::WebSocket) when
+    /// sending fails.
+    pub async fn update_presence(&self, presence: Value) -> Result<()> {
+        // A supervisor that stopped (shutdown or a fatal close) dropped the
+        // receiving end, so nothing would ever send the presence.
+        if self.shutdown_tx.as_ref().is_none_or(|tx| tx.is_closed()) {
+            return Err(crate::error::DiscordError::NotInitialized);
         }
-
+        // Every IDENTIFY carries it, so a malformed one would fail them all.
+        if !presence["status"].is_string() || presence.get("op").is_some() {
+            return Err(crate::error::DiscordError::InvalidRequest(
+                "a presence is the op-3 `d` object, with a string `status`".to_string(),
+            ));
+        }
+        {
+            let mut slot = lock_presence(&self.presence);
+            slot.presence = Some(presence);
+            slot.unsent = true;
+        }
+        // The writer lock orders this with the supervisor's flush, so the
+        // presence sent last is the newest one.
+        let mut writer = self.writer.write().await;
+        // Read after recording it: the supervisor publishes the live stage
+        // before it flushes, so one of the two sends it.
+        if self.shared().stage != ConnectionStage::Connected {
+            return Ok(());
+        }
+        let Some(w) = writer.as_mut() else {
+            return Ok(());
+        };
+        let newest = {
+            let slot = lock_presence(&self.presence);
+            if !slot.unsent {
+                return Ok(());
+            }
+            slot.presence.clone()
+        };
+        let Some(newest) = newest else {
+            return Ok(());
+        };
+        let frame = json!({ "op": 3, "d": newest });
+        w.send(WsMessage::Text(frame.to_string().into())).await?;
+        let mut slot = lock_presence(&self.presence);
+        if slot.presence.as_ref() == frame.get("d") {
+            slot.unsent = false;
+        }
         Ok(())
     }
 
@@ -624,10 +791,7 @@ impl Gateway {
             "op": Opcode::RequestGuildMembers as u8,
             "d": Value::Object(d),
         });
-        if let Some(ref mut w) = *self.writer.write().await {
-            w.send(WsMessage::Text(payload.to_string().into())).await?;
-        }
-        Ok(())
+        send_text(&self.writer, payload.to_string()).await
     }
 
     /// Send a Request Soundboard Sounds (opcode 31) payload.
@@ -644,10 +808,7 @@ impl Gateway {
             "op": 31,
             "d": { "guild_ids": ids }
         });
-        if let Some(ref mut w) = *self.writer.write().await {
-            w.send(WsMessage::Text(payload.to_string().into())).await?;
-        }
-        Ok(())
+        send_text(&self.writer, payload.to_string()).await
     }
 
     /// Send a Request Channel Info (opcode 43) payload.
@@ -668,35 +829,23 @@ impl Gateway {
                 "channel_ids": ids,
             }
         });
-        if let Some(ref mut w) = *self.writer.write().await {
-            w.send(WsMessage::Text(payload.to_string().into())).await?;
-        }
-        Ok(())
+        send_text(&self.writer, payload.to_string()).await
     }
 
     /// Send raw JSON payload
     pub async fn send_raw(&self, payload: Value) -> Result<()> {
-        if let Some(ref mut w) = *self.writer.write().await {
-            w.send(WsMessage::Text(payload.to_string().into())).await?;
-        }
-        Ok(())
+        send_text(&self.writer, payload.to_string()).await
     }
 
-    /// Check if connected
+    /// Whether a socket is open. False while the supervisor waits to
+    /// reconnect.
     pub async fn is_connected(&self) -> bool {
         self.writer.read().await.is_some()
     }
 
     /// Disconnect from gateway
     pub async fn disconnect(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(()).await;
-        }
-        if let Some(ref mut w) = *self.writer.write().await {
-            let _ = w.close().await;
-        }
-        *self.writer.write().await = None;
-        self.shared().stage = ConnectionStage::Disconnected;
+        self.stop_supervisor().await;
     }
 
     /// Get current connection stage
@@ -740,6 +889,7 @@ struct Supervisor {
     event_sender: broadcast::Sender<DispatchEvent>,
     shared: Arc<Mutex<Shared>>,
     events: Arc<Mutex<EventSlot>>,
+    presence: Arc<Mutex<PresenceSlot>>,
 }
 
 impl Supervisor {
@@ -759,20 +909,16 @@ impl Supervisor {
                     self.core.connecting();
                     self.publish();
                     self.status(GatewayStatus::Connecting, None);
-                    // Drop any stale writer before opening a new socket.
-                    *self.writer.write().await = None;
 
-                    let connected = match self.hooks.token(&self.configured_token).await {
-                        Some(token) => {
-                            self.core.set_token(token);
-                            connect_async(self.core.connect_url())
-                                .await
-                                .map_err(|e| e.to_string())
+                    let connected = tokio::select! {
+                        _ = shutdown_rx.recv() => {
+                            stop_detail = "shutdown".to_string();
+                            break 'supervisor;
                         }
-                        None => Err("no gateway credential available".to_string()),
+                        connected = self.open_socket() => connected,
                     };
                     match connected {
-                        Ok((ws_stream, _)) => {
+                        Ok(ws_stream) => {
                             let (w, r) = ws_stream.split();
                             *self.writer.write().await = Some(w);
                             info!("Gateway reconnected successfully");
@@ -801,7 +947,6 @@ impl Supervisor {
             // ── 3. Decide what to do next ──
             let cause = match outcome {
                 GatewayLoopOutcome::Shutdown => {
-                    self.core.connection_lost(false);
                     stop_detail = "shutdown".to_string();
                     break 'supervisor;
                 }
@@ -819,7 +964,6 @@ impl Supervisor {
                         CloseVerdict::Retry => ReconnectCause::Failure,
                         CloseVerdict::Stop(why) => {
                             error!(close_code = ?code, reason = %why, "Gateway closed; not reconnecting");
-                            self.core.connection_lost(false);
                             stop_detail = why;
                             break 'supervisor;
                         }
@@ -827,6 +971,25 @@ impl Supervisor {
                 }
                 GatewayLoopOutcome::Reconnect(cause) => cause,
             };
+            // Close the socket now, not when the backoff ends, so that
+            // `is_connected()` turns false and senders fail instead of writing
+            // into it. Discord ends the session on 1000 and 1001 only.
+            if let Some(mut w) = self.writer.write().await.take() {
+                let close = CloseFrame {
+                    code: CloseCode::from(4000),
+                    reason: "reconnecting".into(),
+                };
+                let _ = w.send(WsMessage::Close(Some(close))).await;
+            }
+            drop(reader);
+            // A presence written to this socket may have died with it, and a
+            // RESUME carries none: send it again once the next one is live.
+            // Marked after the writer is gone, so an `update_presence` that
+            // wrote to this socket cannot clear the mark.
+            {
+                let mut slot = lock_presence(&self.presence);
+                slot.unsent = slot.presence.is_some();
+            }
             self.core.connection_lost(cause == ReconnectCause::Identify);
             self.publish();
 
@@ -844,22 +1007,33 @@ impl Supervisor {
             // current_reader stays None — the loop reconnects.
         }
 
+        // Also reached from a reconnect that never opened a socket.
+        self.core.connection_lost(false);
         // Nothing will write to this socket again, and `is_connected()` reads
         // the writer, so clear it before reporting the stop.
         if let Some(mut w) = self.writer.write().await.take() {
             let _ = w.close().await;
         }
         self.publish();
-        let sink = self
-            .events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sink
-            .take();
-        if let Some(sink) = sink {
-            sink.finish(Some(stop_detail)).await;
-        }
+        finish_stream(&self.events, stop_detail).await;
         info!("Gateway supervisor task exiting");
+    }
+
+    /// Ask for the credential and open the next connection's socket.
+    async fn open_socket(&mut self) -> std::result::Result<WsStream, String> {
+        let token = self
+            .hooks
+            .token(&self.configured_token)
+            .await
+            .ok_or_else(|| "no gateway credential available".to_string())?;
+        self.core.set_token(token);
+        match connect_async(self.core.connect_url()).await {
+            Ok((ws_stream, _)) => Ok(ws_stream),
+            Err(e) => {
+                self.core.connect_failed();
+                Err(e.to_string())
+            }
+        }
     }
 
     /// Read one connection until it ends, running the core's actions.
@@ -960,7 +1134,9 @@ impl Supervisor {
                     }
                 }
                 Action::Identify => {
-                    let d = self.hooks.identify(self.core.token(), &self.identify).await;
+                    let mut d = self.hooks.identify(self.core.token(), &self.identify).await;
+                    self.carry_presence(&mut d);
+                    self.core.identified(&d);
                     match send_text(&self.writer, json!({ "op": 2, "d": d }).to_string()).await {
                         Ok(()) => info!("Sent identify payload"),
                         Err(e) => error!(error = %e, "Failed to send identify payload"),
@@ -985,7 +1161,49 @@ impl Supervisor {
             }
         }
         self.publish();
+        self.flush_presence().await;
         None
+    }
+
+    /// Put the caller's presence, if any, into the IDENTIFY payload `d`.
+    fn carry_presence(&self, d: &mut Value) {
+        let mut slot = lock_presence(&self.presence);
+        if let (Some(presence), Some(fields)) = (slot.presence.clone(), d.as_object_mut()) {
+            fields.insert("presence".to_string(), presence);
+            slot.unsent = false;
+        }
+    }
+
+    /// Send the caller's presence once the connection is live, if it has not
+    /// reached Discord on this session (set while the socket was down, or
+    /// after IDENTIFY went out).
+    async fn flush_presence(&self) {
+        if self.core.stage() != ConnectionStage::Connected || !lock_presence(&self.presence).unsent
+        {
+            return;
+        }
+        // Writer first, then the slot: see `Gateway::update_presence`.
+        let mut writer = self.writer.write().await;
+        let Some(w) = writer.as_mut() else {
+            return;
+        };
+        let unsent = {
+            let mut slot = lock_presence(&self.presence);
+            if slot.unsent {
+                slot.unsent = false;
+                slot.presence.clone()
+            } else {
+                None
+            }
+        };
+        let Some(presence) = unsent else {
+            return;
+        };
+        let frame = json!({ "op": 3, "d": presence }).to_string();
+        if let Err(e) = w.send(WsMessage::Text(frame.into())).await {
+            error!(error = %e, "Failed to send the presence update");
+            lock_presence(&self.presence).unsent = true;
+        }
     }
 
     /// The wait before the next connect, from the caller's pacing hook.
@@ -1066,6 +1284,29 @@ mod tests {
             seen = encoder.get_ref().len();
         }
         frames
+    }
+
+    #[test]
+    fn retry_delay_stops_doubling_at_a_minute() {
+        let secs: Vec<u64> = [0, 1, 5, 6, 63, 64, u32::MAX]
+            .into_iter()
+            .map(|attempt| retry_delay(attempt).as_secs())
+            .collect();
+        assert_eq!(
+            secs,
+            [1, 2, 32, 60, 60, 60, 60],
+            "2^64 used to overflow: a panic in debug, no backoff in release"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_zero_event_buffer_is_raised_to_one() {
+        let (gateway, mut events) = Gateway::new("tok".to_string(), UserStatus::Online, 0);
+        gateway
+            .event_sender()
+            .send(DispatchEvent::new("READY".to_string(), Value::Null))
+            .expect("a receiver is held");
+        assert_eq!(events.recv().await.unwrap().event_type, "READY");
     }
 
     /// Pins the limitation documented on [`CompressionKind`]. A real

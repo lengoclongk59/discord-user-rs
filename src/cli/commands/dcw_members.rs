@@ -1,7 +1,5 @@
 //! `discord dc member <CMD>` — guild member management.
 
-use std::io::{self, Write};
-
 use anyhow::Result;
 use clap::Subcommand;
 use serde_json::json;
@@ -238,17 +236,7 @@ pub async fn dispatch(ctx: &Ctx, cmd: MemberCmd) -> Result<()> {
             reason,
         } => {
             if !yes {
-                print!(
-                    "Kick user {} from guild {}? Type 'yes' to confirm: ",
-                    user, guild
-                );
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+                output::confirm(&format!("Kick user {} from guild {}?", user, guild))?;
             }
 
             let token = config::resolve_token(ctx.token_flag.clone())?;
@@ -295,17 +283,10 @@ pub async fn dispatch(ctx: &Ctx, cmd: MemberCmd) -> Result<()> {
         } => {
             let roles = parse_id_list(include_roles.as_deref());
             if !yes {
-                print!(
-                    "Prune members inactive {}+ days from guild {}? Type 'yes' to confirm: ",
+                output::confirm(&format!(
+                    "Prune members inactive {}+ days from guild {}?",
                     days, guild
-                );
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+                ))?;
             }
             let token = config::resolve_token(ctx.token_flag.clone())?;
             let api = WriteApi::new(&token);

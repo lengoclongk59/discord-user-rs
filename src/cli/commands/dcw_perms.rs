@@ -26,12 +26,16 @@ pub enum PermsCmd {
         #[arg(long, default_value = "0")]
         deny: String,
     },
-    /// Delete a permission overwrite from a channel (DELETE).
+    /// Delete a permission overwrite from a channel (DELETE; confirmation
+    /// prompt unless -y).
     Clear {
         /// Channel snowflake ID.
         channel: String,
         /// Role or member snowflake ID whose overwrite to remove.
         overwrite_id: String,
+        /// Skip confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// List permission overwrites for a channel (GET channel).
     List {
@@ -84,7 +88,14 @@ pub async fn dispatch(ctx: &Ctx, cmd: PermsCmd) -> Result<()> {
         PermsCmd::Clear {
             channel,
             overwrite_id,
+            yes,
         } => {
+            if !yes {
+                output::confirm(&format!(
+                    "Delete the permission overwrite for {} on channel {}?",
+                    overwrite_id, channel
+                ))?;
+            }
             api.perms_clear(&channel, &overwrite_id).await?;
             if ctx.json {
                 output::print_json(&serde_json::json!({

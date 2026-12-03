@@ -29,35 +29,61 @@ fn image_data_uri(path: &str) -> Result<String> {
     Ok(format!("data:{};base64,{}", mime, b64))
 }
 
+/// The `PATCH /users/@me` body for the supplied options. Discord checks
+/// `password` (the current one) on a username change.
+fn account_body(
+    username: Option<&str>,
+    password: Option<&str>,
+    global_name: Option<&str>,
+    avatar_path: Option<&str>,
+    banner_path: Option<&str>,
+    accent_color: Option<u32>,
+) -> Result<Map<String, Value>> {
+    let mut body = Map::new();
+    if let Some(u) = username {
+        body.insert("username".into(), json!(u));
+    }
+    if let Some(p) = password {
+        body.insert("password".into(), json!(p));
+    }
+    if let Some(g) = global_name {
+        body.insert("global_name".into(), json!(g));
+    }
+    if let Some(p) = avatar_path {
+        body.insert("avatar".into(), json!(image_data_uri(p)?));
+    }
+    if let Some(p) = banner_path {
+        body.insert("banner".into(), json!(image_data_uri(p)?));
+    }
+    if let Some(c) = accent_color {
+        body.insert("accent_color".into(), json!(c));
+    }
+    Ok(body)
+}
+
 impl WriteApi {
     /// `PATCH /users/@me` — edit account-level fields. Builds the body from
     /// only the supplied options; returns `None` (issuing no request) when
-    /// every option is absent.
+    /// every option is absent. `password` is the current password, which
+    /// Discord requires with `username`.
     pub async fn edit_account(
         &self,
         username: Option<&str>,
+        password: Option<&str>,
         global_name: Option<&str>,
         avatar_path: Option<&str>,
         banner_path: Option<&str>,
         accent_color: Option<u32>,
     ) -> Result<Option<Value>> {
-        let mut body = Map::new();
-        if let Some(u) = username {
-            body.insert("username".into(), json!(u));
-        }
-        if let Some(g) = global_name {
-            body.insert("global_name".into(), json!(g));
-        }
-        if let Some(p) = avatar_path {
-            body.insert("avatar".into(), json!(image_data_uri(p)?));
-        }
-        if let Some(p) = banner_path {
-            body.insert("banner".into(), json!(image_data_uri(p)?));
-        }
-        if let Some(c) = accent_color {
-            body.insert("accent_color".into(), json!(c));
-        }
-        if body.is_empty() {
+        let body = account_body(
+            username,
+            password,
+            global_name,
+            avatar_path,
+            banner_path,
+            accent_color,
+        )?;
+        if body.keys().all(|k| k == "password") {
             return Ok(None);
         }
         let result = self
@@ -167,5 +193,20 @@ impl WriteApi {
             .await
             .map(|_| ())
             .map_err(|e| anyhow!(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_username_change_carries_the_current_password() {
+        let body = account_body(Some("new"), Some("secret"), None, None, None, None).unwrap();
+        assert_eq!(body["username"], "new");
+        assert_eq!(
+            body["password"], "secret",
+            "Discord rejects the change without it"
+        );
     }
 }

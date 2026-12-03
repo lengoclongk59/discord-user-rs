@@ -22,12 +22,15 @@ pub enum DmGroupCmd {
         /// Recipient user ID (snowflake).
         user: String,
     },
-    /// Remove a recipient from a group DM.
+    /// Remove a recipient from a group DM (confirmation prompt unless -y).
     Remove {
         /// Group DM channel ID (snowflake).
         channel: String,
         /// Recipient user ID (snowflake).
         user: String,
+        /// Skip confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Rename a group DM.
     SetName {
@@ -77,7 +80,10 @@ pub async fn dispatch(ctx: &Ctx, cmd: DmGroupCmd) -> Result<()> {
             }
         }
 
-        DmGroupCmd::Remove { channel, user } => {
+        DmGroupCmd::Remove { channel, user, yes } => {
+            if !yes {
+                output::confirm(&format!("Remove {} from group DM {}?", user, channel))?;
+            }
             api.group_dm_remove_recipient(&channel, &user).await?;
             if ctx.json {
                 output::print_json(&serde_json::json!({ "channel": channel, "removed": user }));

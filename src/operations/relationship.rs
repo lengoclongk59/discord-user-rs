@@ -36,7 +36,7 @@ pub trait RelationshipOps: DiscordContext {
     /// # Errors
     /// Returns [`DiscordError::Http`] on HTTP failure.
     async fn add_relationship(&self, user_id: &UserId, type_: RelationshipType) -> Result<()> {
-        let payload = json!({ "type": type_ as u8 });
+        let payload = json!({ "type": u8::from(type_) });
         self.http()
             .put(
                 Route::AddRelationship {

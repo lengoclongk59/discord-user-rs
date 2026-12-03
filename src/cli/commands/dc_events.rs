@@ -14,7 +14,7 @@ pub async fn run(ctx: &Ctx, guild: &str) -> Result<()> {
     let guild_id = api.resolve_guild_id(guild).await?;
     let events = api.get_scheduled_events(&guild_id).await?;
 
-    if events.is_empty() {
+    if events.is_empty() && !ctx.json {
         output::dim("No scheduled events.");
         return Ok(());
     }

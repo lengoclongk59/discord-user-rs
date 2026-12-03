@@ -15,7 +15,7 @@ pub async fn run(ctx: &Ctx, guild: &str) -> Result<()> {
     let mut roles = api.get_guild_roles(&guild_id).await?;
     roles.sort_by_key(|r| std::cmp::Reverse(r.position));
 
-    if roles.is_empty() {
+    if roles.is_empty() && !ctx.json {
         output::dim("No roles.");
         return Ok(());
     }

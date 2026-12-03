@@ -4,8 +4,6 @@
 //! sound CRUD under `/guilds/{guild_id}/soundboard-sounds`, and sending a sound
 //! into a voice channel via `/channels/{channel_id}/send-soundboard-sound`.
 
-use std::io::{self, Write};
-
 use anyhow::{anyhow, Result};
 use clap::Subcommand;
 
@@ -213,17 +211,10 @@ pub async fn dispatch(ctx: &Ctx, cmd: SoundboardCmd) -> Result<()> {
             yes,
         } => {
             if !yes {
-                print!(
-                    "Delete soundboard sound {} from guild {}? Type 'yes' to confirm: ",
+                output::confirm(&format!(
+                    "Delete soundboard sound {} from guild {}?",
                     sound_id, guild
-                );
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+                ))?;
             }
             api.soundboard_delete(&guild, &sound_id).await?;
             if ctx.json {

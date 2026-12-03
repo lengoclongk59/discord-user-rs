@@ -4,11 +4,20 @@ use std::time::Duration;
 
 #[cfg(feature = "collector")]
 use async_stream;
+use chrono::DateTime;
 use rand::prelude::IndexedRandom;
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{context::DiscordContext, error::Result, route::Route, types::*};
+use super::paging;
+use crate::{
+    client::DiscordHttpClient,
+    context::DiscordContext,
+    error::{DiscordError, Result},
+    route::Route,
+    types::*,
+};
 
 // Endpoints added here that don't yet have a `Route` variant build URLs via
 // `format!` against `client::API_BASE` (private) so that another agent owning
@@ -449,7 +458,8 @@ pub trait GuildOps: DiscordContext {
             .await
     }
 
-    /// Ban a user with an audit log reason.
+    /// Ban a user with an audit log reason, sent as the documented
+    /// `X-Audit-Log-Reason` header (this endpoint's body takes no `reason`).
     async fn ban_with_reason(
         &self,
         guild_id: &GuildId,
@@ -457,7 +467,17 @@ pub trait GuildOps: DiscordContext {
         delete_message_seconds: u32,
         reason: &str,
     ) -> Result<()> {
-        self.http().put(Route::CreateGuildBan { guild_id: guild_id.get(), user_id: user_id.get() }, json!({ "delete_message_seconds": delete_message_seconds.min(604800), "reason": reason })).await
+        self.http()
+            .request_with_reason_no_response(
+                Method::PUT,
+                Route::CreateGuildBan {
+                    guild_id: guild_id.get(),
+                    user_id: user_id.get(),
+                },
+                Some(json!({ "delete_message_seconds": delete_message_seconds.min(604800) })),
+                Some(reason),
+            )
+            .await
     }
 
     /// Unban a user from the guild.
@@ -470,13 +490,26 @@ pub trait GuildOps: DiscordContext {
             .await
     }
 
-    /// Get all active bans for a guild.
+    /// Get all active bans for a guild, ascending by user id.
+    ///
+    /// Discord returns at most 1000 bans per request; this pages through
+    /// all of them.
     async fn get_bans(&self, guild_id: &GuildId) -> Result<Vec<Ban>> {
-        self.http()
-            .get(Route::GetGuildBans {
-                guild_id: guild_id.get(),
-            })
-            .await
+        const PAGE_SIZE: u32 = 1000;
+        let http = self.http();
+        let guild_id = guild_id.get();
+        paging::collect_after(
+            PAGE_SIZE as usize,
+            |after| {
+                http.get(Route::GetGuildBans {
+                    guild_id,
+                    after,
+                    limit: Some(PAGE_SIZE),
+                })
+            },
+            |ban: &Ban| ban.user.id.parse().ok(),
+        )
+        .await
     }
 
     /// Get a specific ban entry for a user.
@@ -540,9 +573,20 @@ pub trait GuildOps: DiscordContext {
 
     /// Get full guild members using "queryless search" scraping technique.
     ///
+    /// Pages through `POST /guilds/{guild.id}/members-search` (needs
+    /// `MANAGE_GUILD`) in join order, oldest first, until a short page. While
+    /// Discord is still indexing the guild, the request is retried after the
+    /// `retry_after` it reports, a bounded number of times.
+    ///
     /// # Arguments
     /// * `guild_id` - The guild to fetch members from
     /// * `max_members` - Optional limit on total members to prevent OOM (default: 100,000)
+    ///
+    /// # Errors
+    /// Returns [`DiscordError::Http`] on HTTP failure, an error with context
+    /// when a page cannot be parsed, and [`DiscordError::Other`] when the
+    /// index stays unavailable or pagination stops advancing. No partial list
+    /// is returned on error.
     async fn get_full_guild_members(
         &self,
         guild_id: &GuildId,
@@ -550,63 +594,10 @@ pub trait GuildOps: DiscordContext {
     ) -> Result<Vec<Member>> {
         let limit = max_members.unwrap_or(100_000);
         let mut all_members: Vec<Member> = Vec::new();
-        let mut cursor: Option<(String, String)> = None; // (guild_joined_at, user_id)
+        let mut cursor: Option<MemberSearchCursor> = None;
 
         loop {
-            let mut payload = json!({
-                "or_query": {},
-                "and_query": {},
-                "limit": 100
-            });
-
-            if let Some((ref ts, ref uid)) = cursor {
-                payload["after"] = json!({ "guild_joined_at": ts, "user_id": uid });
-            }
-
-            let response: Value = self
-                .http()
-                .post(
-                    Route::SearchGuildMembers {
-                        guild_id: guild_id.get(),
-                    },
-                    payload,
-                )
-                .await?;
-
-            let members: Vec<Member> = response
-                .get("members")
-                .map(|m| serde_json::from_value::<Vec<Member>>(m.clone()))
-                .transpose()
-                .unwrap_or_else(|e| {
-                    tracing::warn!("Failed to deserialize guild members: {}", e);
-                    Some(Vec::new())
-                })
-                .unwrap_or_default();
-
-            if members.is_empty() {
-                break;
-            }
-
-            // Use the last member's joined_at + user_id as the pagination cursor
-            if let Some(last) = members.last() {
-                let user_id = last
-                    .user
-                    .as_ref()
-                    .map(|u| u.id.clone())
-                    .or_else(|| last.user_id.clone())
-                    .ok_or_else(|| {
-                        crate::error::DiscordError::Other(
-                            "Missing user_id in guild member pagination response".to_string(),
-                        )
-                    })?;
-                let joined_at = last.joined_at.clone().ok_or_else(|| {
-                    crate::error::DiscordError::Other(
-                        "Missing joined_at in guild member pagination response".to_string(),
-                    )
-                })?;
-                cursor = Some((joined_at, user_id));
-            }
-
+            let members = fetch_member_search_page(self.http(), guild_id, cursor.as_ref()).await?;
             let member_count = members.len();
             all_members.extend(members);
 
@@ -620,10 +611,14 @@ pub trait GuildOps: DiscordContext {
                 break;
             }
 
-            // If we got fewer than 100, we're done
-            if member_count < 100 {
+            // A short page is the last one.
+            if member_count < MEMBER_SEARCH_PAGE_SIZE {
                 break;
             }
+            let Some(last) = all_members.last() else {
+                break;
+            };
+            cursor = Some(next_member_search_cursor(cursor.as_ref(), last)?);
 
             // Small delay to avoid rate limiting
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -639,11 +634,17 @@ pub trait GuildOps: DiscordContext {
     /// Only fields present in `req` are sent in the PATCH body.
     ///
     /// # Example
-    /// ```ignore
-    /// guild_ops.edit_guild_member(
+    /// ```no_run
+    /// use discord_user::operations::GuildOps;
+    /// use discord_user::{EditGuildMemberRequest, GuildId, UserId};
+    ///
+    /// # async fn example(user: &discord_user::DiscordUser, guild_id: GuildId, user_id: UserId) -> discord_user::Result<()> {
+    /// user.edit_guild_member(
     ///     &guild_id, &user_id,
     ///     EditGuildMemberRequest { nick: Some("NewNick".into()), ..Default::default() },
     /// ).await?;
+    /// # Ok(())
+    /// # }
     /// ```
     async fn edit_guild_member(
         &self,
@@ -689,52 +690,33 @@ pub trait GuildOps: DiscordContext {
 
     /// Lazily iterate all members of a guild as an async Stream.
     ///
-    /// Paginates using the `after` cursor (guild_joined_at + user_id) in pages
-    /// of 100, yielding each member individually.  The stream ends when the API
-    /// returns fewer members than requested.
+    /// Pages through `members-search` like [`get_full_guild_members`] (join
+    /// order, oldest first, pages of 100), yielding each member individually.
+    /// The stream ends when the API returns fewer members than requested.
     ///
     /// Requires the `collector` feature flag.
     ///
+    /// [`get_full_guild_members`]: GuildOps::get_full_guild_members
+    ///
     /// # Errors
-    /// Each item is a `Result<Member, DiscordError>`.  HTTP failures are
-    /// propagated as stream items.
+    /// Each item is a `Result<Member, DiscordError>`. HTTP, parse and
+    /// pagination failures are yielded as an error item that ends the stream.
     #[cfg(feature = "collector")]
     fn guild_members_iter<'a>(
         &'a self,
         guild_id: &'a GuildId,
     ) -> impl futures::Stream<Item = crate::error::Result<Member>> + 'a {
         async_stream::try_stream! {
-            let mut cursor: Option<(String, String)> = None; // (guild_joined_at, user_id)
+            let mut cursor: Option<MemberSearchCursor> = None;
             loop {
-                let mut payload = json!({
-                    "or_query": {},
-                    "and_query": {},
-                    "limit": 100
-                });
-                if let Some((ref ts, ref uid)) = cursor {
-                    payload["after"] = json!({ "guild_joined_at": ts, "user_id": uid });
-                }
-                let response: serde_json::Value = self.http()
-                    .post(Route::SearchGuildMembers { guild_id: guild_id.get() }, payload)
-                    .await?;
-                let members: Vec<Member> = response.get("members")
-                    .map(|m| serde_json::from_value::<Vec<Member>>(m.clone()))
-                    .transpose()
-                    .unwrap_or_else(|e| {
-                        tracing::warn!("Failed to deserialize guild members in iter: {}", e);
-                        Some(Vec::new())
-                    })
-                    .unwrap_or_default();
-                let done = members.len() < 100;
+                let members =
+                    fetch_member_search_page(self.http(), guild_id, cursor.as_ref()).await?;
+                let done = members.len() < MEMBER_SEARCH_PAGE_SIZE;
                 // Update cursor before consuming the page
-                if let Some(last) = members.last() {
-                    let user_id = last.user.as_ref()
-                        .map(|u| u.id.clone())
-                        .or_else(|| last.user_id.clone())
-                        .ok_or_else(|| crate::error::DiscordError::Other("Missing user_id in guild member pagination response".to_string()))?;
-                    let joined_at = last.joined_at.clone()
-                        .ok_or_else(|| crate::error::DiscordError::Other("Missing joined_at in guild member pagination response".to_string()))?;
-                    cursor = Some((joined_at, user_id));
+                if !done {
+                    if let Some(last) = members.last() {
+                        cursor = Some(next_member_search_cursor(cursor.as_ref(), last)?);
+                    }
                 }
                 for member in members {
                     yield member;
@@ -752,27 +734,40 @@ pub trait GuildOps: DiscordContext {
     /// Ban up to 200 users from a guild in a single call.
     ///
     /// `delete_message_seconds` is clamped to Discord's 0-604800 range when
-    /// supplied. Returns lists of users that were banned and users that
+    /// supplied. `reason` goes to the audit log as the `X-Audit-Log-Reason`
+    /// header. Returns lists of users that were banned and users that
     /// failed (already banned, missing permissions, etc.).
     ///
     /// `POST /guilds/{guild.id}/bulk-ban`
+    ///
+    /// # Errors
+    /// Returns [`DiscordError::InvalidRequest`], without sending anything,
+    /// when `user_ids` holds more than 200 ids.
     async fn bulk_ban(
         &self,
         guild_id: &GuildId,
         user_ids: Vec<String>,
         delete_message_seconds: Option<u32>,
+        reason: Option<&str>,
     ) -> Result<BulkBanResponse> {
-        let user_ids: Vec<String> = user_ids.into_iter().take(200).collect();
+        if user_ids.len() > 200 {
+            return Err(DiscordError::InvalidRequest(format!(
+                "bulk ban takes at most 200 user ids, got {}",
+                user_ids.len()
+            )));
+        }
         let mut body = json!({ "user_ids": user_ids });
         if let Some(secs) = delete_message_seconds {
             body["delete_message_seconds"] = json!(secs.min(604800));
         }
         self.http()
-            .post(
+            .request_with_reason(
+                Method::POST,
                 Route::BulkBan {
                     guild_id: guild_id.get(),
                 },
-                body,
+                Some(body),
+                reason,
             )
             .await
     }
@@ -1236,7 +1231,8 @@ pub trait GuildOps: DiscordContext {
     ///
     /// When `compute_prune_count` is `false`, Discord returns `{ "pruned":
     /// null }` immediately and runs the prune asynchronously — preferred for
-    /// large guilds.
+    /// large guilds. `reason` goes to the audit log as the
+    /// `X-Audit-Log-Reason` header.
     ///
     /// `POST /guilds/{guild.id}/prune`
     async fn begin_guild_prune(
@@ -1258,17 +1254,16 @@ pub trait GuildOps: DiscordContext {
             let role_ids: Vec<String> = roles.iter().map(|r| r.get().to_string()).collect();
             body.insert("include_roles".into(), json!(role_ids));
         }
-        if let Some(r) = reason {
-            body.insert("reason".into(), json!(r));
-        }
         self.http()
-            .post(
+            .request_with_reason(
+                Method::POST,
                 Route::GuildPrune {
                     guild_id: guild_id.get(),
                     days: None,
                     include_roles: None,
                 },
-                Value::Object(body),
+                Some(Value::Object(body)),
+                reason,
             )
             .await
     }
@@ -1320,5 +1315,350 @@ pub trait GuildOps: DiscordContext {
                 role_id: role_id.get(),
             })
             .await
+    }
+}
+
+// ---------------------------------------------------------------------
+// `POST /guilds/{guild.id}/members-search` paging
+// ---------------------------------------------------------------------
+
+/// Members requested per `members-search` page (the API allows 1-1000).
+const MEMBER_SEARCH_PAGE_SIZE: usize = 100;
+/// Member Sort Type `JOINED_AT_ASC`. With it, `after` moves to later-joined
+/// members; the docs do not say how `after` combines with the default
+/// `JOINED_AT_DESC`.
+const MEMBER_SEARCH_SORT_JOINED_AT_ASC: u8 = 2;
+/// JSON error code of the 202 "Index not yet available" response.
+const MEMBER_SEARCH_INDEX_NOT_READY: u64 = 110_000;
+/// Requests per page while the guild's member index is still being built.
+const MEMBER_SEARCH_INDEX_ATTEMPTS: u32 = 5;
+/// Longest index wait honoured; mirrors the HTTP client's rate-limit cap.
+const MEMBER_SEARCH_MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// `members-search` pagination filter: the last member of the previous page.
+#[derive(Debug, PartialEq, Serialize)]
+struct MemberSearchCursor {
+    /// Unix timestamp in milliseconds of when the member joined the guild.
+    guild_joined_at: i64,
+    user_id: String,
+}
+
+/// A parsed `members-search` response.
+#[derive(Debug)]
+enum MemberSearchResponse {
+    Page(Vec<Member>),
+    /// 202 with code 110000: the guild is not indexed yet.
+    IndexNotReady {
+        retry_after: Duration,
+    },
+}
+
+/// The documented `members-search` body; the count fields are not needed.
+#[derive(Deserialize)]
+struct MemberSearchPage {
+    members: Vec<SupplementalMember>,
+}
+
+/// A supplemental guild member: the member plus how it joined.
+#[derive(Deserialize)]
+struct SupplementalMember {
+    member: Member,
+    /// The member's user id, which the pagination cursor needs when
+    /// `member.user` is absent.
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+fn member_search_body(after: Option<&MemberSearchCursor>) -> Value {
+    let mut body = json!({
+        "or_query": {},
+        "and_query": {},
+        "limit": MEMBER_SEARCH_PAGE_SIZE,
+        "sort": MEMBER_SEARCH_SORT_JOINED_AT_ASC,
+    });
+    if let Some(cursor) = after {
+        body["after"] = json!(cursor);
+    }
+    body
+}
+
+fn parse_member_search_response(response: Value) -> Result<MemberSearchResponse> {
+    use crate::error::WithContext;
+
+    if response.get("code").and_then(Value::as_u64) == Some(MEMBER_SEARCH_INDEX_NOT_READY) {
+        // The docs say to retry after a short delay when `retry_after` is
+        // missing or 0.
+        let retry_after = response
+            .get("retry_after")
+            .and_then(Value::as_f64)
+            .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+            .filter(|wait| !wait.is_zero())
+            .unwrap_or(Duration::from_secs(5));
+        return Ok(MemberSearchResponse::IndexNotReady { retry_after });
+    }
+    let page: MemberSearchPage = serde_json::from_value(response)
+        .context("members-search response is not a page of guild members")?;
+    let members: Vec<Member> = page
+        .members
+        .into_iter()
+        .map(|item| {
+            let mut member = item.member;
+            if member.user_id.is_none() {
+                member.user_id = item.user_id;
+            }
+            member
+        })
+        .collect();
+    Ok(MemberSearchResponse::Page(members))
+}
+
+/// Builds the cursor that follows `last`, rejecting one that does not move
+/// past `previous` (that page would be fetched again forever).
+fn next_member_search_cursor(
+    previous: Option<&MemberSearchCursor>,
+    last: &Member,
+) -> Result<MemberSearchCursor> {
+    let user_id = last
+        .user
+        .as_ref()
+        .map(|u| u.id.clone())
+        .or_else(|| last.user_id.clone())
+        .ok_or_else(|| {
+            DiscordError::Other("Missing user_id in guild member pagination response".to_string())
+        })?;
+    let joined_at = last.joined_at.as_deref().ok_or_else(|| {
+        DiscordError::Other("Missing joined_at in guild member pagination response".to_string())
+    })?;
+    let guild_joined_at = DateTime::parse_from_rfc3339(joined_at)
+        .map_err(|e| {
+            DiscordError::Other(format!(
+                "Invalid joined_at {joined_at:?} in guild member pagination response: {e}"
+            ))
+        })?
+        .timestamp_millis();
+    let cursor = MemberSearchCursor {
+        guild_joined_at,
+        user_id,
+    };
+    if let Some(previous) = previous {
+        if cursor == *previous || cursor.guild_joined_at < previous.guild_joined_at {
+            return Err(DiscordError::Other(format!(
+                "members-search pagination did not advance past user {}",
+                previous.user_id
+            )));
+        }
+    }
+    Ok(cursor)
+}
+
+/// Fetches one `members-search` page, waiting out a bounded number of
+/// "index not yet available" responses.
+async fn fetch_member_search_page(
+    http: &DiscordHttpClient,
+    guild_id: &GuildId,
+    after: Option<&MemberSearchCursor>,
+) -> Result<Vec<Member>> {
+    let mut attempt = 1;
+    loop {
+        let response: Value = http
+            .post(
+                Route::SearchGuildMembers {
+                    guild_id: guild_id.get(),
+                },
+                member_search_body(after),
+            )
+            .await?;
+        match parse_member_search_response(response)? {
+            MemberSearchResponse::Page(members) => return Ok(members),
+            MemberSearchResponse::IndexNotReady { retry_after }
+                if attempt < MEMBER_SEARCH_INDEX_ATTEMPTS
+                    && retry_after <= MEMBER_SEARCH_MAX_WAIT =>
+            {
+                tracing::debug!(
+                    "members-search index for guild {} not ready, retrying in {:?}",
+                    guild_id.get(),
+                    retry_after
+                );
+                tokio::time::sleep(retry_after).await;
+                attempt += 1;
+            }
+            MemberSearchResponse::IndexNotReady { retry_after } => {
+                return Err(DiscordError::Other(format!(
+                    "members-search index for guild {} is not yet available after {attempt} \
+                     attempt(s); retry after {retry_after:?}",
+                    guild_id.get()
+                )));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `members-search` response shaped like the documented one: each item
+    /// of `members` is a supplemental guild member wrapping the member.
+    fn search_response() -> Value {
+        json!({
+            "guild_id": "1",
+            "members": [
+                {
+                    "member": {
+                        "user": { "id": "10", "username": "first", "discriminator": "0" },
+                        "roles": ["5"],
+                        "joined_at": "2021-01-01T00:00:00.123000+00:00",
+                        "deaf": false,
+                        "mute": false
+                    },
+                    "join_source_type": 5,
+                    "source_invite_code": "abc",
+                    "inviter_id": "3"
+                },
+                {
+                    "member": {
+                        "user": { "id": "11", "username": "second", "discriminator": "0" },
+                        "roles": [],
+                        "joined_at": "2021-01-02T00:00:00+00:00"
+                    },
+                    "join_source_type": 1
+                }
+            ],
+            "page_result_count": 2,
+            "total_result_count": 2
+        })
+    }
+
+    fn page(response: Value) -> Vec<Member> {
+        match parse_member_search_response(response) {
+            Ok(MemberSearchResponse::Page(members)) => members,
+            other => panic!("expected a page of members, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_response_unwraps_supplemental_members() {
+        let members = page(search_response());
+        assert_eq!(members.len(), 2);
+        let first = &members[0];
+        assert_eq!(first.user.as_ref().map(|u| u.id.as_str()), Some("10"));
+        assert_eq!(first.roles, ["5"]);
+        assert_eq!(
+            first.joined_at.as_deref(),
+            Some("2021-01-01T00:00:00.123000+00:00")
+        );
+        assert_eq!(members[1].user.as_ref().map(|u| u.id.as_str()), Some("11"));
+    }
+
+    #[test]
+    fn search_response_takes_user_id_from_the_wrapper() {
+        let members = page(json!({
+            "members": [{
+                "user_id": "12",
+                "member": { "roles": [], "joined_at": "2021-01-03T00:00:00+00:00" }
+            }]
+        }));
+        let cursor = next_member_search_cursor(None, &members[0])
+            .expect("the wrapper's user_id makes a cursor");
+        assert_eq!(cursor.user_id, "12");
+    }
+
+    #[test]
+    fn search_response_without_members_is_an_error() {
+        let result = parse_member_search_response(json!({ "message": "?", "code": 0 }));
+        assert!(result.is_err(), "got {result:?}");
+    }
+
+    #[test]
+    fn search_response_with_malformed_member_is_an_error() {
+        let bare_member = json!({ "members": [{ "roles": [], "joined_at": "x" }] });
+        assert!(parse_member_search_response(bare_member).is_err());
+        let bad_roles = json!({ "members": [{ "member": { "roles": "5" } }] });
+        assert!(parse_member_search_response(bad_roles).is_err());
+    }
+
+    #[test]
+    fn search_response_reports_index_not_ready() {
+        let body = |retry_after: Value| {
+            json!({
+                "message": "Index not yet available. Try again later",
+                "code": 110000,
+                "documents_indexed": 0,
+                "retry_after": retry_after
+            })
+        };
+        let wait = |response: Value| match parse_member_search_response(response) {
+            Ok(MemberSearchResponse::IndexNotReady { retry_after }) => retry_after,
+            other => panic!("expected IndexNotReady, got {other:?}"),
+        };
+        assert_eq!(wait(body(json!(15))), Duration::from_secs(15));
+        assert_eq!(
+            wait(body(json!(0))),
+            Duration::from_secs(5),
+            "0 means a short delay"
+        );
+        assert_eq!(wait(body(Value::Null)), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn cursor_uses_unix_millis_and_user_id() {
+        let members = page(search_response());
+        let cursor = next_member_search_cursor(None, &members[0]).expect("valid member");
+        assert_eq!(
+            cursor,
+            MemberSearchCursor {
+                guild_joined_at: 1_609_459_200_123,
+                user_id: "10".to_string(),
+            }
+        );
+        let deduplicated = Member {
+            user_id: Some("11".to_string()),
+            joined_at: Some("2021-01-02T00:00:00+00:00".to_string()),
+            ..Default::default()
+        };
+        let cursor = next_member_search_cursor(None, &deduplicated).expect("valid member");
+        assert_eq!(cursor.user_id, "11", "falls back to member.user_id");
+    }
+
+    #[test]
+    fn cursor_must_move_forward() {
+        let members = page(search_response());
+        let first = next_member_search_cursor(None, &members[0]).expect("valid member");
+        let second = next_member_search_cursor(Some(&first), &members[1]).expect("later member");
+        assert!(
+            next_member_search_cursor(Some(&second), &members[1]).is_err(),
+            "a repeated cursor would fetch the same page forever"
+        );
+        assert!(
+            next_member_search_cursor(Some(&second), &members[0]).is_err(),
+            "pages are sorted by join time ascending, so the cursor cannot go back"
+        );
+    }
+
+    #[test]
+    fn cursor_needs_joined_at() {
+        let member = Member {
+            user_id: Some("10".to_string()),
+            ..Default::default()
+        };
+        assert!(next_member_search_cursor(None, &member).is_err());
+    }
+
+    #[test]
+    fn search_body_sorts_ascending_and_sends_cursor() {
+        let first = member_search_body(None);
+        assert_eq!(first["sort"], 2, "JOINED_AT_ASC");
+        assert_eq!(first["limit"], MEMBER_SEARCH_PAGE_SIZE);
+        assert!(first.get("after").is_none());
+
+        let cursor = MemberSearchCursor {
+            guild_joined_at: 1_609_459_200_123,
+            user_id: "10".to_string(),
+        };
+        let next = member_search_body(Some(&cursor));
+        assert_eq!(
+            next["after"],
+            json!({ "guild_joined_at": 1_609_459_200_123_i64, "user_id": "10" })
+        );
     }
 }

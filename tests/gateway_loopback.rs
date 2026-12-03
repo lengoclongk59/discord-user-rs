@@ -86,6 +86,21 @@ impl Server {
     }
 }
 
+/// A `ws://` URL (no path) where every connection is accepted and dropped
+/// at once, so each WebSocket handshake fails. Unlike a port that was bound
+/// and closed, the address stays taken, so no other test can be handed it
+/// while this one runs.
+async fn failing_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    url
+}
+
 struct Conn {
     ws: WebSocketStream<TcpStream>,
     /// Path and query the client asked for.
@@ -652,6 +667,139 @@ async fn connect_without_a_credential_fails() {
         .is_none());
 }
 
+#[tokio::test]
+async fn a_failed_connect_leaves_the_gateway_stopped() {
+    let dead_url = failing_url().await;
+    let (mut gw, _rx) = gateway(&dead_url);
+    let mut events = gw.frames(FrameBuffer::Unbounded).unwrap();
+
+    assert!(gw.connect().await.is_err());
+
+    assert_eq!(
+        gw.stage().await,
+        ConnectionStage::Disconnected,
+        "no supervisor runs to move the stage on"
+    );
+    assert_eq!(next_status(&mut events).await.0, GatewayStatus::Connecting);
+    assert_eq!(next_status(&mut events).await.0, GatewayStatus::Stopped);
+    assert!(
+        timeout(WAIT, events.recv()).await.unwrap().is_none(),
+        "the stream closes after Stopped"
+    );
+}
+
+#[tokio::test]
+async fn a_second_connect_leaves_the_new_connection_alone() {
+    let server = Server::bind().await;
+    let (mut gw, _rx) = gateway(&server.url);
+    let mut events = gw.frames(FrameBuffer::Unbounded).unwrap();
+    let (connected, mut first) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    first.identify_and_ready("sess-1", "ws://127.0.0.1:9").await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    let (connected, mut second) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+
+    // The replaced supervisor ends the stream it was started with ...
+    assert_eq!(next_status(&mut events).await.0, GatewayStatus::Connecting);
+    assert_eq!(next_status(&mut events).await.0, GatewayStatus::Live);
+    assert_eq!(
+        next_status(&mut events).await,
+        (GatewayStatus::Stopped, Some("shutdown".to_string()))
+    );
+    assert!(timeout(WAIT, events.recv()).await.unwrap().is_none());
+    // ... and no longer closes the writer of the connection that replaced it.
+    second.hello(QUIET_INTERVAL_MS).await;
+    assert_eq!(second.recv_op(2).await["d"]["token"], TOKEN);
+    assert!(gw.is_connected().await);
+
+    gw.disconnect().await;
+}
+
+/// Holds the first IDENTIFY until `release` is notified.
+#[derive(Default)]
+struct SlowFirstIdentify {
+    calls: AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
+impl GatewayHooks for SlowFirstIdentify {
+    fn identify<'a>(
+        &'a self,
+        token: &'a str,
+        defaults: &'a IdentifyDefaults,
+    ) -> BoxFuture<'a, Value> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.release.notified().await;
+            }
+            defaults.payload(token).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_second_connect_closes_the_old_socket_before_a_slow_identify_uses_it() {
+    let server = Server::bind().await;
+    let hooks = Arc::new(SlowFirstIdentify::default());
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_hooks(hooks.clone());
+    let (connected, mut first) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    first.hello(QUIET_INTERVAL_MS).await;
+    let deadline = Instant::now() + WAIT;
+    while hooks.calls.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the IDENTIFY hook never ran");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (connected, mut second) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    hooks.release.notify_one();
+
+    // A second session would cost IDENTIFY quota and push a stale READY.
+    let frame = timeout(WAIT, first.ws.next())
+        .await
+        .expect("the old socket was left open");
+    assert!(
+        matches!(frame, Some(Ok(Message::Close(_))) | Some(Err(_)) | None),
+        "the old supervisor identified on its socket: {frame:?}"
+    );
+    second.hello(QUIET_INTERVAL_MS).await;
+    assert_eq!(second.recv_op(2).await["d"]["token"], TOKEN);
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn disconnect_while_reconnecting_leaves_the_gateway_stopped() {
+    let server = Server::bind().await;
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_hooks(Arc::new(QuickReconnect));
+    let mut events = gw.frames(FrameBuffer::Unbounded).unwrap();
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    conn.identify_and_ready("sess-1", "ws://127.0.0.1:9").await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    // Every reconnect fails from here on.
+    drop(server);
+    conn.close(4009).await;
+    wait_for_stage(&gw, ConnectionStage::Connecting).await;
+    gw.disconnect().await;
+
+    loop {
+        let (status, detail) = next_status(&mut events).await;
+        if status == GatewayStatus::Stopped {
+            assert_eq!(detail.as_deref(), Some("shutdown"));
+            break;
+        }
+    }
+    // The supervisor has published its final state by now.
+    assert_eq!(gw.stage().await, ConnectionStage::Disconnected);
+}
+
 /// Sends fms-dash's IDENTIFY shape and stops on any 4000.
 struct LinuxClient;
 
@@ -784,6 +932,226 @@ async fn bounded_stream_counts_drops_and_never_stalls_the_reader() {
     let GatewayEvent::Frame { s: Some(202), .. } = next_gateway_event(&mut events).await else {
         panic!("expected the next frame")
     };
+
+    gw.disconnect().await;
+}
+
+// ── Presence survives the connection's lifecycle ────────────────────────────
+
+fn presence(status: &str) -> Value {
+    json!({ "status": status, "since": 0, "activities": [], "afk": false })
+}
+
+#[tokio::test]
+async fn a_presence_set_before_identify_rides_in_identify_not_in_op_3() {
+    let server = Server::bind().await;
+    let (mut gw, _rx, mut conn) = start(&server).await;
+
+    gw.update_presence(presence("invisible")).await.unwrap();
+    conn.hello(QUIET_INTERVAL_MS).await;
+    // recv_op fails on any frame other than a heartbeat before IDENTIFY, so
+    // an early op 3 (which Discord answers with close 4003) fails the test.
+    let identify = conn.recv_op(2).await;
+    assert_eq!(identify["d"]["presence"]["status"], "invisible");
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_presence_set_during_identify_goes_out_once_ready() {
+    let server = Server::bind().await;
+    let (mut gw, _rx, mut conn) = start(&server).await;
+
+    conn.hello(QUIET_INTERVAL_MS).await;
+    let identify = conn.recv_op(2).await;
+    assert_eq!(identify["d"]["presence"]["status"], "online");
+    gw.update_presence(presence("dnd")).await.unwrap();
+    conn.ready("sess-1", "ws://127.0.0.1:9").await;
+    let update = conn.recv_op(3).await;
+    assert_eq!(update["d"]["status"], "dnd");
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_new_session_keeps_the_presence_set_on_the_old_one() {
+    let server = Server::bind().await;
+    let (mut gw, _rx, mut conn) = start(&server).await;
+    conn.identify_and_ready("sess-1", "ws://127.0.0.1:9").await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    gw.update_presence(presence("idle")).await.unwrap();
+    let live = conn.recv_op(3).await;
+    assert_eq!(
+        live["d"]["status"], "idle",
+        "a live connection sends at once"
+    );
+
+    conn.close(4009).await;
+    let mut conn = server
+        .accept_within(Duration::from_secs(8))
+        .await
+        .expect("no re-IDENTIFY");
+    conn.hello(QUIET_INTERVAL_MS).await;
+    let identify = conn.recv_op(2).await;
+    assert_eq!(
+        identify["d"]["presence"]["status"], "idle",
+        "the new session must not fall back to the configured status"
+    );
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_presence_needs_a_connected_gateway() {
+    let server = Server::bind().await;
+    let (gw, _rx) = gateway(&server.url);
+    let result = gw.update_presence(presence("idle")).await;
+    assert!(
+        matches!(result, Err(DiscordError::NotInitialized)),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_session_sends_the_presence_again() {
+    let server = Server::bind().await;
+    let resume_server = Server::bind().await;
+    let (mut gw, _rx, mut conn) = start(&server).await;
+    conn.identify_and_ready("sess-1", &resume_server.bare_url())
+        .await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+    gw.update_presence(presence("idle")).await.unwrap();
+    conn.recv_op(3).await;
+
+    // The connection may have died before Discord read that op 3, and a
+    // RESUME carries no presence.
+    conn.send(json!({ "op": 7, "d": null })).await;
+    let mut conn = resume_server.accept().await;
+    conn.hello(QUIET_INTERVAL_MS).await;
+    conn.recv_op(6).await;
+    conn.dispatch("RESUMED", 2, json!({})).await;
+    let again = conn.recv_op(3).await;
+    assert_eq!(again["d"]["status"], "idle");
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_stopped_gateway_refuses_a_presence() {
+    let server = Server::bind().await;
+    let (mut gw, _rx, mut conn) = start(&server).await;
+    conn.hello(QUIET_INTERVAL_MS).await;
+    conn.recv_op(2).await;
+
+    assert!(
+        matches!(
+            gw.update_presence(json!({ "op": 3, "d": presence("idle") }))
+                .await,
+            Err(DiscordError::InvalidRequest(_))
+        ),
+        "a whole op-3 frame is not a presence"
+    );
+
+    conn.close(4004).await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match gw.update_presence(presence("idle")).await {
+            Err(DiscordError::NotInitialized) => break,
+            other => assert!(
+                Instant::now() < deadline,
+                "a stopped supervisor never sends it, got {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    gw.disconnect().await;
+}
+
+// ── The end of a connection ─────────────────────────────────────────────────
+
+/// A backoff long enough to observe the gateway while it waits.
+struct SlowReconnect;
+
+impl GatewayHooks for SlowReconnect {
+    fn delay(
+        &self,
+        _cause: ReconnectCause,
+        backoff: Duration,
+        _held: bool,
+        _rand: f64,
+    ) -> (Duration, Duration) {
+        (Duration::from_millis(1_500), backoff)
+    }
+}
+
+#[tokio::test]
+async fn an_ended_connection_is_closed_before_the_backoff() {
+    let server = Server::bind().await;
+    let resume_server = Server::bind().await;
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_hooks(Arc::new(SlowReconnect));
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    conn.identify_and_ready("sess-1", &resume_server.bare_url())
+        .await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    conn.send(json!({ "op": 7, "d": null })).await;
+
+    match timeout(WAIT, conn.ws.next()).await {
+        Ok(Some(Ok(Message::Close(Some(frame))))) => assert_eq!(
+            u16::from(frame.code),
+            4000,
+            "1000 and 1001 would end the session"
+        ),
+        other => panic!("expected a close frame before the backoff, got {other:?}"),
+    }
+    assert!(!gw.is_connected().await);
+    let sent = gw.send_raw(json!({ "op": 1, "d": null })).await;
+    assert!(
+        matches!(sent, Err(DiscordError::GatewayConnection(_))),
+        "a send while reconnecting reports that it went nowhere: {sent:?}"
+    );
+    gw.update_presence(presence("dnd")).await.unwrap();
+
+    let mut conn = resume_server.accept().await;
+    conn.hello(QUIET_INTERVAL_MS).await;
+    conn.recv_op(6).await;
+    conn.dispatch("RESUMED", 2, json!({})).await;
+    assert_eq!(
+        conn.recv_op(3).await["d"]["status"],
+        "dnd",
+        "a presence set during the backoff goes out once resumed"
+    );
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn an_unreachable_resume_host_falls_back_to_the_base_url() {
+    let server = Server::bind().await;
+    let dead_resume_url = failing_url().await;
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_hooks(Arc::new(QuickReconnect));
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    conn.identify_and_ready("sess-1", &dead_resume_url).await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    conn.send(json!({ "op": 7, "d": null })).await;
+
+    let mut conn = server
+        .accept_within(Duration::from_secs(8))
+        .await
+        .expect("the reconnect never came back to the base URL");
+    conn.hello(QUIET_INTERVAL_MS).await;
+    assert_eq!(
+        conn.recv_op(6).await["d"]["session_id"],
+        "sess-1",
+        "the session is kept"
+    );
 
     gw.disconnect().await;
 }

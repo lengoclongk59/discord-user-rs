@@ -1,7 +1,5 @@
 //! `discord dc guild ...` — guild settings & own membership.
 
-use std::io::{self, Write};
-
 use anyhow::Result;
 use clap::Subcommand;
 
@@ -195,14 +193,7 @@ pub async fn dispatch(ctx: &Ctx, cmd: GuildCmd) -> Result<()> {
 
         GuildCmd::Leave { guild, yes } => {
             if !yes {
-                print!("Leave guild {}? Type 'yes' to confirm: ", guild);
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+                output::confirm(&format!("Leave guild {}?", guild))?;
             }
             api.guild_leave(&guild).await?;
             if ctx.json {
@@ -272,13 +263,11 @@ pub async fn dispatch(ctx: &Ctx, cmd: GuildCmd) -> Result<()> {
             integration_id,
             yes,
         } => {
-            if !yes
-                && !output::confirm(&format!(
+            if !yes {
+                output::confirm(&format!(
                     "Delete integration {} from guild {}?",
                     integration_id, guild
-                ))?
-            {
-                return Ok(());
+                ))?;
             }
             api.guild_integration_delete(&guild, &integration_id)
                 .await?;
@@ -325,9 +314,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: GuildCmd) -> Result<()> {
         }
 
         GuildCmd::TemplateDelete { guild, code, yes } => {
-            if !yes && !output::confirm(&format!("Delete template {} from guild {}?", code, guild))?
-            {
-                return Ok(());
+            if !yes {
+                output::confirm(&format!("Delete template {} from guild {}?", code, guild))?;
             }
             let result = api.guild_template_delete(&guild, &code).await?;
             if ctx.json {
