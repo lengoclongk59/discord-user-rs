@@ -1,12 +1,17 @@
 //! `discord dc friend ...` — relationship management (friends / block).
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::Subcommand;
 
-use crate::cli::api::WriteApi;
+use crate::cli::api::{Api, WriteApi};
 use crate::cli::commands::Ctx;
 use crate::cli::config;
 use crate::cli::output;
+use crate::cli::types::RelationshipDto;
+
+/// Relationship types from `GET /users/@me/relationships`.
+const BLOCKED: u8 = 2;
+const INCOMING_REQUEST: u8 = 3;
 
 #[derive(Subcommand, Debug)]
 pub enum FriendCmd {
@@ -29,15 +34,22 @@ pub enum FriendCmd {
     },
 
     /// Remove a friend or cancel an outgoing friend request by user ID
+    /// (confirmation prompt unless -y)
     Remove {
         /// User ID (snowflake) to unfriend or cancel request for
         user: String,
+        /// Skip confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 
-    /// Block a user by user ID
+    /// Block a user by user ID (confirmation prompt unless -y)
     Block {
         /// User ID (snowflake) to block
         user: String,
+        /// Skip confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 
     /// Unblock a user by user ID
@@ -79,6 +91,11 @@ pub async fn dispatch(ctx: &Ctx, cmd: FriendCmd) -> Result<()> {
         }
 
         FriendCmd::Accept { user } => {
+            // The same PUT sends a new request when none is pending.
+            let relationships = Api::new(&token).get_relationships().await?;
+            if relationship_type(&relationships, &user) != Some(INCOMING_REQUEST) {
+                bail!("no pending friend request from user {user}; `dc friend add` sends one");
+            }
             api.friend_add(&user).await?;
             if ctx.json {
                 output::print_json(&serde_json::json!({ "accepted": user }));
@@ -87,7 +104,15 @@ pub async fn dispatch(ctx: &Ctx, cmd: FriendCmd) -> Result<()> {
             }
         }
 
-        FriendCmd::Remove { user } => {
+        FriendCmd::Remove { user, yes } => {
+            if !yes
+                && !output::confirm(&format!(
+                    "Remove friend / cancel request for user {}?",
+                    user
+                ))?
+            {
+                return Ok(());
+            }
             api.friend_remove(&user).await?;
             if ctx.json {
                 output::print_json(&serde_json::json!({ "removed": user }));
@@ -99,7 +124,10 @@ pub async fn dispatch(ctx: &Ctx, cmd: FriendCmd) -> Result<()> {
             }
         }
 
-        FriendCmd::Block { user } => {
+        FriendCmd::Block { user, yes } => {
+            if !yes && !output::confirm(&format!("Block user {}?", user))? {
+                return Ok(());
+            }
             api.friend_block(&user).await?;
             if ctx.json {
                 output::print_json(&serde_json::json!({ "blocked": user }));
@@ -109,6 +137,11 @@ pub async fn dispatch(ctx: &Ctx, cmd: FriendCmd) -> Result<()> {
         }
 
         FriendCmd::Unblock { user } => {
+            // The same DELETE removes a friendship of any type.
+            let relationships = Api::new(&token).get_relationships().await?;
+            if relationship_type(&relationships, &user) != Some(BLOCKED) {
+                bail!("user {user} is not blocked; `dc friend remove` removes a friend");
+            }
             api.friend_unblock(&user).await?;
             if ctx.json {
                 output::print_json(&serde_json::json!({ "unblocked": user }));
@@ -130,4 +163,29 @@ pub async fn dispatch(ctx: &Ctx, cmd: FriendCmd) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The type of the relationship with `user`, if there is one.
+fn relationship_type(relationships: &[RelationshipDto], user: &str) -> Option<u8> {
+    relationships.iter().find(|r| r.id == user).map(|r| r.type_)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_blocked_user_reads_as_blocked() {
+        let friend = RelationshipDto {
+            id: "1".into(),
+            type_: 1,
+            user: None,
+            nickname: None,
+            since: None,
+        };
+        let relationships = [friend];
+        assert_eq!(relationship_type(&relationships, "1"), Some(1), "a friend");
+        assert_ne!(relationship_type(&relationships, "1"), Some(BLOCKED));
+        assert_eq!(relationship_type(&relationships, "2"), None);
+    }
 }

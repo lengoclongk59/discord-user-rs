@@ -14,7 +14,7 @@ pub async fn run(ctx: &Ctx, guild: &str) -> Result<()> {
     let guild_id = api.resolve_guild_id(guild).await?;
     let emojis = api.get_guild_emojis(&guild_id).await?;
 
-    if emojis.is_empty() {
+    if emojis.is_empty() && !ctx.json {
         output::dim("No custom emojis.");
         return Ok(());
     }

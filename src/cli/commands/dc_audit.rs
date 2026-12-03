@@ -25,7 +25,7 @@ pub async fn run(
         .get_guild_audit_logs_filtered(&guild_id, limit, user, action_type, before, after)
         .await?;
 
-    if resp.audit_log_entries.is_empty() {
+    if resp.audit_log_entries.is_empty() && !ctx.json {
         output::dim("No audit log entries.");
         return Ok(());
     }

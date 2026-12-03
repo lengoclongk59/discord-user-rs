@@ -1,4 +1,9 @@
 //! Common request structures for Discord API
+//!
+//! Edit (PATCH) requests leave out every field that is `None`, so Discord
+//! keeps its value. A field Discord clears with JSON `null` is an
+//! `Option<Option<T>>`: `None` leaves it unchanged, `Some(None)` sends `null`
+//! and clears it, and `Some(Some(value))` sets it.
 
 use std::collections::HashMap;
 
@@ -230,8 +235,9 @@ pub struct CreateWebhookRequest {
 pub struct EditWebhookRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Base64 avatar data URI. `Some(None)` resets to the default avatar.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub avatar: Option<String>,
+    pub avatar: Option<Option<String>>,
     /// Move webhook to a different channel (requires MANAGE_WEBHOOKS)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
@@ -340,21 +346,25 @@ pub struct EditGuildRequest {
     /// New guild name (2–100 characters)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// New description (max 120 chars, community guilds only)
+    /// New description (max 120 chars, community guilds only). `Some(None)`
+    /// removes it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Guild icon as a base64 data URI (`"data:image/png;base64,..."`)
+    pub description: Option<Option<String>>,
+    /// Guild icon as a base64 data URI (`"data:image/png;base64,..."`).
+    /// `Some(None)` removes it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
-    /// Guild banner as a base64 data URI (requires BANNER feature)
+    pub icon: Option<Option<String>>,
+    /// Guild banner as a base64 data URI (requires BANNER feature).
+    /// `Some(None)` removes it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub banner: Option<String>,
-    /// Guild splash as a base64 data URI (requires INVITE_SPLASH feature)
+    pub banner: Option<Option<String>>,
+    /// Guild splash as a base64 data URI (requires INVITE_SPLASH feature).
+    /// `Some(None)` removes it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub splash: Option<String>,
-    /// AFK channel snowflake ID
+    pub splash: Option<Option<String>>,
+    /// AFK channel snowflake ID. `Some(None)` removes the AFK channel.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub afk_channel_id: Option<String>,
+    pub afk_channel_id: Option<Option<String>>,
     /// AFK timeout in seconds (60, 300, 900, 1800, 3600)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub afk_timeout: Option<u32>,
@@ -368,15 +378,17 @@ pub struct EditGuildRequest {
     /// 2=ALL_MEMBERS)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explicit_content_filter: Option<u8>,
-    /// System channel snowflake ID (for join messages etc.)
+    /// System channel snowflake ID (for join messages etc.). `Some(None)`
+    /// removes it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub system_channel_id: Option<String>,
-    /// Rules channel snowflake ID (community guilds)
+    pub system_channel_id: Option<Option<String>>,
+    /// Rules channel snowflake ID (community guilds). `Some(None)` removes it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rules_channel_id: Option<String>,
-    /// Public updates channel snowflake ID (community guilds)
+    pub rules_channel_id: Option<Option<String>>,
+    /// Public updates channel snowflake ID (community guilds). `Some(None)`
+    /// removes it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub public_updates_channel_id: Option<String>,
+    pub public_updates_channel_id: Option<Option<String>>,
     /// Preferred locale (e.g. `"en-US"`)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preferred_locale: Option<String>,
@@ -418,8 +430,9 @@ pub struct AutoModerationRuleRequest {
     /// Event type: 1=MESSAGE_SEND, 2=MEMBER_UPDATE.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_type: Option<u8>,
-    /// Trigger type (immutable after creation):
-    /// 1=KEYWORD, 2=SPAM, 3=KEYWORD_PRESET, 4=MENTION_SPAM, 5=MEMBER_PROFILE.
+    /// Trigger type (immutable after creation): 1=KEYWORD, 3=SPAM,
+    /// 4=KEYWORD_PRESET, 5=MENTION_SPAM, 6=MEMBER_PROFILE, as in
+    /// [`AutoModerationTriggerType`](crate::types::AutoModerationTriggerType).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_type: Option<u8>,
     /// Trigger metadata — shape depends on `trigger_type`.
@@ -471,8 +484,11 @@ pub struct CreateScheduledEventRequest {
 /// Request body for PATCH /guilds/{id}/scheduled-events/{event_id}.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct EditScheduledEventRequest {
+    /// Stage or voice channel. Must be `Some(None)` when changing
+    /// `entity_type` to EXTERNAL.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub channel_id: Option<String>,
+    pub channel_id: Option<Option<String>>,
+    /// `Some(Value::Null)` removes the metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entity_metadata: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -483,8 +499,9 @@ pub struct EditScheduledEventRequest {
     pub scheduled_start_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_end_time: Option<String>,
+    /// `Some(None)` removes the description.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    pub description: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entity_type: Option<u8>,
     /// New status: 2=ACTIVE (start), 3=COMPLETED (end), 4=CANCELLED.
@@ -524,16 +541,17 @@ pub struct EditStageInstanceRequest {
     pub privacy_level: Option<u8>,
 }
 
-/// Request body for PUT /guilds/{id}/voice-states/@me or
+/// Request body for PATCH /guilds/{id}/voice-states/@me or
 /// /voice-states/{user_id}
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct EditVoiceStateRequest {
     /// The channel the user is currently in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
-    /// Whether the current user has requested to speak.
+    /// ISO 8601 time of the current user's request to speak (own voice
+    /// state only). `Some(None)` withdraws the request.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_to_speak_timestamp: Option<String>,
+    pub request_to_speak_timestamp: Option<Option<String>>,
     /// Whether to suppress the user (bot/moderator action).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suppress: Option<bool>,
@@ -548,21 +566,23 @@ pub struct EditProfileRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     /// New avatar as a base64-encoded data URI, e.g.
-    /// `"data:image/png;base64,..."`. Pass `None` to clear.
+    /// `"data:image/png;base64,..."`. `Some(None)` removes the avatar.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub avatar: Option<String>,
-    /// New banner as a base64-encoded data URI. Pass `None` to clear.
+    pub avatar: Option<Option<String>>,
+    /// New banner as a base64-encoded data URI. `Some(None)` removes the
+    /// banner.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub banner: Option<String>,
+    pub banner: Option<Option<String>>,
     /// Bio shown on the profile card (user-accounts only, max 190 chars)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bio: Option<String>,
     /// Pronouns shown on the profile card (user-accounts only, max 40 chars)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pronouns: Option<String>,
-    /// Accent colour as a decimal integer (used when no banner is set)
+    /// Accent colour as a decimal integer (used when no banner is set).
+    /// `Some(None)` removes it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub accent_color: Option<u32>,
+    pub accent_color: Option<Option<u32>>,
 }
 
 /// Request body for POST /guilds/{id}/soundboard-sounds (create a soundboard
@@ -595,10 +615,12 @@ pub struct EditSoundboardSoundRequest {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume: Option<f64>,
+    /// Custom emoji ID. `Some(None)` removes it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub emoji_id: Option<String>,
+    pub emoji_id: Option<Option<String>>,
+    /// Unicode emoji. `Some(None)` removes it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub emoji_name: Option<String>,
+    pub emoji_name: Option<Option<String>>,
 }
 
 /// Request body for POST /channels/{id}/send-soundboard-sound.
@@ -611,10 +633,8 @@ pub struct SendSoundboardSoundRequest {
     pub source_guild_id: Option<String>,
 }
 
-/// Request body for POST/PATCH application command endpoints.
-///
-/// Used for both create and edit — omit fields you don't want to change on
-/// edit.
+/// Request body for POST application command endpoints, and one command of a
+/// bulk overwrite (PUT). Edits use [`EditCommandRequest`].
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CreateCommandRequest {
     /// Command name (1-32 chars; lowercase alphanumeric + hyphens for
@@ -635,6 +655,32 @@ pub struct CreateCommandRequest {
     /// Default member permissions (permission bitfield string).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_member_permissions: Option<String>,
+    /// Whether the command is age-restricted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nsfw: Option<bool>,
+}
+
+/// Request body for PATCH application command endpoints (edit a command).
+///
+/// Only the fields that are set are sent; Discord keeps the rest.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EditCommandRequest {
+    /// New command name (1-32 chars).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// New description (1-100 chars for CHAT_INPUT).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Replaces every parameter / subcommand; `Some(vec![])` removes them all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<serde_json::Value>>,
+    /// Whether to enable in DMs (global commands only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dm_permission: Option<bool>,
+    /// Default member permissions (permission bitfield string). `Some(None)`
+    /// resets to the default, usable by everyone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_member_permissions: Option<Option<String>>,
     /// Whether the command is age-restricted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nsfw: Option<bool>,
@@ -786,10 +832,12 @@ impl CreateChannelRequest {
 /// the message content will actually trigger notifications.
 ///
 /// # Example
-/// ```ignore
-/// AllowedMentions::new()
+/// ```
+/// use discord_user::AllowedMentions;
+///
+/// let mentions = AllowedMentions::new()
 ///     .everyone(false)
-///     .replied_user(true)
+///     .replied_user(true);
 /// ```
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct AllowedMentions {
@@ -901,13 +949,14 @@ pub struct EditGuildMemberRequest {
     /// Server-deafen the member in voice channels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deaf: Option<bool>,
-    /// Move member to a different voice channel (`None` to disconnect).
+    /// Move member to a different voice channel. `Some(None)` disconnects
+    /// them from voice.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub channel_id: Option<String>,
+    pub channel_id: Option<Option<String>>,
     /// ISO8601 timestamp until which the member is communication-disabled
-    /// (timed out). `Some("")` or `Some("null")` lifts an active timeout.
+    /// (timed out). `Some(None)` lifts an active timeout.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub communication_disabled_until: Option<String>,
+    pub communication_disabled_until: Option<Option<String>>,
     /// Guild member flags bitfield (e.g. BYPASSES_VERIFICATION = 1 << 2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flags: Option<u64>,
@@ -925,7 +974,7 @@ impl EditGuildMemberRequest {
     /// Move to a specific voice channel.
     pub fn move_to_channel(channel_id: impl Into<String>) -> Self {
         Self {
-            channel_id: Some(channel_id.into()),
+            channel_id: Some(Some(channel_id.into())),
             ..Default::default()
         }
     }
@@ -933,7 +982,15 @@ impl EditGuildMemberRequest {
     /// Disconnect from voice by clearing the channel.
     pub fn disconnect_voice() -> Self {
         Self {
-            channel_id: Some(String::new()),
+            channel_id: Some(None),
+            ..Default::default()
+        }
+    }
+
+    /// Lift an active timeout.
+    pub fn clear_timeout() -> Self {
+        Self {
+            communication_disabled_until: Some(None),
             ..Default::default()
         }
     }
@@ -966,9 +1023,10 @@ pub struct EditChannelRequest {
     /// New NSFW flag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nsfw: Option<bool>,
-    /// Move to a different parent category.
+    /// Move to a different parent category. `Some(None)` moves the channel
+    /// out of its category.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_id: Option<String>,
+    pub parent_id: Option<Option<String>>,
     /// Forum/media-channel ForumTag set (loose typing — values follow the
     /// Discord ForumTag schema).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -977,9 +1035,10 @@ pub struct EditChannelRequest {
     /// `{ "emoji_id": ..., "emoji_name": ... }`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_reaction_emoji: Option<serde_json::Value>,
-    /// Forum sort order: 0 = LATEST_ACTIVITY, 1 = CREATION_DATE.
+    /// Forum sort order: 0 = LATEST_ACTIVITY, 1 = CREATION_DATE. `Some(None)`
+    /// resets it to not set.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_sort_order: Option<u8>,
+    pub default_sort_order: Option<Option<u8>>,
     /// Forum layout: 0 = NOT_SET, 1 = LIST_VIEW, 2 = GALLERY_VIEW.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_forum_layout: Option<u8>,
@@ -1145,19 +1204,79 @@ pub struct AddLobbyMemberRequest {
     pub flags: Option<u64>,
 }
 
-/// Request body for PUT /lobbies/{lobby_id}/members
-/// (bulk replace lobby members).
+/// Request body for POST /lobbies/{lobby_id}/members/bulk
+/// (add, update or remove up to 25 lobby members).
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(transparent)]
 pub struct BulkUpdateLobbyMembersRequest {
-    /// LobbyMember-shaped objects to apply as the full new member set.
+    /// 1 to 25 objects of the form `{id, metadata?, flags?, additional_name?,
+    /// remove_member?}`. Each is upserted unless `remove_member` is `true`;
+    /// members not listed are left alone.
     pub members: Vec<serde_json::Value>,
 }
 
-/// Request body for PUT /lobbies/{lobby_id}/channel-linking
+/// Request body for PATCH /lobbies/{lobby_id}/channel-linking
 /// (link a guild channel to a lobby).
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkChannelToLobbyRequest {
     /// Snowflake ID of the channel to link.
     pub channel_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn clearable_fields_send_null_and_unset_fields_are_left_out() {
+        let body = serde_json::to_value(EditProfileRequest {
+            avatar: Some(None),
+            banner: Some(Some("data:image/png;base64,AA".into())),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({ "avatar": null, "banner": "data:image/png;base64,AA" })
+        );
+        let body = serde_json::to_value(EditChannelRequest {
+            parent_id: Some(None),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(body, json!({ "parent_id": null }));
+        assert_eq!(
+            serde_json::to_value(EditGuildRequest::default()).unwrap(),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn member_helpers_send_null_to_disconnect_and_lift_a_timeout() {
+        assert_eq!(
+            serde_json::to_value(EditGuildMemberRequest::disconnect_voice()).unwrap(),
+            json!({ "channel_id": null })
+        );
+        assert_eq!(
+            serde_json::to_value(EditGuildMemberRequest::clear_timeout()).unwrap(),
+            json!({ "communication_disabled_until": null })
+        );
+        assert_eq!(
+            serde_json::to_value(EditGuildMemberRequest::move_to_channel("5")).unwrap(),
+            json!({ "channel_id": "5" })
+        );
+    }
+
+    #[test]
+    fn a_partial_command_edit_sends_only_what_is_set() {
+        let body = serde_json::to_value(EditCommandRequest {
+            nsfw: Some(true),
+            options: Some(Vec::new()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(body, json!({ "nsfw": true, "options": [] }));
+    }
 }

@@ -8,22 +8,30 @@ use serde::{Deserialize, Serialize};
 
 /// Visual style for a [`FormattedTimestamp`].
 ///
-/// Corresponds to the single-letter format specifiers in `<t:unix:X>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Corresponds to the single-letter format specifiers in `<t:unix:X>`, which
+/// is also its serde form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TimestampStyle {
     /// `9:41 AM`
+    #[serde(rename = "t")]
     ShortTime,
     /// `9:41:30 AM`
+    #[serde(rename = "T")]
     LongTime,
     /// `01/20/2021`
+    #[serde(rename = "d")]
     ShortDate,
     /// `January 20, 2021`
+    #[serde(rename = "D")]
     LongDate,
     /// `January 20, 2021 9:41 AM` (default when no style is given)
+    #[serde(rename = "f")]
     ShortDateTime,
     /// `Wednesday, January 20, 2021 9:41 AM`
+    #[serde(rename = "F")]
     LongDateTime,
     /// `3 years ago` / `in 5 minutes`
+    #[serde(rename = "R")]
     RelativeTime,
 }
 
@@ -62,7 +70,8 @@ impl TimestampStyle {
 pub struct FormattedTimestamp {
     /// Unix timestamp in seconds.
     pub unix: i64,
-    #[serde(skip)]
+    /// Display style; `None` is Discord's default (`<t:unix>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<TimestampStyle>,
 }
 
@@ -141,6 +150,21 @@ mod tests {
     fn test_default_style() {
         let ts = FormattedTimestamp::default_style(1_609_459_200);
         assert_eq!(ts.to_string(), "<t:1609459200>");
+    }
+
+    #[test]
+    fn serde_keeps_the_style() {
+        let ts = FormattedTimestamp::new(1_609_459_200, TimestampStyle::RelativeTime);
+        let value = serde_json::to_value(ts).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "unix": 1_609_459_200, "style": "R" })
+        );
+        let back: FormattedTimestamp = serde_json::from_value(value).unwrap();
+        assert_eq!(back.to_string(), "<t:1609459200:R>");
+        let old: FormattedTimestamp =
+            serde_json::from_value(serde_json::json!({ "unix": 1_609_459_200 })).unwrap();
+        assert_eq!(old, FormattedTimestamp::default_style(1_609_459_200));
     }
 
     #[test]

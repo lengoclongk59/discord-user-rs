@@ -105,19 +105,13 @@ pub fn content_safe(
 
     let mut out = content.to_string();
 
-    // @everyone / @here — insert zero-width space to break the ping
-    if opts.clean_everyone {
-        out = out.replace("@everyone", "@\u{200B}everyone");
-    }
-    if opts.clean_here {
-        out = out.replace("@here", "@\u{200B}here");
-    }
-
     // User mentions: <@123> and <@!123> (nickname mention)
     if opts.clean_user {
         out = replace_mentions(&out, r"<@!?(\d+)>", |id| {
             if let Some(name) = user_map.get(id) {
-                format!("@{}", name)
+                // Names are user-controlled: a `<@456>` or `<@&1>` in one
+                // must not come out as a live mention.
+                format!("@{}", name.replace('@', "@\u{200B}"))
             } else {
                 "@[unknown]".to_string()
             }
@@ -132,6 +126,15 @@ pub fn content_safe(
     // Channel mentions: <#123>
     if opts.clean_channel {
         out = replace_mentions(&out, r"<#(\d+)>", |_id| "#[channel]".to_string());
+    }
+
+    // @everyone / @here — insert zero-width space to break the ping. Last, so
+    // it also catches one formed by a substituted name ("@" + "everyone").
+    if opts.clean_everyone {
+        out = out.replace("@everyone", "@\u{200B}everyone");
+    }
+    if opts.clean_here {
+        out = out.replace("@here", "@\u{200B}here");
     }
 
     out
@@ -241,6 +244,25 @@ mod tests {
         let opts = ContentSafeOptions::default();
         let out = content_safe("See <#111>.", &opts, &[]);
         assert_eq!(out, "See #[channel].");
+    }
+
+    #[test]
+    fn hostile_display_names_cannot_ping() {
+        let opts = ContentSafeOptions::default();
+        let users = vec![
+            ("1".to_string(), "everyone!!".to_string()),
+            ("2".to_string(), "<@456> and <@&7>".to_string()),
+            ("3".to_string(), String::new()),
+        ];
+        let out = content_safe("<@1> hi <@2> <@3>here", &opts, &users);
+        assert!(!out.contains("@everyone"), "mass ping via a name: {out:?}");
+        assert!(!out.contains("@here"), "a name joined to content: {out:?}");
+        assert!(!out.contains("<@456>"), "user ping via a name: {out:?}");
+        assert!(!out.contains("<@&7>"), "role ping via a name: {out:?}");
+        assert_eq!(
+            out,
+            "@\u{200B}everyone!! hi @<@\u{200B}456> and <@\u{200B}&7> @\u{200B}here"
+        );
     }
 
     #[test]

@@ -86,13 +86,31 @@ pub enum DiscordError {
     #[error("Invalid token")]
     InvalidToken,
 
-    /// Resource not found
-    #[error("{resource_type} not found: {id}")]
-    NotFound { resource_type: String, id: String },
+    /// Discord answered 404.
+    ///
+    /// `resource_type` is the resource Discord's JSON error `code` names
+    /// (10008 "Unknown Message" is `message`) and `id` the route segment
+    /// after that resource's collection. For a code the client does not
+    /// know they are `resource` and `unknown`; `code` and `message` say
+    /// what Discord did not find.
+    #[error("{message} ({resource_type} {id})")]
+    NotFound {
+        resource_type: String,
+        id: String,
+        /// Discord's JSON error code, when the body had one.
+        code: Option<u64>,
+        /// Discord's error message, or `Not Found` without one.
+        message: String,
+    },
 
-    /// Permission denied
+    /// Discord answered 403. `permission` is Discord's error message.
     #[error("Missing permission: {permission}")]
-    PermissionDenied { permission: String },
+    PermissionDenied {
+        permission: String,
+        /// Discord's JSON error code (50001 Missing Access, 50013 Missing
+        /// Permissions, ...), when the body had one.
+        code: Option<u64>,
+    },
 
     /// Invalid request parameters
     #[error("Invalid request: {0}")]
@@ -246,21 +264,17 @@ impl From<reqwest::Error> for DiscordError {
 }
 
 impl DiscordError {
-    /// Check if the error is retryable.
+    /// Whether sending the request again is safe whatever its method,
+    /// because Discord carried nothing out: a rate limit, a connection that
+    /// never opened, or a gateway connection failure.
     ///
-    /// This returns true for:
-    /// - Rate limits
-    /// - Timeouts
-    /// - Connection errors
-    /// - Gateway reconnection requests
-    /// - Temporary HTTP errors (5xx, timeouts)
+    /// A 5xx or a timeout is not retryable: Discord may already have carried
+    /// the request out, and a POST sent again posts twice. See
+    /// [`Self::is_outcome_unknown`].
     pub fn is_retryable(&self) -> bool {
         match self {
             // Rate limits are temporary
             Self::RateLimited { .. } => true,
-
-            // Timeouts are temporary
-            Self::Timeout => true,
 
             // Gateway requested reconnection
             Self::GatewayReconnectRequested => true,
@@ -269,32 +283,19 @@ impl DiscordError {
             Self::GatewayConnection(_) => true,
             Self::WebSocket(_) => true,
 
-            // HTTP errors depend on the status
+            // A connect failure sent nothing; a 429 carried nothing out.
             Self::Http(e) => {
-                if e.is_timeout() || e.is_connect() {
-                    return true;
-                }
-                if let Some(status) = e.status() {
-                    // 5xx errors are server errors and might be temporary
-                    if status.is_server_error() {
-                        return true;
-                    }
-                    // 429 is handled by RateLimited, but check just in case
-                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                        return true;
-                    }
-                }
-                false
+                e.is_connect() || e.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
             }
 
             // Recursively check source for Context errors
             Self::Context { source, .. } => source.is_retryable(),
 
-            // 5xx service errors are retryable
-            Self::ServiceError { .. } => true,
-
-            // Auth errors, invalid data, permissions, etc. are not retryable
-            Self::VerificationRequired
+            // Auth errors, invalid data, permissions, unknown outcomes, etc.
+            // are not retryable
+            Self::Timeout
+            | Self::ServiceError { .. }
+            | Self::VerificationRequired
             | Self::CaptchaRequired { .. }
             | Self::AuthenticationFailed
             | Self::NotInitialized
@@ -308,6 +309,27 @@ impl DiscordError {
             | Self::Model(_)
             | Self::UnexpectedStatusCode { .. }
             | Self::InvalidRequestThresholdReached { .. } => false,
+        }
+    }
+
+    /// Whether Discord may or may not have carried the request out: a 5xx,
+    /// a timeout, or a connection lost after the request went out.
+    ///
+    /// Sending it again is safe only for an idempotent method (GET, HEAD,
+    /// OPTIONS, PUT, DELETE), which is what
+    /// [`ResendPolicy::IdempotentOnly`](crate::client::ResendPolicy::IdempotentOnly)
+    /// does. A POST or a PATCH sent again may be carried out twice.
+    pub fn is_outcome_unknown(&self) -> bool {
+        match self {
+            Self::ServiceError { .. } | Self::Timeout => true,
+            Self::Http(e) => {
+                !e.is_connect()
+                    && (e.is_timeout()
+                        || e.is_request()
+                        || e.status().is_some_and(|status| status.is_server_error()))
+            }
+            Self::Context { source, .. } => source.is_outcome_unknown(),
+            _ => false,
         }
     }
 }

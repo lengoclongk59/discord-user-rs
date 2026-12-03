@@ -6,9 +6,11 @@ use std::time::Duration;
 use async_stream;
 use chrono::DateTime;
 use rand::prelude::IndexedRandom;
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::paging;
 use crate::{
     client::DiscordHttpClient,
     context::DiscordContext,
@@ -456,7 +458,8 @@ pub trait GuildOps: DiscordContext {
             .await
     }
 
-    /// Ban a user with an audit log reason.
+    /// Ban a user with an audit log reason, sent as the documented
+    /// `X-Audit-Log-Reason` header (this endpoint's body takes no `reason`).
     async fn ban_with_reason(
         &self,
         guild_id: &GuildId,
@@ -464,7 +467,17 @@ pub trait GuildOps: DiscordContext {
         delete_message_seconds: u32,
         reason: &str,
     ) -> Result<()> {
-        self.http().put(Route::CreateGuildBan { guild_id: guild_id.get(), user_id: user_id.get() }, json!({ "delete_message_seconds": delete_message_seconds.min(604800), "reason": reason })).await
+        self.http()
+            .request_with_reason_no_response(
+                Method::PUT,
+                Route::CreateGuildBan {
+                    guild_id: guild_id.get(),
+                    user_id: user_id.get(),
+                },
+                Some(json!({ "delete_message_seconds": delete_message_seconds.min(604800) })),
+                Some(reason),
+            )
+            .await
     }
 
     /// Unban a user from the guild.
@@ -477,13 +490,26 @@ pub trait GuildOps: DiscordContext {
             .await
     }
 
-    /// Get all active bans for a guild.
+    /// Get all active bans for a guild, ascending by user id.
+    ///
+    /// Discord returns at most 1000 bans per request; this pages through
+    /// all of them.
     async fn get_bans(&self, guild_id: &GuildId) -> Result<Vec<Ban>> {
-        self.http()
-            .get(Route::GetGuildBans {
-                guild_id: guild_id.get(),
-            })
-            .await
+        const PAGE_SIZE: u32 = 1000;
+        let http = self.http();
+        let guild_id = guild_id.get();
+        paging::collect_after(
+            PAGE_SIZE as usize,
+            |after| {
+                http.get(Route::GetGuildBans {
+                    guild_id,
+                    after,
+                    limit: Some(PAGE_SIZE),
+                })
+            },
+            |ban: &Ban| ban.user.id.parse().ok(),
+        )
+        .await
     }
 
     /// Get a specific ban entry for a user.
@@ -608,11 +634,17 @@ pub trait GuildOps: DiscordContext {
     /// Only fields present in `req` are sent in the PATCH body.
     ///
     /// # Example
-    /// ```ignore
-    /// guild_ops.edit_guild_member(
+    /// ```no_run
+    /// use discord_user::operations::GuildOps;
+    /// use discord_user::{EditGuildMemberRequest, GuildId, UserId};
+    ///
+    /// # async fn example(user: &discord_user::DiscordUser, guild_id: GuildId, user_id: UserId) -> discord_user::Result<()> {
+    /// user.edit_guild_member(
     ///     &guild_id, &user_id,
     ///     EditGuildMemberRequest { nick: Some("NewNick".into()), ..Default::default() },
     /// ).await?;
+    /// # Ok(())
+    /// # }
     /// ```
     async fn edit_guild_member(
         &self,
@@ -702,27 +734,40 @@ pub trait GuildOps: DiscordContext {
     /// Ban up to 200 users from a guild in a single call.
     ///
     /// `delete_message_seconds` is clamped to Discord's 0-604800 range when
-    /// supplied. Returns lists of users that were banned and users that
+    /// supplied. `reason` goes to the audit log as the `X-Audit-Log-Reason`
+    /// header. Returns lists of users that were banned and users that
     /// failed (already banned, missing permissions, etc.).
     ///
     /// `POST /guilds/{guild.id}/bulk-ban`
+    ///
+    /// # Errors
+    /// Returns [`DiscordError::InvalidRequest`], without sending anything,
+    /// when `user_ids` holds more than 200 ids.
     async fn bulk_ban(
         &self,
         guild_id: &GuildId,
         user_ids: Vec<String>,
         delete_message_seconds: Option<u32>,
+        reason: Option<&str>,
     ) -> Result<BulkBanResponse> {
-        let user_ids: Vec<String> = user_ids.into_iter().take(200).collect();
+        if user_ids.len() > 200 {
+            return Err(DiscordError::InvalidRequest(format!(
+                "bulk ban takes at most 200 user ids, got {}",
+                user_ids.len()
+            )));
+        }
         let mut body = json!({ "user_ids": user_ids });
         if let Some(secs) = delete_message_seconds {
             body["delete_message_seconds"] = json!(secs.min(604800));
         }
         self.http()
-            .post(
+            .request_with_reason(
+                Method::POST,
                 Route::BulkBan {
                     guild_id: guild_id.get(),
                 },
-                body,
+                Some(body),
+                reason,
             )
             .await
     }
@@ -1186,7 +1231,8 @@ pub trait GuildOps: DiscordContext {
     ///
     /// When `compute_prune_count` is `false`, Discord returns `{ "pruned":
     /// null }` immediately and runs the prune asynchronously — preferred for
-    /// large guilds.
+    /// large guilds. `reason` goes to the audit log as the
+    /// `X-Audit-Log-Reason` header.
     ///
     /// `POST /guilds/{guild.id}/prune`
     async fn begin_guild_prune(
@@ -1208,17 +1254,16 @@ pub trait GuildOps: DiscordContext {
             let role_ids: Vec<String> = roles.iter().map(|r| r.get().to_string()).collect();
             body.insert("include_roles".into(), json!(role_ids));
         }
-        if let Some(r) = reason {
-            body.insert("reason".into(), json!(r));
-        }
         self.http()
-            .post(
+            .request_with_reason(
+                Method::POST,
                 Route::GuildPrune {
                     guild_id: guild_id.get(),
                     days: None,
                     include_roles: None,
                 },
-                Value::Object(body),
+                Some(Value::Object(body)),
+                reason,
             )
             .await
     }

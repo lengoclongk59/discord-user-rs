@@ -58,3 +58,23 @@ fn keeps_encrypted_tokens_so_discovery_can_report_them() {
         .expect("an encrypted token must reach the caller to explain the failure");
     assert!(token.starts_with(ENCRYPTED_PREFIX));
 }
+
+#[test]
+fn returns_only_the_current_token_value() {
+    let source = tempfile::tempdir().unwrap();
+    let key = b"_https://discord.com\0\x01token";
+    let value = |blob: &str| format!("\x01\"{ENCRYPTED_PREFIX}{blob}\"");
+    let mut db = DB::open(source.path(), Options::default()).unwrap();
+    // The files keep an older value and another signed-in account's token,
+    // and both sort before the current one.
+    db.put(key, value("djEwBBBB").as_bytes()).unwrap();
+    db.flush().unwrap();
+    let other = format!("\x01{{\"1\":\"{ENCRYPTED_PREFIX}djEwAAAA\"}}");
+    db.put(b"_https://discord.com\0\x01tokens", other.as_bytes())
+        .unwrap();
+    db.put(key, value("djEwCCCC").as_bytes()).unwrap();
+    db.flush().unwrap();
+    let tokens = read_tokens(source.path()).unwrap();
+    let tokens: Vec<&str> = tokens.iter().map(|t| t.as_str()).collect();
+    assert_eq!(tokens, [format!("{ENCRYPTED_PREFIX}djEwCCCC")]);
+}

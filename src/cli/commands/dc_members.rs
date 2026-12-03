@@ -14,7 +14,7 @@ pub async fn run(ctx: &Ctx, guild: &str, limit: u32) -> Result<()> {
     let guild_id = api.resolve_guild_id(guild).await?;
     let members = api.list_guild_members(&guild_id, limit).await?;
 
-    if members.is_empty() {
+    if members.is_empty() && !ctx.json {
         output::dim("No members returned (may require Privileged Gateway Intents).");
         return Ok(());
     }

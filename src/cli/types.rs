@@ -41,6 +41,27 @@ pub struct ChannelDto {
     pub position: i32,
     pub parent_id: Option<String>,
     pub topic: Option<String>,
+    /// Set by `GET /channels/{id}` for guild channels and threads.
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    #[serde(default)]
+    pub flags: u64,
+}
+
+impl ChannelDto {
+    /// Whether the channel has a message history the account can read: a
+    /// text or announcement channel not marked as hidden from it. Forum and
+    /// media channels hold only threads.
+    pub fn has_readable_history(&self) -> bool {
+        matches!(self.type_, 0 | 5) && !self.is_hidden()
+    }
+
+    /// Whether Discord marks the channel as hidden from the account (channel
+    /// flag OBFUSCATED): it is listed, but the account cannot view it.
+    pub fn is_hidden(&self) -> bool {
+        const OBFUSCATED: u64 = 1 << 17;
+        self.flags & OBFUSCATED != 0
+    }
 }
 
 /// `GET /channels/{id}/messages` row (subset). Discord returns messages
@@ -60,6 +81,44 @@ pub struct MessageRaw {
     pub attachments: Vec<AttachmentDto>,
     #[serde(default)]
     pub embeds: Vec<EmbedDto>,
+    /// A forward carries the forwarded text and files here, not in `content`.
+    #[serde(default)]
+    pub message_snapshots: Vec<SnapshotDto>,
+    #[serde(default)]
+    pub sticker_items: Vec<StickerItemDto>,
+    #[serde(default)]
+    pub poll: Option<PollDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SnapshotDto {
+    pub message: SnapshotMessageDto,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SnapshotMessageDto {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentDto>,
+    #[serde(default)]
+    pub embeds: Vec<EmbedDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StickerItemDto {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PollDto {
+    pub question: PollMediaDto,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PollMediaDto {
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -138,19 +197,26 @@ impl StoredMessage {
     }
 
     pub fn from_raw_with_ctx(raw: &MessageRaw, channel_id: &str, ctx: &ChannelContext) -> Self {
-        let mut content_parts: Vec<String> = Vec::new();
-        if !raw.content.is_empty() {
-            content_parts.push(raw.content.clone());
-        }
-        for att in &raw.attachments {
-            content_parts.push(format!("[attachment: {}]", att.filename));
-        }
-        for embed in &raw.embeds {
-            if let Some(title) = &embed.title {
-                content_parts.push(format!("[embed: {}]", title));
-            }
-        }
-        let content = content_parts.join("\n");
+        let forwarded = raw.message_snapshots.iter().map(|s| {
+            let m = &s.message;
+            archived_content(
+                &m.content,
+                m.attachments.iter().map(|a| a.filename.as_str()),
+                m.embeds.iter().filter_map(|e| e.title.as_deref()),
+                [],
+            )
+        });
+        let markers = content_markers(
+            forwarded,
+            raw.sticker_items.iter().map(|s| s.name.as_str()),
+            raw.poll.as_ref().and_then(|p| p.question.text.as_deref()),
+        );
+        let content = archived_content(
+            &raw.content,
+            raw.attachments.iter().map(|a| a.filename.as_str()),
+            raw.embeds.iter().filter_map(|e| e.title.as_deref()),
+            markers,
+        );
         // RFC3339 parse is lossy on bad input; fall back to epoch so we
         // don't mint a fake "now" that poisons every chronological query.
         let timestamp = DateTime::parse_from_rfc3339(&raw.timestamp)
@@ -164,9 +230,14 @@ impl StoredMessage {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| raw.author.username.clone());
 
+        let snapshot_attachments = raw
+            .message_snapshots
+            .iter()
+            .flat_map(|s| &s.message.attachments);
         let attachments = raw
             .attachments
             .iter()
+            .chain(snapshot_attachments)
             .filter_map(|a| {
                 let url = a.url.clone()?;
                 Some(StoredAttachment {
@@ -193,6 +264,56 @@ impl StoredMessage {
             attachments,
         }
     }
+}
+
+/// The archived `content` of a message: its text, then an
+/// `[attachment: name]` line per attachment, an `[embed: title]` line per
+/// titled embed and the `markers` lines (forwarded text, stickers, poll), so
+/// a local search finds a message by what it shows, not only its text.
+pub fn archived_content<'a>(
+    text: &str,
+    attachment_names: impl IntoIterator<Item = &'a str>,
+    embed_titles: impl IntoIterator<Item = &'a str>,
+    markers: impl IntoIterator<Item = String>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !text.is_empty() {
+        parts.push(text.to_string());
+    }
+    parts.extend(
+        attachment_names
+            .into_iter()
+            .map(|name| format!("[attachment: {}]", name)),
+    );
+    parts.extend(
+        embed_titles
+            .into_iter()
+            .map(|title| format!("[embed: {}]", title)),
+    );
+    parts.extend(markers);
+    parts.join("\n")
+}
+
+/// The `markers` of [`archived_content`]: `[forwarded]` with the archived
+/// content of each forwarded snapshot, then `[sticker: name]` per sticker and
+/// `[poll: question]`.
+pub fn content_markers<'a>(
+    forwarded: impl IntoIterator<Item = String>,
+    sticker_names: impl IntoIterator<Item = &'a str>,
+    poll_question: Option<&str>,
+) -> Vec<String> {
+    let forwarded = forwarded.into_iter().map(|inner| {
+        if inner.is_empty() {
+            "[forwarded]".to_string()
+        } else {
+            format!("[forwarded] {inner}")
+        }
+    });
+    let stickers = sticker_names
+        .into_iter()
+        .map(|name| format!("[sticker: {name}]"));
+    let poll = poll_question.map(|question| format!("[poll: {question}]"));
+    forwarded.chain(stickers).chain(poll).collect()
 }
 
 /// `GET /guilds/{id}?with_counts=true` response.
@@ -226,13 +347,18 @@ pub struct GuildMemberDto {
     pub roles: Vec<String>,
 }
 
-/// Wrapper for the search endpoint's nested response.
+/// Wrapper for the search endpoint's nested response. While a guild is still
+/// being indexed, Discord answers 202 with only `code` and `retry_after`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SearchResponse {
+    #[serde(default)]
     pub messages: Vec<Vec<MessageRaw>>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub total_results: u64,
+    #[serde(default)]
+    pub code: Option<u64>,
+    #[serde(default)]
+    pub retry_after: Option<f64>,
 }
 
 /// `GET /guilds/{id}/threads/active` response.
@@ -412,4 +538,70 @@ pub struct ServerSnapshot {
     pub stickers: Vec<StickerDto>,
     pub members: Vec<GuildMemberDto>,
     pub threads: Vec<ThreadDto>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwards_stickers_and_polls_are_archived_with_their_text() {
+        let raw: MessageRaw = serde_json::from_value(serde_json::json!({
+            "id": "1",
+            "content": "",
+            "timestamp": "2024-01-01T00:00:00+00:00",
+            "author": { "id": "2", "username": "a" },
+            "message_reference": { "type": 1 },
+            "message_snapshots": [{ "message": {
+                "content": "original text",
+                "attachments": [{ "id": "3", "filename": "a.png", "url": "https://x/a.png" }],
+            }}],
+            "sticker_items": [{ "id": "4", "name": "wave", "format_type": 1 }],
+            "poll": { "question": { "text": "lunch?" }, "answers": [] },
+        }))
+        .unwrap();
+        let stored = StoredMessage::from_raw(&raw, "c");
+        assert_eq!(
+            stored.content,
+            "[forwarded] original text\n[attachment: a.png]\n[sticker: wave]\n[poll: lunch?]"
+        );
+        assert_eq!(
+            stored.attachments.len(),
+            1,
+            "a forwarded file can be downloaded"
+        );
+    }
+
+    #[test]
+    fn an_index_not_ready_reply_parses() {
+        let reply = r#"{"message":"Index not yet available.","code":110000,"documents_indexed":0,"retry_after":2}"#;
+        let resp: SearchResponse = serde_json::from_str(reply).unwrap();
+        assert_eq!(resp.code, Some(110_000));
+        assert_eq!(resp.retry_after, Some(2.0));
+        assert!(resp.messages.is_empty());
+    }
+
+    #[test]
+    fn only_visible_text_channels_have_a_readable_history() {
+        let channel = |type_: u32, flags: u64| ChannelDto {
+            id: "1".into(),
+            name: None,
+            type_,
+            position: 0,
+            parent_id: None,
+            topic: None,
+            guild_id: None,
+            flags,
+        };
+        assert!(channel(0, 0).has_readable_history());
+        assert!(channel(5, 0).has_readable_history());
+        assert!(
+            !channel(15, 0).has_readable_history(),
+            "a forum has threads only"
+        );
+        assert!(
+            !channel(0, 1 << 17).has_readable_history(),
+            "hidden from the account"
+        );
+    }
 }

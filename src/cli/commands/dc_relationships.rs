@@ -13,7 +13,7 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
 
     let relationships = api.get_relationships().await?;
 
-    if relationships.is_empty() {
+    if relationships.is_empty() && !ctx.json {
         output::dim("No relationships.");
         return Ok(());
     }

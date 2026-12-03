@@ -77,8 +77,10 @@ pub struct IdentifyDefaults {
     pub intents: Option<u64>,
     pub large_threshold: u16,
     pub shard: Option<[u32; 2]>,
-    /// Pinned client build number; `None` fetches it from discord.com once
-    /// per process, for user tokens only.
+    /// Pinned client build number; `None` fetches it from discord.com for
+    /// user tokens only, cached once fetched. [`Gateway::connect`](super::Gateway::connect)
+    /// fetches it before the connection starts, so a hook sees `Some` for a
+    /// user token.
     pub client_build_number: Option<u32>,
 }
 
@@ -89,7 +91,7 @@ impl IdentifyDefaults {
             Some(n) => n,
             // A bot IDENTIFY sends no client fingerprint, so skip the fetch.
             None if is_bot_token(token) => 0,
-            None => client_build_number().await,
+            None => client_build_number(None).await,
         };
         identify_payload(
             token,
@@ -206,6 +208,13 @@ fn identify_payload(
 /// Every method has a default that reproduces the library's behaviour. The
 /// supervisor calls the hooks from its own task, so a slow hook delays the
 /// connection it is deciding about, and nothing else.
+///
+/// [`Self::identify`] runs inside that connection's read loop, after HELLO:
+/// until it returns, the connection sends no heartbeat, reads no frame and
+/// does not see a shutdown request. A hook slower than the heartbeat
+/// interval HELLO gives (about 41 s) can get the connection dropped for a
+/// missed heartbeat, so do slow work, such as fetching a credential, in
+/// [`Self::token`], which runs before the socket opens.
 ///
 /// ```no_run
 /// use std::sync::Arc;

@@ -21,6 +21,7 @@ use crate::{
 /// 2. Delegate to `on_typed_event_impl` with the event type string
 ///
 /// Usage:
+// Not compiled: the macro is private to this module, so a doctest cannot call it.
 /// ```ignore
 /// impl_typed_event_handlers! {
 ///     /// Doc comment
@@ -186,6 +187,7 @@ impl DiscordUser {
         use crate::operations::RelationshipOps;
 
         let token = self.http.token();
+        let is_bot = crate::gateway::is_bot_token(&token);
         let (mut gateway, event_receiver) = Gateway::new_with_capabilities(
             token,
             self.custom_status,
@@ -194,6 +196,13 @@ impl DiscordUser {
         );
         if let Some(intents) = self.intents {
             gateway = gateway.with_intents(intents);
+        }
+        if !is_bot {
+            // Fetched through the REST client, so a configured proxy carries
+            // it too; the gateway would fetch it directly.
+            let http = Some(self.http.reqwest_client());
+            let build_number = crate::gateway::client_build_number(http).await;
+            gateway = gateway.with_client_build_number(build_number);
         }
 
         gateway
@@ -308,7 +317,7 @@ impl DiscordUser {
                                     }
                                 }
                                 #[cfg(feature = "cache")]
-                                "CHANNEL_DELETE" => {
+                                "CHANNEL_DELETE" | "THREAD_DELETE" => {
                                     if let Some(id) = event.data["id"].as_str() {
                                         cache.delete_channel(event.data["guild_id"].as_str(), id);
                                     }
@@ -392,8 +401,14 @@ impl DiscordUser {
         on_message_delete_bulk => "MESSAGE_DELETE_BULK", crate::typed_events::MessageDeleteBulkEvent;
 
         // ---- Reactions ----
-        /// Register a handler for MESSAGE_REACTION_ADD events with typed data
+        /// Register a handler for MESSAGE_REACTION_ADD events with typed data.
+        ///
+        /// With the default capabilities, reactions added in quick succession
+        /// arrive batched in MESSAGE_REACTION_ADD_MANY instead: register
+        /// [`Self::on_reaction_add_many`] too to see every reaction.
         on_reaction_add => "MESSAGE_REACTION_ADD", crate::typed_events::MessageReactionAddEvent;
+        /// Register a handler for MESSAGE_REACTION_ADD_MANY events with typed data
+        on_reaction_add_many => "MESSAGE_REACTION_ADD_MANY", crate::typed_events::MessageReactionAddManyEvent;
         /// Register a handler for MESSAGE_REACTION_REMOVE events with typed data
         on_reaction_remove => "MESSAGE_REACTION_REMOVE", crate::typed_events::MessageReactionRemoveEvent;
         /// Register a handler for MESSAGE_REACTION_REMOVE_ALL events with typed data
@@ -478,6 +493,10 @@ impl DiscordUser {
         // ---- Interactions ----
         /// Register a handler for INTERACTION_CREATE events with typed data
         on_interaction_create => "INTERACTION_CREATE", crate::typed_events::InteractionCreateEvent;
+        /// Register a handler for INTERACTION_SUCCESS events with typed data
+        on_interaction_success => "INTERACTION_SUCCESS", crate::typed_events::InteractionSuccessEvent;
+        /// Register a handler for INTERACTION_FAILURE events with typed data
+        on_interaction_failure => "INTERACTION_FAILURE", crate::typed_events::InteractionFailureEvent;
     }
 
     /// Internal helper to register a typed event handler with deserialization.
@@ -827,6 +846,8 @@ pub struct DiscordUserBuilder {
     event_buffer_size: usize,
     ratelimit_callback: Option<std::sync::Arc<dyn Fn(crate::client::RatelimitInfo) + Send + Sync>>,
     proxy: Option<String>,
+    super_properties_b64: Option<String>,
+    timezone: Option<String>,
     ratelimiter_disabled: bool,
     resend_policy: crate::client::ResendPolicy,
     capabilities: u32,
@@ -853,6 +874,8 @@ impl DiscordUserBuilder {
             event_buffer_size: 256,
             ratelimit_callback: None,
             proxy: None,
+            super_properties_b64: None,
+            timezone: None,
             ratelimiter_disabled: false,
             resend_policy: crate::client::ResendPolicy::default(),
             capabilities: 16381,
@@ -865,11 +888,15 @@ impl DiscordUserBuilder {
     /// Configure the in-memory cache behaviour.
     ///
     /// # Example
-    /// ```ignore
-    /// DiscordUser::builder()
+    /// ```no_run
+    /// use discord_user::cache::CacheSettings;
+    /// use discord_user::DiscordUserBuilder;
+    ///
+    /// let user = DiscordUserBuilder::new()
     ///     .token("…")
     ///     .cache_settings(CacheSettings { cache_users: false, max_messages: 50, ..Default::default() })
-    ///     .build()
+    ///     .build()?;
+    /// # Ok::<(), discord_user::DiscordError>(())
     /// ```
     #[cfg(feature = "cache")]
     pub fn cache_settings(mut self, settings: crate::cache::CacheSettings) -> Self {
@@ -910,9 +937,33 @@ impl DiscordUserBuilder {
         self
     }
 
-    /// Set an HTTP/HTTPS proxy
+    /// Send REST requests, and the fetch of Discord's client build number in
+    /// [`DiscordUser::init`], through the HTTP or HTTPS proxy at `url`.
+    ///
+    /// The gateway WebSocket does not use it: it connects to Discord
+    /// directly, so Discord sees this machine's address on the gateway
+    /// connection while REST requests come from the proxy's.
+    /// [`Self::build`] fails with
+    /// [`DiscordError::InvalidRequest`](crate::DiscordError::InvalidRequest)
+    /// when `url` is not a valid proxy URL.
     pub fn proxy(mut self, url: impl Into<String>) -> Self {
         self.proxy = Some(url.into());
+        self
+    }
+
+    /// Send `X-Super-Properties`, the base64 of the client-properties JSON,
+    /// with every REST request of a user token. It should match the
+    /// `properties` the gateway IDENTIFY sends. Not sent unless set.
+    pub fn super_properties(mut self, base64: impl Into<String>) -> Self {
+        self.super_properties_b64 = Some(base64.into());
+        self
+    }
+
+    /// Send `X-Discord-Timezone` (an IANA name such as
+    /// `America/Los_Angeles`) with every REST request of a user token. Not
+    /// sent unless set.
+    pub fn timezone(mut self, timezone: impl Into<String>) -> Self {
+        self.timezone = Some(timezone.into());
         self
     }
 
@@ -943,11 +994,23 @@ impl DiscordUserBuilder {
             crate::error::DiscordError::InvalidRequest("Token is required".into())
         })?;
 
+        // Checked here so a bad URL is an error, not a panic in the client.
+        // The URL is left out of the error: it may hold a password.
+        if let Some(proxy) = &self.proxy {
+            reqwest::Proxy::all(proxy).map_err(|_| {
+                crate::error::DiscordError::InvalidRequest(
+                    "the proxy URL is not a valid URL".into(),
+                )
+            })?;
+        }
+
         let mut http = DiscordHttpClient::new(&token, self.proxy, self.ratelimiter_disabled)
             .with_resend_policy(self.resend_policy);
         if let Some(cb) = self.ratelimit_callback {
             http.set_ratelimit_callback(cb);
         }
+        http.set_super_properties_b64(self.super_properties_b64);
+        http.set_discord_timezone(self.timezone);
 
         Ok(DiscordUser {
             http,

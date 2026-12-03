@@ -14,7 +14,8 @@
 //!
 //! 1. Read `Local State`, parse JSON, base64-decode `os_crypt.encrypted_key`,
 //!    strip the 5-byte ASCII `DPAPI` prefix, DPAPI-decrypt → 32-byte AES key.
-//! 2. For each `dQw4w9WgXcQ:<base64>` hit in LevelDB files:
+//! 2. Read the current `token` key from a private copy of the LevelDB
+//!    (shared with Linux). For its `dQw4w9WgXcQ:<base64>` value:
 //!    - base64-decode → bytes
 //!    - first 3 bytes are the version (`v10` or `v11`); strip
 //!    - next 12 bytes are the AES-GCM nonce
@@ -22,11 +23,11 @@
 //!    - AES-256-GCM decrypt → token plaintext
 //! 3. Validate via `GET /users/@me`.
 //!
-//! ## Why a brute-force byte scan
+//! ## Raw byte scan fallback
 //!
-//! Off-the-shelf Rust LevelDB crates struggle with Chromium's variant of
-//! the format. The token values are present in raw SST/log files and the
-//! literal-prefix scan recovers them reliably across Discord versions.
+//! When the copy cannot be read, every `dQw4w9WgXcQ:` value in the raw
+//! SST/log files is tried instead. Those include stale values and other
+//! signed-in accounts' tokens, so the result may not be the active account.
 //!
 //! Candidate validation is shared with Linux in the parent module.
 
@@ -42,6 +43,7 @@ use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
 use zeroize::Zeroizing;
 
+use super::local_storage::{read_tokens, ENCRYPTED_PREFIX};
 use super::{validate_token, DiscoveredToken};
 use crate::cli::config::looks_like_discord_token;
 
@@ -75,13 +77,36 @@ pub async fn find_and_save_token() -> Result<DiscoveredToken> {
         )
     })?;
 
-    // Step 2: scan LevelDB for candidate ciphertexts.
-    let blobs = scan_for_token_blobs(&leveldb_dir).with_context(|| {
-        format!(
-            "failed to read {} (close Discord and retry — LevelDB may be locked)",
-            leveldb_dir.display()
-        )
-    })?;
+    // Step 2: the current value of the `token` key. The files also hold stale
+    // values and other signed-in accounts' tokens, so the raw scan, which
+    // cannot tell them apart, is only the fallback.
+    let dir = leveldb_dir.clone();
+    let current: Vec<Vec<u8>> = match tokio::task::spawn_blocking(move || read_tokens(&dir)).await?
+    {
+        Ok(tokens) => tokens
+            .iter()
+            .filter_map(|token| token.strip_prefix(ENCRYPTED_PREFIX))
+            .filter_map(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+            .collect(),
+        Err(e) => {
+            eprintln!("Could not read the current token ({e:#}).");
+            Vec::new()
+        }
+    };
+    let blobs = if current.is_empty() {
+        eprintln!(
+            "Scanning the raw storage files instead; the token found may belong to \
+             another account signed in on this machine."
+        );
+        scan_for_token_blobs(&leveldb_dir).with_context(|| {
+            format!(
+                "failed to read {} (close Discord and retry — LevelDB may be locked)",
+                leveldb_dir.display()
+            )
+        })?
+    } else {
+        current
+    };
     if blobs.is_empty() {
         return Err(anyhow!(
             "No encrypted token blobs found in {}. Make sure you're logged into the Discord desktop app.",

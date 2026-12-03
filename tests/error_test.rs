@@ -14,9 +14,6 @@ fn test_is_retryable() {
         "RateLimited should be retryable"
     );
 
-    let timeout = DiscordError::Timeout;
-    assert!(timeout.is_retryable(), "Timeout should be retryable");
-
     let reconnect = DiscordError::GatewayReconnectRequested;
     assert!(
         reconnect.is_retryable(),
@@ -29,6 +26,18 @@ fn test_is_retryable() {
         "GatewayConnection should be retryable"
     );
 
+    // A request Discord may have carried out: resending a POST posts twice.
+    let timeout = DiscordError::Timeout;
+    assert!(!timeout.is_retryable(), "Timeout should NOT be retryable");
+    assert!(timeout.is_outcome_unknown());
+    let bad_gateway = DiscordError::ServiceError {
+        status: 502,
+        body: String::new(),
+    };
+    assert!(!bad_gateway.is_retryable(), "a 5xx should NOT be retryable");
+    assert!(bad_gateway.is_outcome_unknown());
+    assert!(!rate_limited.is_outcome_unknown());
+
     // Non-retryable errors
     let auth_failed = DiscordError::AuthenticationFailed;
     assert!(
@@ -39,6 +48,8 @@ fn test_is_retryable() {
     let not_found = DiscordError::NotFound {
         resource_type: "user".to_string(),
         id: "123".to_string(),
+        code: Some(10013),
+        message: "Unknown User".to_string(),
     };
     assert!(
         !not_found.is_retryable(),
@@ -47,6 +58,7 @@ fn test_is_retryable() {
 
     let permission_denied = DiscordError::PermissionDenied {
         permission: "SEND_MESSAGES".to_string(),
+        code: Some(50013),
     };
     assert!(
         !permission_denied.is_retryable(),
@@ -63,7 +75,7 @@ fn test_is_retryable() {
 #[test]
 fn test_context_retryable() {
     // Create a retryable source error
-    let source = DiscordError::Timeout;
+    let source = DiscordError::GatewayReconnectRequested;
 
     // Wrap it in context manually or via trait
     // The trait returns Result<T>, so let's construct manually for testing the

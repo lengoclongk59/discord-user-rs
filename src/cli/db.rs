@@ -141,13 +141,11 @@ impl Db {
                     INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
                 END;",
             );
-            // Best-effort backfill of existing rows. Skipped silently if
-            // the virtual table does not exist (FTS5 unavailable).
-            let _ = c.execute_batch(
-                "INSERT INTO messages_fts(rowid, content)
-                    SELECT rowid, content FROM messages
-                    WHERE rowid NOT IN (SELECT rowid FROM messages_fts);",
-            );
+            // Index the rows stored before this step. A `rowid NOT IN
+            // (SELECT rowid FROM messages_fts)` filter matches nothing on an
+            // external-content table (its rowids are read from `messages`),
+            // so rebuild the whole index. Fails only without FTS5.
+            let _ = c.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');");
         }
 
         if version < 4 {
@@ -352,12 +350,10 @@ impl Db {
             let mut stmt = self.conn.prepare(&sql)?;
             if let Some(cid) = channel_id {
                 stmt.query_map(params![phrase, cid, limit], row_to_msg)?
-                    .filter_map(|r| r.ok())
-                    .collect()
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             } else {
                 stmt.query_map(params![phrase, limit], row_to_msg)?
-                    .filter_map(|r| r.ok())
-                    .collect()
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             }
         } else {
             let pattern = format!("%{}%", keyword.to_lowercase());
@@ -376,12 +372,10 @@ impl Db {
             let mut stmt = self.conn.prepare(&sql)?;
             if let Some(cid) = channel_id {
                 stmt.query_map(params![pattern, cid, limit], row_to_msg)?
-                    .filter_map(|r| r.ok())
-                    .collect()
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             } else {
                 stmt.query_map(params![pattern, limit], row_to_msg)?
-                    .filter_map(|r| r.ok())
-                    .collect()
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             }
         };
         let mut out = rows;
@@ -424,12 +418,10 @@ impl Db {
         let rows: Vec<_> = match cutoff {
             Some(c) => stmt
                 .query_map(params![channel_id, c], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             None => stmt
                 .query_map(params![channel_id], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         Ok(rows)
     }
@@ -469,24 +461,43 @@ impl Db {
                     params![channel_id.unwrap(), cutoff.unwrap(), limit],
                     row_to_msg,
                 )?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (Some(_), None) => stmt
                 .query_map(params![channel_id.unwrap(), limit], row_to_msg)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (None, Some(_)) => stmt
                 .query_map(params![cutoff.unwrap(), limit], row_to_msg)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (None, None) => stmt
                 .query_map(params![limit], row_to_msg)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         let mut out = rows;
         out.reverse();
         Ok(out)
+    }
+
+    /// Every stored message of a channel, oldest first, optionally only the
+    /// last `hours`. Unlike [`Self::recent`] there is no row cap, and a row
+    /// that cannot be read fails the call instead of being left out, so an
+    /// export is never silently short.
+    pub fn channel_messages(
+        &self,
+        channel_id: &str,
+        hours: Option<i64>,
+    ) -> Result<Vec<StoredMessage>> {
+        let cutoff = hours.map(|h| (Utc::now() - chrono::Duration::hours(h)).to_rfc3339());
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, channel_id, sender_id, sender_name, content, timestamp,
+                    guild_id, guild_name, channel_name, edited_timestamp
+             FROM messages
+             WHERE channel_id = ?1 AND (?2 IS NULL OR timestamp >= ?2)
+             ORDER BY timestamp ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![channel_id, cutoff], row_to_msg)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn stats(&self) -> Result<Vec<(String, Option<String>, i64)>> {
@@ -504,8 +515,7 @@ impl Db {
                     r.get::<_, i64>(2)?,
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -517,8 +527,7 @@ impl Db {
         )?;
         let ids: Vec<String> = stmt
             .query_map(params![name], |r| r.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         match ids.len() {
             0 => {
                 // Check whether the local DB has any rows at all to give a better hint.
@@ -569,12 +578,10 @@ impl Db {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows: Vec<StoredMessage> = if let Some(cid) = channel_id {
             stmt.query_map(params![midnight, cid], row_to_msg)?
-                .filter_map(|r| r.ok())
-                .collect()
+                .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             stmt.query_map(params![midnight], row_to_msg)?
-                .filter_map(|r| r.ok())
-                .collect()
+                .collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(rows)
     }
@@ -619,20 +626,16 @@ impl Db {
         let rows: Vec<(String, i64, String, String)> = match (cid_pos, hours_pos) {
             (Some(_), Some(_)) => stmt
                 .query_map(params![channel_id.unwrap(), cutoff.unwrap(), limit], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (Some(_), None) => stmt
                 .query_map(params![channel_id.unwrap(), limit], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (None, Some(_)) => stmt
                 .query_map(params![cutoff.unwrap(), limit], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (None, None) => stmt
                 .query_map(params![limit], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         Ok(rows)
     }
@@ -684,17 +687,16 @@ impl Db {
         let rows: Vec<(String, i64)> = match (cid_pos, hours_pos) {
             (Some(_), Some(_)) => stmt
                 .query_map(params![channel_id.unwrap(), cutoff.unwrap()], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (Some(_), None) => stmt
                 .query_map(params![channel_id.unwrap()], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
             (None, Some(_)) => stmt
                 .query_map(params![cutoff.unwrap()], mapper)?
-                .filter_map(|r| r.ok())
-                .collect(),
-            (None, None) => stmt.query_map([], mapper)?.filter_map(|r| r.ok()).collect(),
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            (None, None) => stmt
+                .query_map([], mapper)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         Ok(rows)
     }
@@ -708,11 +710,30 @@ impl Db {
         Ok(count)
     }
 
+    /// Deletes everything stored for a channel: its messages, their
+    /// attachment rows and the `dc history` cursor, which would otherwise
+    /// make a fresh archive resume past messages it never fetched. Freed
+    /// pages are zeroed and the WAL truncated, so the bodies do not linger
+    /// in the file.
     pub fn purge(&self, channel_id: &str) -> Result<usize> {
-        let deleted = self.conn.execute(
+        self.conn.execute_batch("PRAGMA secure_delete = ON;")?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM attachments
+                WHERE msg_id IN (SELECT msg_id FROM messages WHERE channel_id = ?1)",
+            params![channel_id],
+        )?;
+        let deleted = tx.execute(
             "DELETE FROM messages WHERE channel_id = ?1",
             params![channel_id],
         )?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![format!("history_cursor:{}", channel_id)],
+        )?;
+        tx.commit()?;
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(deleted)
     }
 
@@ -803,6 +824,7 @@ fn row_to_msg(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::types::StoredAttachment;
 
     fn make_msg(
         id: &str,
@@ -876,6 +898,111 @@ mod tests {
         assert_eq!(db.last_msg_id("c1").unwrap(), Some("101".to_string()));
         assert_eq!(db.last_msg_id("c2").unwrap(), Some("200".to_string()));
         assert_eq!(db.last_msg_id("nope").unwrap(), None);
+    }
+
+    #[test]
+    fn channel_messages_returns_every_row_oldest_first() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut msgs = sample_messages();
+        msgs[1].timestamp = Utc::now() - chrono::Duration::hours(5);
+        db.insert_batch(&msgs).unwrap();
+        let ids = |rows: Vec<StoredMessage>| -> Vec<String> {
+            rows.into_iter().map(|m| m.msg_id).collect()
+        };
+        assert_eq!(
+            ids(db.channel_messages("c1", None).unwrap()),
+            ["101", "100"]
+        );
+        assert_eq!(ids(db.channel_messages("c1", Some(1)).unwrap()), ["100"]);
+    }
+
+    #[test]
+    fn purge_removes_attachments_and_the_history_cursor() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut msgs = sample_messages();
+        for m in msgs.iter_mut().filter(|m| m.msg_id != "101") {
+            m.attachments.push(StoredAttachment {
+                attach_id: format!("a{}", m.msg_id),
+                filename: "image.png".into(),
+                url: "https://cdn.discordapp.com/attachments/x".into(),
+                content_type: None,
+                size: 1,
+            });
+        }
+        db.insert_batch(&msgs).unwrap();
+        db.set_history_cursor("c1", "100").unwrap();
+        db.set_history_cursor("c2", "200").unwrap();
+
+        assert_eq!(db.purge("c1").unwrap(), 2);
+
+        let attachments: Vec<String> = db
+            .conn
+            .prepare("SELECT msg_id FROM attachments")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(attachments, ["200"], "only the other channel's rows stay");
+        assert_eq!(
+            db.history_cursor("c1").unwrap(),
+            None,
+            "a re-archive must not resume from the purged cursor"
+        );
+        assert_eq!(db.history_cursor("c2").unwrap().as_deref(), Some("200"));
+    }
+
+    #[test]
+    fn upgrading_an_archive_indexes_its_existing_messages() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                msg_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, sender_id TEXT,
+                sender_name TEXT, content TEXT, timestamp TEXT NOT NULL, guild_id TEXT,
+                guild_name TEXT, channel_name TEXT, edited_timestamp TEXT);
+            CREATE TABLE attachments (
+                msg_id TEXT NOT NULL, attach_id TEXT NOT NULL, filename TEXT, url TEXT,
+                content_type TEXT, size INTEGER, PRIMARY KEY (msg_id, attach_id));
+            INSERT INTO messages (msg_id, channel_id, sender_name, content, timestamp)
+                VALUES ('1', 'c1', 'alice', 'stored before fts', '2024-01-01T00:00:00+00:00');
+            PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        Db::init_schema(&conn).unwrap();
+        let db = Db { conn };
+        assert!(db.has_fts(), "this SQLite build has FTS5");
+        let check = |db: &Db| {
+            db.conn
+                .execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');")
+                .expect("the FTS index matches the messages table");
+        };
+
+        assert_eq!(db.search("before", None, 10).unwrap().len(), 1);
+        check(&db);
+        // The update and delete triggers remove the old index entry, which
+        // corrupts the index for a row that was never indexed.
+        db.apply_edit("1", Some("edited later"), None).unwrap();
+        assert!(db.search("before", None, 10).unwrap().is_empty());
+        assert_eq!(db.search("later", None, 10).unwrap().len(), 1);
+        check(&db);
+        db.purge("c1").unwrap();
+        assert!(db.search("later", None, 10).unwrap().is_empty());
+        check(&db);
+    }
+
+    #[test]
+    fn a_row_that_cannot_be_read_fails_the_query() {
+        let db = Db::open_in_memory().unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO messages (msg_id, channel_id, sender_name, content, timestamp)
+                 VALUES ('1', 'c1', 'alice', 'hello', 'not a date')",
+                [],
+            )
+            .unwrap();
+        assert!(db.recent(None, None, 10).is_err(), "not an empty result");
+        assert!(db.search("hello", None, 10).is_err());
+        assert!(db.today(None).is_err());
     }
 
     #[test]

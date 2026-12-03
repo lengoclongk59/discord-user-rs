@@ -1,7 +1,5 @@
 //! `discord dc guild ...` — guild settings & own membership.
 
-use std::io::{self, Write};
-
 use anyhow::Result;
 use clap::Subcommand;
 
@@ -194,15 +192,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: GuildCmd) -> Result<()> {
         }
 
         GuildCmd::Leave { guild, yes } => {
-            if !yes {
-                print!("Leave guild {}? Type 'yes' to confirm: ", guild);
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+            if !yes && !output::confirm(&format!("Leave guild {}?", guild))? {
+                return Ok(());
             }
             api.guild_leave(&guild).await?;
             if ctx.json {

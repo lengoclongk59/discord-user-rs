@@ -1,7 +1,5 @@
 //! `discord purge <CHANNEL>` — delete stored messages for a channel.
 
-use std::io::{self, Write};
-
 use anyhow::Result;
 
 use crate::cli::args::PurgeArgs;
@@ -24,18 +22,13 @@ pub fn run(ctx: &Ctx, args: PurgeArgs) -> Result<()> {
         return Ok(());
     }
 
-    if !args.yes {
-        print!(
-            "Delete {} messages for channel {}? Type 'yes' to confirm: ",
+    if !args.yes
+        && !output::confirm(&format!(
+            "Delete {} messages for channel {}?",
             count, channel_id
-        );
-        io::stdout().flush()?;
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        if input.trim() != "yes" {
-            output::dim("Aborted.");
-            return Ok(());
-        }
+        ))?
+    {
+        return Ok(());
     }
 
     // Re-open as mutable for the delete

@@ -148,14 +148,15 @@ impl WriteApi {
     }
 
     /// PATCH /channels/{thread_id} — archive (and optionally lock) a thread.
+    /// Without `locked` the lock state is left as it is.
     pub async fn thread_archive(&self, thread_id: &str, locked: bool) -> Result<Value> {
         let tid: u64 = thread_id
             .parse()
             .map_err(|_| anyhow!("invalid thread id: {}", thread_id))?;
-        let body = json!({
-            "archived": true,
-            "locked": locked,
-        });
+        let mut body = json!({ "archived": true });
+        if locked {
+            body["locked"] = json!(true);
+        }
         self.raw()
             .patch::<Value, _>(Route::EditChannel { channel_id: tid }, body)
             .await

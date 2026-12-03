@@ -37,15 +37,11 @@ pub async fn run(ctx: &Ctx, guild: &str, output_file: Option<PathBuf>) -> Result
         }};
     }
 
-    let channels = fetch_or_warn!("channels", api.list_text_channels(&guild_id), Vec::new());
+    let channels = fetch_or_warn!("channels", api.list_guild_channels(&guild_id), Vec::new());
     let roles = fetch_or_warn!("roles", api.get_guild_roles(&guild_id), Vec::new());
     let emojis = fetch_or_warn!("emojis", api.get_guild_emojis(&guild_id), Vec::new());
     let stickers = fetch_or_warn!("stickers", api.get_guild_stickers(&guild_id), Vec::new());
-    let members = fetch_or_warn!(
-        "members",
-        api.list_guild_members(&guild_id, 1000),
-        Vec::new()
-    );
+    let members = fetch_or_warn!("members", api.list_all_guild_members(&guild_id), Vec::new());
     let threads = match api.get_active_threads(&guild_id).await {
         Ok(r) => r.threads,
         Err(e) => {
@@ -79,7 +75,7 @@ pub async fn run(ctx: &Ctx, guild: &str, output_file: Option<PathBuf>) -> Result
             snapshot.members.len(),
         ));
     } else {
-        println!("{}", json);
+        println!("{}", output::sanitize_json(&json));
     }
     if !failures.is_empty() {
         // Non-zero exit so scripts can detect a degraded snapshot.

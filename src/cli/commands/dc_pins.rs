@@ -24,7 +24,7 @@ pub async fn run(ctx: &Ctx, channel: &str) -> Result<()> {
 
     let pins = api.get_pins(channel).await?;
 
-    if pins.is_empty() {
+    if pins.is_empty() && !ctx.json {
         output::dim("No pinned messages.");
         return Ok(());
     }

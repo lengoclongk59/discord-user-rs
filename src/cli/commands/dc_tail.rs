@@ -14,6 +14,7 @@
 //! `Arc<tokio::sync::Mutex<Db>>` that held the lock across awaits and
 //! serialized live events one row at a time behind every snapshot insert.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,17 +30,22 @@ use crate::cli::commands::Ctx;
 use crate::cli::config;
 use crate::cli::db::Db;
 use crate::cli::output;
-use crate::cli::types::{ChannelContext, StoredMessage};
+use crate::cli::types::{self, ChannelContext, StoredMessage};
+use crate::typed_events::MessageUpdateEvent;
 use crate::ConnectionStage;
 
 enum DbOp {
     Insert(Vec<StoredMessage>),
+    Change { msg_id: String, change: Change },
+}
+
+/// A live edit or delete of a stored message.
+enum Change {
     Edit {
-        msg_id: String,
         content: String,
         edited_at: Option<String>,
     },
-    Delete(String),
+    Delete,
 }
 
 pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()> {
@@ -103,11 +109,27 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&msg.author.username);
-            let display = msg.content.replace('\n', " ");
-            println!("{} {}: {}", ts.dimmed(), sender.bold(), display);
+            let display = output::sanitize(&msg.content.replace('\n', " "));
+            println!(
+                "{} {}: {}",
+                ts.dimmed(),
+                output::sanitize(sender).bold(),
+                display
+            );
 
             // Persist via the same DTO path the REST sync uses, so the
             // schema and edit semantics stay consistent.
+            let attachment =
+                |a: &crate::types::message::Attachment| crate::cli::types::AttachmentDto {
+                    id: a.id.clone(),
+                    filename: a.filename.clone(),
+                    url: Some(a.url.clone()),
+                    content_type: a.content_type.clone(),
+                    size: a.size,
+                };
+            let embed = |e: &crate::types::message::Embed| crate::cli::types::EmbedDto {
+                title: e.title.clone(),
+            };
             let raw = crate::cli::types::MessageRaw {
                 id: msg.id.clone(),
                 channel_id: Some(msg.channel_id.clone()),
@@ -119,18 +141,39 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
                     username: msg.author.username.clone(),
                     global_name: msg.author.global_name.clone(),
                 },
-                attachments: msg
-                    .attachments
+                attachments: msg.attachments.iter().map(attachment).collect(),
+                embeds: msg.embeds.iter().map(embed).collect(),
+                message_snapshots: msg
+                    .message_snapshots
                     .iter()
-                    .map(|a| crate::cli::types::AttachmentDto {
-                        id: a.id.clone(),
-                        filename: a.filename.clone(),
-                        url: Some(a.url.clone()),
-                        content_type: a.content_type.clone(),
-                        size: a.size,
+                    .flatten()
+                    .map(|s| crate::cli::types::SnapshotDto {
+                        message: crate::cli::types::SnapshotMessageDto {
+                            content: s.message.content.clone().unwrap_or_default(),
+                            attachments: s
+                                .message
+                                .attachments
+                                .iter()
+                                .flatten()
+                                .map(attachment)
+                                .collect(),
+                            embeds: s.message.embeds.iter().flatten().map(embed).collect(),
+                        },
                     })
                     .collect(),
-                embeds: Vec::new(),
+                sticker_items: msg
+                    .sticker_items
+                    .iter()
+                    .flatten()
+                    .map(|s| crate::cli::types::StickerItemDto {
+                        name: s.name.clone(),
+                    })
+                    .collect(),
+                poll: msg.poll.as_ref().map(|p| crate::cli::types::PollDto {
+                    question: crate::cli::types::PollMediaDto {
+                        text: p.question.text.clone(),
+                    },
+                }),
             };
             let stored = StoredMessage::from_raw_with_ctx(&raw, &msg.channel_id, &meta);
             let _ = db_tx.send(DbOp::Insert(vec![stored]));
@@ -149,18 +192,24 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
             let Some(content) = event.content.as_deref() else {
                 return;
             };
-            let display = content.replace('\n', " ");
-            println!(
-                "{} {} {}: {}",
-                "          ".dimmed(),
-                event.id.dimmed(),
-                "[edited]".yellow(),
-                display
-            );
-            let _ = db_tx.send(DbOp::Edit {
+            // An update without edited_timestamp is Discord adding an embed
+            // (a link preview), not an edit by the author.
+            if event.edited_timestamp.is_some() {
+                println!(
+                    "{} {} {}: {}",
+                    "          ".dimmed(),
+                    output::sanitize(&event.id).dimmed(),
+                    "[edited]".yellow(),
+                    output::sanitize(&content.replace('\n', " "))
+                );
+            }
+            let content = edited_content(&event, content);
+            let _ = db_tx.send(DbOp::Change {
                 msg_id: event.id.clone(),
-                content: content.to_string(),
-                edited_at: event.edited_timestamp.clone(),
+                change: Change::Edit {
+                    content,
+                    edited_at: event.edited_timestamp.clone(),
+                },
             });
         })
         .await
@@ -177,10 +226,13 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
             println!(
                 "{} {} {}",
                 "          ".dimmed(),
-                event.id.dimmed(),
+                output::sanitize(&event.id).dimmed(),
                 "[deleted]".red()
             );
-            let _ = db_tx.send(DbOp::Delete(event.id.clone()));
+            let _ = db_tx.send(DbOp::Change {
+                msg_id: event.id.clone(),
+                change: Change::Delete,
+            });
         })
         .await
     };
@@ -221,27 +273,10 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
                 return;
             }
         };
+        let mut held = VecDeque::new();
         while let Some(op) = db_rx.recv().await {
-            match op {
-                DbOp::Insert(msgs) => {
-                    if let Err(e) = db.insert_batch(&msgs) {
-                        output::err(&format!("persist insert failed: {}", e));
-                    }
-                }
-                DbOp::Edit {
-                    msg_id,
-                    content,
-                    edited_at,
-                } => {
-                    if let Err(e) = db.apply_edit(&msg_id, Some(&content), edited_at.as_deref()) {
-                        output::err(&format!("persist edit failed: {}", e));
-                    }
-                }
-                DbOp::Delete(msg_id) => {
-                    if let Err(e) = db.apply_delete(&msg_id) {
-                        output::err(&format!("persist delete failed: {}", e));
-                    }
-                }
+            if let Err(e) = apply(&mut db, &mut held, op) {
+                output::err(&format!("persist failed: {}", e));
             }
         }
     });
@@ -265,6 +300,82 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
 
     output::dim("Stopped.");
     Ok(())
+}
+
+/// The stored content of an edited message with the text `text`. The update
+/// carries the whole message, so it is rebuilt the way a synced row is, with
+/// its file, embed, forward, sticker and poll lines.
+fn edited_content(event: &MessageUpdateEvent, text: &str) -> String {
+    let forwarded = event.message_snapshots.iter().flatten().map(|s| {
+        let m = &s.message;
+        types::archived_content(
+            m.content.as_deref().unwrap_or_default(),
+            m.attachments.iter().flatten().map(|a| a.filename.as_str()),
+            m.embeds.iter().flatten().filter_map(|e| e.title.as_deref()),
+            [],
+        )
+    });
+    let markers = types::content_markers(
+        forwarded,
+        event
+            .sticker_items
+            .iter()
+            .flatten()
+            .map(|s| s.name.as_str()),
+        event.poll.as_ref().and_then(|p| p.question.text.as_deref()),
+    );
+    types::archived_content(
+        text,
+        event
+            .attachments
+            .iter()
+            .filter_map(|a| a["filename"].as_str()),
+        event.embeds.iter().filter_map(|e| e["title"].as_str()),
+        markers,
+    )
+}
+
+/// How many changes to unknown messages the writer keeps waiting for an
+/// insert. Most are edits of messages older than the archive, which never
+/// come, so the oldest is dropped past this.
+const MAX_HELD_CHANGES: usize = 1000;
+
+/// Applies one op in the writer. Each listener callback runs as its own
+/// task, so an edit or delete can reach the writer before the insert of its
+/// message; a change that finds no row is held and applied right after the
+/// insert that stores it.
+fn apply(db: &mut Db, held: &mut VecDeque<(String, Change)>, op: DbOp) -> Result<()> {
+    match op {
+        DbOp::Insert(msgs) => {
+            db.insert_batch(&msgs)?;
+            let (ready, waiting): (VecDeque<_>, VecDeque<_>) = held
+                .drain(..)
+                .partition(|(id, _)| msgs.iter().any(|m| m.msg_id == *id));
+            *held = waiting;
+            for (msg_id, change) in ready {
+                apply_change(db, &msg_id, &change)?;
+            }
+        }
+        DbOp::Change { msg_id, change } => {
+            if !apply_change(db, &msg_id, &change)? {
+                if held.len() == MAX_HELD_CHANGES {
+                    held.pop_front();
+                }
+                held.push_back((msg_id, change));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns false when no stored row has `msg_id`.
+fn apply_change(db: &Db, msg_id: &str, change: &Change) -> Result<bool> {
+    match change {
+        Change::Edit { content, edited_at } => {
+            db.apply_edit(msg_id, Some(content), edited_at.as_deref())
+        }
+        Change::Delete => db.apply_delete(msg_id),
+    }
 }
 
 /// How long `dc tail` waits for READY before giving up.
@@ -306,7 +417,7 @@ async fn store_snapshot(
     let mut db = Db::open(db_path)?;
     let Some(last) = last else {
         let page = api
-            .fetch_messages_page(channel, None, None, limit, meta)
+            .fetch_messages_page(channel, None, None, limit, meta, |_| Ok(()))
             .await?;
         db.insert_batch(&page.messages)?;
         return Ok((page.messages.len(), page.messages));
@@ -315,8 +426,10 @@ async fn store_snapshot(
         last,
         limit,
         move |cursor| async move {
-            api.fetch_messages_page(channel, Some(&cursor), None, CATCH_UP_CHUNK, meta)
-                .await
+            api.fetch_messages_page(channel, Some(&cursor), None, CATCH_UP_CHUNK, meta, |_| {
+                Ok(())
+            })
+            .await
         },
         |messages| db.insert_batch(messages).map(|_| ()),
     )
@@ -391,6 +504,29 @@ mod tests {
         messages.iter().map(|m| m.msg_id.clone()).collect()
     }
 
+    #[test]
+    fn an_edit_keeps_the_forward_sticker_and_poll_lines() {
+        let event: MessageUpdateEvent = serde_json::from_value(serde_json::json!({
+            "id": "1", "channel_id": "c", "content": "edited",
+            "attachments": [{ "id": "2", "filename": "b.png" }],
+            "message_snapshots": [{ "message": {
+                "type": 0, "content": "original text",
+                "timestamp": "2024-01-01T00:00:00+00:00",
+                "attachments": [{
+                    "id": "3", "filename": "a.png", "size": 1, "url": "u", "proxy_url": "p"
+                }],
+            }}],
+            "sticker_items": [{ "id": "4", "name": "wave", "format_type": 1 }],
+            "poll": { "question": { "text": "lunch?" }, "answers": [] },
+        }))
+        .expect("the update parses");
+        assert_eq!(
+            edited_content(&event, "edited"),
+            "edited\n[attachment: b.png]\n[forwarded] original text\n[attachment: a.png]\n\
+             [sticker: wave]\n[poll: lunch?]"
+        );
+    }
+
     #[tokio::test]
     async fn catch_up_stores_every_page_up_to_the_present() {
         let mut pages =
@@ -428,6 +564,57 @@ mod tests {
             ["17", "18"],
             "the newest `limit`, oldest first"
         );
+    }
+
+    #[test]
+    fn a_change_that_overtakes_its_insert_is_applied_after_it() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut held = VecDeque::new();
+        let edit = DbOp::Change {
+            msg_id: "1".into(),
+            change: Change::Edit {
+                content: "edited".into(),
+                edited_at: Some("2024-01-01T00:00:01+00:00".into()),
+            },
+        };
+        let delete = DbOp::Change {
+            msg_id: "2".into(),
+            change: Change::Delete,
+        };
+        apply(&mut db, &mut held, edit).unwrap();
+        apply(&mut db, &mut held, delete).unwrap();
+        assert_eq!(held.len(), 2, "no row yet, so both wait");
+
+        let mut original = message(1);
+        original.content = "original".into();
+        apply(&mut db, &mut held, DbOp::Insert(vec![original, message(2)])).unwrap();
+
+        assert!(held.is_empty());
+        let stored = db.channel_messages("c", None).unwrap();
+        let content = |id: &str| -> String {
+            let row = stored.iter().find(|m| m.msg_id == id).unwrap();
+            row.content.clone()
+        };
+        assert_eq!(content("1"), "edited", "the edit is not lost");
+        assert!(
+            content("2").ends_with("[deleted]"),
+            "the delete is not lost"
+        );
+    }
+
+    #[test]
+    fn changes_to_messages_that_never_arrive_are_capped() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut held = VecDeque::new();
+        for id in 0..=MAX_HELD_CHANGES {
+            let op = DbOp::Change {
+                msg_id: id.to_string(),
+                change: Change::Delete,
+            };
+            apply(&mut db, &mut held, op).unwrap();
+        }
+        assert_eq!(held.len(), MAX_HELD_CHANGES);
+        assert_eq!(held.front().unwrap().0, "1", "the oldest is dropped");
     }
 
     #[tokio::test]

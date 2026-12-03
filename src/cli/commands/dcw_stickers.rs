@@ -1,7 +1,5 @@
 //! `discord dc sticker ...` — custom guild sticker management.
 
-use std::io::{self, Write};
-
 use anyhow::Result;
 use clap::Subcommand;
 use serde_json::json;
@@ -118,18 +116,13 @@ pub async fn dispatch(ctx: &Ctx, cmd: StickerCmd) -> Result<()> {
             sticker_id,
             yes,
         } => {
-            if !yes {
-                print!(
-                    "Delete sticker {} from guild {}? Type 'yes' to confirm: ",
+            if !yes
+                && !output::confirm(&format!(
+                    "Delete sticker {} from guild {}?",
                     sticker_id, guild
-                );
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+                ))?
+            {
+                return Ok(());
             }
             api.sticker_delete(&guild, &sticker_id).await?;
             if ctx.json {

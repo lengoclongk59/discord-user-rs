@@ -31,8 +31,19 @@ pub async fn run(
     } else {
         Some(keyword)
     };
-    if content.is_none() && author.is_none() && mentions.is_none() && has.is_none() && !pinned {
-        bail!("provide a keyword or at least one of --author, --mentions, --has, --pinned");
+    if content.is_none()
+        && channel.is_none()
+        && author.is_none()
+        && mentions.is_none()
+        && has.is_none()
+        && !pinned
+        && before.is_none()
+        && after.is_none()
+    {
+        bail!(
+            "provide a keyword or at least one of --channel, --author, --mentions, --has, \
+             --pinned, --before, --after"
+        );
     }
 
     let guild_id = api.resolve_guild_id(guild).await?;

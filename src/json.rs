@@ -2,9 +2,13 @@
 //! `simd-json` (when the `simd_json` feature flag is enabled).
 //!
 //! # Usage
-//! ```ignore
-//! use crate::json;
+//! ```
+//! use discord_user::json;
+//! # #[derive(serde::Deserialize)]
+//! # struct MyType {}
+//! # let text = "{}";
 //! let value: MyType = json::from_str(&text)?;
+//! # Ok::<(), json::Error>(())
 //! ```
 //!
 //! The feature flag is purely an implementation detail; callers always use the

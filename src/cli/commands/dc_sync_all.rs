@@ -21,12 +21,13 @@ pub async fn run(ctx: &Ctx, limit: u32) -> Result<()> {
         guilds.len()
     ));
 
-    // Count total channels for progress bar
+    // Count total channels for progress bar. Forum posts are threads, synced
+    // below; a forum itself and a hidden channel have no history to read.
     let mut all_channels = Vec::new();
     for g in &guilds {
-        match api.list_text_channels(&g.id).await {
+        match api.list_guild_channels(&g.id).await {
             Ok(channels) => {
-                for ch in channels {
+                for ch in channels.into_iter().filter(|c| c.has_readable_history()) {
                     all_channels.push((g.id.clone(), g.name.clone(), ch));
                 }
             }
@@ -75,16 +76,18 @@ pub async fn run(ctx: &Ctx, limit: u32) -> Result<()> {
         };
         let last = db.last_msg_id(&ch.id)?;
         match api
-            .fetch_messages_page(&ch.id, last.as_deref(), None, limit, &ctx)
+            .fetch_messages_page(&ch.id, last.as_deref(), None, limit, &ctx, |messages| {
+                total_new += db.insert_batch(messages)?;
+                Ok(())
+            })
             .await
         {
             Ok(page) => {
-                let inserted = db.insert_batch(&page.messages)?;
-                total_new += inserted;
                 if page.hit_limit {
                     hit_limit_targets.push(format!("{} #{}", guild_name, ch_name));
                 }
             }
+            Err(e) if is_db_error(&e) => return Err(e),
             Err(e) => {
                 pb.suspend(|| {
                     output::err(&format!("{} #{}: {}", guild_name, ch_name, e));
@@ -105,16 +108,18 @@ pub async fn run(ctx: &Ctx, limit: u32) -> Result<()> {
         };
         let last = db.last_msg_id(thread_id)?;
         match api
-            .fetch_messages_page(thread_id, last.as_deref(), None, limit, &ctx)
+            .fetch_messages_page(thread_id, last.as_deref(), None, limit, &ctx, |messages| {
+                total_new += db.insert_batch(messages)?;
+                Ok(())
+            })
             .await
         {
             Ok(page) => {
-                let inserted = db.insert_batch(&page.messages)?;
-                total_new += inserted;
                 if page.hit_limit {
                     hit_limit_targets.push(format!("{} thread #{}", guild_name, thread_name));
                 }
             }
+            Err(e) if is_db_error(&e) => return Err(e),
             Err(e) => {
                 pb.suspend(|| {
                     output::err(&format!("{} thread #{}: {}", guild_name, thread_name, e));
@@ -141,4 +146,10 @@ pub async fn run(ctx: &Ctx, limit: u32) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// A failed archive write stops the whole run; a failed fetch only skips
+/// its target.
+fn is_db_error(e: &anyhow::Error) -> bool {
+    e.is::<rusqlite::Error>()
 }

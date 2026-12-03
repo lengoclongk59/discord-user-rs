@@ -3,9 +3,11 @@
 //! Endpoints under `/lobbies` — Discord's app-managed group communication
 //! primitive used by embedded activities.
 
+use serde_json::json;
+
 use crate::{
     context::DiscordContext,
-    error::Result,
+    error::{DiscordError, Result},
     route::Route,
     types::{
         lobby::{Lobby, LobbyMember},
@@ -94,20 +96,29 @@ pub trait LobbyOps: DiscordContext {
             .await
     }
 
-    /// Bulk replace the full lobby member set.
+    /// Add, update or remove up to 25 lobby members in one request.
     ///
-    /// Targets `PATCH /lobbies/{lobby.id}/members`. The supplied list becomes
-    /// the new member roster — members not present are removed.
+    /// Targets `POST /lobbies/{lobby.id}/members/bulk`. Each entry is upserted
+    /// unless it sets `remove_member: true`; members not listed are left
+    /// alone. Returns the upserted members; removed ones are not included.
     ///
     /// # Errors
-    /// Returns [`DiscordError::Http`] on HTTP failure.
+    /// Returns [`DiscordError::InvalidRequest`], without sending anything,
+    /// unless `body` holds 1 to 25 entries. Returns [`DiscordError::Http`] on
+    /// HTTP failure.
     async fn bulk_update_lobby_members(
         &self,
         lobby_id: u64,
         body: BulkUpdateLobbyMembersRequest,
-    ) -> Result<Lobby> {
+    ) -> Result<Vec<LobbyMember>> {
+        let count = body.members.len();
+        if !(1..=25).contains(&count) {
+            return Err(DiscordError::InvalidRequest(format!(
+                "bulk lobby member update takes 1-25 entries, got {count}"
+            )));
+        }
         self.http()
-            .patch(Route::LobbyMembers { lobby_id }, body)
+            .post(Route::BulkUpdateLobbyMembers { lobby_id }, body)
             .await
     }
 
@@ -139,13 +150,14 @@ pub trait LobbyOps: DiscordContext {
 
     /// Remove the channel link from a lobby.
     ///
-    /// Targets `DELETE /lobbies/{lobby.id}/channel-linking`.
+    /// Targets `PATCH /lobbies/{lobby.id}/channel-linking` with no
+    /// `channel_id`, which Discord reads as an unlink.
     ///
     /// # Errors
     /// Returns [`DiscordError::Http`] on HTTP failure.
     async fn unlink_channel_from_lobby(&self, lobby_id: u64) -> Result<()> {
         self.http()
-            .delete(Route::LobbyChannelLink { lobby_id })
+            .patch_no_response(Route::LobbyChannelLink { lobby_id }, json!({}))
             .await
     }
 }

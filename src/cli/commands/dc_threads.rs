@@ -14,7 +14,7 @@ pub async fn run(ctx: &Ctx, guild: &str) -> Result<()> {
     let guild_id = api.resolve_guild_id(guild).await?;
     let resp = api.get_active_threads(&guild_id).await?;
 
-    if resp.threads.is_empty() {
+    if resp.threads.is_empty() && !ctx.json {
         output::dim("No active threads.");
         return Ok(());
     }

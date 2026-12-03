@@ -62,9 +62,10 @@ impl WriteApi {
             .map_err(|e| anyhow!(e.to_string()))
     }
 
-    /// PATCH /users/@me/guilds/{guild_id}/settings — per-channel override,
-    /// expressed as a single-element `channel_overrides` array. Use guild
-    /// `"@me"` for DM/group-DM channels.
+    /// PATCH /users/@me/guilds/{guild_id}/settings — per-channel override.
+    /// The request takes `channel_overrides` as a map keyed by channel id
+    /// (only the response lists them as an array). Use guild `"@me"` for
+    /// DM/group-DM channels.
     pub async fn notif_channel_override(
         &self,
         guild_id: &str,
@@ -76,18 +77,7 @@ impl WriteApi {
         if guild_id != "@me" {
             crate::cli::api::parse_snowflake(guild_id)?;
         }
-        let mut ov = Map::new();
-        ov.insert("channel_id".into(), json!(channel_id));
-        if let Some(m) = muted {
-            ov.insert("muted".into(), json!(m));
-        }
-        if let Some(l) = level {
-            ov.insert("message_notifications".into(), json!(l));
-        }
-        if ov.len() == 1 {
-            return Err(anyhow!("nothing to change: pass --muted and/or --level"));
-        }
-        let body = json!({ "channel_overrides": [Value::Object(ov)] });
+        let body = channel_override_body(channel_id, muted, level)?;
         self.raw()
             .patch::<Value, _>(
                 Route::Custom(format!("users/@me/guilds/{}/settings", guild_id).into()),
@@ -146,5 +136,38 @@ impl WriteApi {
             )
             .await
             .map_err(|e| anyhow!(e.to_string()))
+    }
+}
+
+/// The settings body for one channel override: `channel_overrides` keyed by
+/// channel id.
+fn channel_override_body(
+    channel_id: &str,
+    muted: Option<bool>,
+    level: Option<u8>,
+) -> Result<Value> {
+    let mut ov = Map::new();
+    ov.insert("channel_id".into(), json!(channel_id));
+    if let Some(m) = muted {
+        ov.insert("muted".into(), json!(m));
+    }
+    if let Some(l) = level {
+        ov.insert("message_notifications".into(), json!(l));
+    }
+    if ov.len() == 1 {
+        return Err(anyhow!("nothing to change: pass --muted and/or --level"));
+    }
+    Ok(json!({ "channel_overrides": { channel_id: Value::Object(ov) } }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_overrides_are_keyed_by_channel_id() {
+        let body = channel_override_body("42", Some(true), None).unwrap();
+        assert_eq!(body["channel_overrides"]["42"]["muted"], true);
+        assert!(body["channel_overrides"].is_object(), "not an array");
     }
 }

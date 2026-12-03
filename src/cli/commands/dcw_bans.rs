@@ -1,7 +1,5 @@
 //! `discord dc ban ...` — guild ban management.
 
-use std::io::{self, Write};
-
 use anyhow::Result;
 use clap::Subcommand;
 
@@ -83,18 +81,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: BanCmd) -> Result<()> {
             reason,
             yes,
         } => {
-            if !yes {
-                print!(
-                    "Ban user {} from guild {}? Type 'yes' to confirm: ",
-                    user, guild
-                );
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+            if !yes && !output::confirm(&format!("Ban user {} from guild {}?", user, guild))? {
+                return Ok(());
             }
             api.ban_add(&guild, &user, delete_seconds, reason.as_deref())
                 .await?;
@@ -115,18 +103,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: BanCmd) -> Result<()> {
             reason,
             yes,
         } => {
-            if !yes {
-                print!(
-                    "Unban user {} from guild {}? Type 'yes' to confirm: ",
-                    user, guild
-                );
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+            if !yes && !output::confirm(&format!("Unban user {} from guild {}?", user, guild))? {
+                return Ok(());
             }
             api.ban_remove(&guild, &user, reason.as_deref()).await?;
             if ctx.json {
@@ -176,19 +154,14 @@ pub async fn dispatch(ctx: &Ctx, cmd: BanCmd) -> Result<()> {
                     user_ids.len()
                 ));
             }
-            if !yes {
-                print!(
-                    "Bulk-ban {} user(s) from guild {}? Type 'yes' to confirm: ",
+            if !yes
+                && !output::confirm(&format!(
+                    "Bulk-ban {} user(s) from guild {}?",
                     user_ids.len(),
                     guild
-                );
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+                ))?
+            {
+                return Ok(());
             }
             let result = api
                 .ban_bulk(&guild, &user_ids, delete_seconds, reason.as_deref())

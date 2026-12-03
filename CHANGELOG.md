@@ -34,6 +34,153 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   not missed by both.
 - `dc presence set` IDENTIFYs with the requested status, so the account is no
   longer shown online for a moment before the update.
+- Text from Discord is printed with its control characters escaped. Message
+  bodies, names, table cells, status lines, `dc tail`, `today`, the text
+  export and the `--json` output used to pass ESC, CSI and OSC sequences
+  through, so any member of a shared channel could clear the screen, fake
+  lines or write the clipboard of a user reading it. Control characters other
+  than newline and tab, C1 controls and bidi overrides now show as `\u{..}`
+  (`\uXXXX` in JSON, which decodes to the same text).
+- Windows `auth` / `auth --save` reads the current `token` key from a private
+  copy of the LevelDB, as Linux does, and decrypts that. It used to try every
+  encrypted value in the raw files, stale ones and other signed-in accounts'
+  tokens included, in byte order, and saved the first that Discord accepted,
+  which could be another account. The raw scan is now only the fallback when
+  the copy cannot be read or has no token, and says so.
+- `export` writes every stored message of the channel. It used to keep only
+  the newest 100,000 and still report success. It also no longer fails with
+  "Cannot verify output path safety" for a new file in the current directory
+  (`-o out.json`).
+- `export` refuses the Windows system directories again: `canonicalize`
+  returns `\\?\C:\…` there, which the check never matched. Paths are compared
+  by whole components, so `/etcetera` is no longer taken for `/etc`, and the
+  check runs before the overwrite prompt.
+- `dc download` names each file `<attachment id>_<name>`, so an existing file
+  is that attachment, already downloaded. Names used to come from a per-run
+  counter (`image.png`, `image_1.png`, …), so a second channel's or a later
+  run's files clashed with ones already there and were skipped without being
+  counted; the summary said "Downloaded 0 files (0 errors)". Files kept under
+  the old names are downloaded once more under the new ones. Skipped files
+  are reported, and a file is written under a `.part` name first, so a failed
+  write never looks finished.
+- `dc download` asks Discord for fresh attachment URLs
+  (`POST /attachments/refresh-urls`) before downloading. Stored CDN URLs are
+  signed and expire about a day after a sync, so older archives failed with
+  HTTP 404; without a token, or when the call fails, it warns and uses the
+  stored URLs. Links found in message text keep their query string, which is
+  the signature; it used to be cut off.
+- `purge` also deletes the channel's attachment rows (file names and URLs)
+  and its `dc history` cursor, zeroes the freed pages and truncates the WAL.
+  The cursor made a re-archived channel resume behind messages that were
+  never fetched again.
+- `dc tail` no longer loses an edit or a delete that reaches the archive
+  before the message itself. Each listener runs as its own task, so the
+  order is not the gateway's; a change for a message not stored yet is held
+  (up to 1,000) and applied when the message is stored.
+- `dc tail` stores an edited message with its `[attachment: …]` and
+  `[embed: …]` lines rebuilt from the update, as a synced message has them.
+  An edit used to replace them with the bare text, for good. A live message
+  now gets its embed lines too, and a link preview Discord adds is no longer
+  printed as `[edited]`.
+- `dc tail` also keeps the `[forwarded] …`, `[sticker: …]` and `[poll: …]`
+  lines of an edited message. The typed update had no snapshots, stickers or
+  poll, so an edit of a forward, a sticker or a poll removed those lines.
+- A pre-FTS archive (schema version 1 or 2) has its existing messages indexed
+  on upgrade. The backfill selected nothing, so `search` never found them and
+  a later edit or purge of one corrupted the index.
+- `dc history`, `dc sync` and `sync-all` store each page of messages before
+  they request the next, and `dc history` moves its resume cursor with every
+  page. A failure part-way (a long 429, repeated 5xx, a timeout) or Ctrl+C
+  used to throw away every page already fetched and leave the cursor where
+  it was, so a long backfill that failed near the end started over. The
+  error now says how many new messages were stored. In `sync-all` a failed
+  archive write still stops the run.
+- `dc sync`, `dc history`, `dc tail` and `dc pins` take the channel's guild
+  from `GET /channels/{id}` and make one more request for its name. They used
+  to fetch the channel list of every joined guild: a thread never matched, so
+  thread messages were archived without a guild, a DM cost one request per
+  guild, and a failed request for the owning guild was skipped silently.
+- `dc send` and `dc edit` count Discord's 2,000-character limit in
+  characters. They counted UTF-8 bytes and refused, for example, a
+  1,000-character Vietnamese or CJK message before sending it.
+- `dc send --nonce` also sends `enforce_nonce`, so a retry with the same nonce
+  gets the existing message back instead of posting a second one, and a nonce
+  over 25 characters is refused. Without it Discord only echoed the nonce.
+- `dc send --file` no longer refuses files over 25 MB. Discord's upload limit
+  depends on the account's Nitro plan and the guild's boosts, so Discord's own
+  error now reports a file that is too large.
+- `sync-all` requests history only for text and announcement channels the
+  account can see. It also asked for forum channels, which hold only threads
+  (synced separately), and for channels Discord marks as hidden from the
+  account, printing an error for each on every run. A channel where only
+  Read Message History is denied is still requested.
+- A guild name given to `dc channels`, `dc info`, `dc search` and the other
+  guild commands picks the guild with exactly that name (ignoring case)
+  before looking for names that contain it. With "Rust" and "Rust Vietnam",
+  `rust` used to fail with "2 guilds match".
+- `dc account edit --username` sends the current password Discord requires
+  for it, read from stdin with the new `--password-stdin`; without that flag
+  the command stops before any request. It used to send no password, so the
+  change failed and the `--bio`/`--pronouns` part of the same edit was never
+  sent. When the account fields are saved and the profile update then fails,
+  the error says so.
+- `dc compose embed` adds an embed only when it shows something (a title,
+  description, field, author, footer, image or thumbnail). `--content` alone,
+  with or without `--file`, used to send an empty embed that Discord rejects,
+  so nothing was posted. `--color`, `--url` or `--timestamp` without a visible
+  field, and `--footer-icon`, `--author-url` or `--author-icon` without their
+  parent flag, are refused instead of being sent or dropped.
+- `dc thread archive` without `--locked` leaves the thread's lock as it is. It
+  sent `locked: false`, which unlocked a thread a moderator had locked.
+- `dc notify channel` sends `channel_overrides` as an object keyed by channel
+  id, the shape the settings endpoint takes. It sent an array.
+- With `--json`, `dc emojis`, `stickers`, `members`, `relationships`,
+  `threads`, `events`, `audit`, `pins` and `roles` print `[]` for an empty
+  result instead of nothing. Confirmation prompts are written to stderr; they
+  went to stdout, in front of the JSON.
+- `dc search` pages with `offset` up to `-n`; Discord returns at most 25
+  results per request, and the command used to stop there without saying so.
+  A search by `--channel`, `--before` or `--after` alone is accepted. While
+  Discord is still indexing a guild (HTTP 202, code 110000), the search waits
+  `retry_after` up to three times and then says the index is not ready; it
+  used to fail with "missing field `messages`".
+- `dc snapshot` includes every channel (categories, voice, stage, forum and
+  media too) and pages through all members. It held only text channels and
+  the first 1,000 members, without marking the snapshot incomplete.
+- `dc automod edit` with `--keyword`, `--preset` or `--mention-limit` reads the
+  rule first and sends its trigger metadata back with only those keys
+  changed. It sent only the given keys, which could clear the rule's regex
+  patterns, allow list and raid protection.
+- `dc friend unblock` refuses unless the user is blocked, and
+  `dc friend accept` unless a friend request from the user is pending.
+  Unblock used to remove a friendship of any kind and accept sent a new
+  friend request, each reporting success.
+- Forwarded messages are archived with the forwarded text and files
+  (`[forwarded] …`, and the attachments for `dc download`), sticker-only
+  messages with `[sticker: name]` and polls with `[poll: question]`. Their
+  content used to be empty, so `search` never found them.
+- The archive queries behind `recent`, `search`, `today`, `top`, `timeline`
+  and `stats` fail when a stored row cannot be read. They used to leave the
+  row out of the result without a word.
+- `dc download` caps a long file name at 200 bytes. Multi-byte names were cut
+  by characters and could still exceed the limit.
+- `dc channels` leaves out channels hidden from the account (channel flag
+  OBFUSCATED). They were listed under a placeholder name, with nothing in
+  them the account could read.
+- `dc send --help` says `--nonce` takes at most 25 characters, the limit the
+  command enforces.
+
+### Changed — CLI
+
+- `dc invite delete`, `dc perms clear`, `dc account connection-remove`,
+  `dc friend remove`, `dc friend block` and `dc dm-group remove` ask for
+  confirmation unless `-y` is given, like every other destructive command.
+  Scripts that run them need `-y`.
+- `export --format yaml` writes YAML with serde-saphyr instead of
+  serde_yaml, which is deprecated and archived upstream and is built on
+  unsafe-libyaml, unmaintained per RustSec (RUSTSEC-2024-0449). IDs stay
+  quoted strings; quoting style and line breaks can differ from before.
+  Building the CLI needs Rust 1.89 or newer.
 
 ### Changed — library: when a REST request is sent again
 
@@ -67,6 +214,109 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   the user-client capabilities value, which as intents asked for the
   privileged `GUILD_PRESENCES` and for nothing from `DIRECT_MESSAGE_TYPING`
   up.
+- `DiscordError::is_retryable()` is true only when resending is safe whatever
+  the method: a 429, a connection that never opened, a gateway failure. It
+  used to be true for a 5xx, a timeout and `DiscordError::Timeout`, after
+  which Discord may already have carried the request out, so an embedder
+  using `ResendPolicy::Never` and resending what it called retryable posted a
+  message twice. The new `is_outcome_unknown()` covers those; resend them
+  only for an idempotent method.
+- `DiscordError::NotFound` gains `code` (Discord's JSON error code) and
+  `message`, and `PermissionDenied` gains `code`. `NotFound` reads as
+  `Unknown Message (message 2)`.
+- `client::RatelimitingBucket::reset_at` is an `Instant` on the local
+  monotonic clock, and `reset_after` is gone. `Ratelimit::pre_hook` returns
+  `Result<()>`.
+- `DiscordHttpClient::new` and `with_headers` panic when the proxy URL is not
+  valid. They used to drop it and send every request directly.
+  `DiscordUserBuilder::build` returns `DiscordError::InvalidRequest` instead.
+- `post_multipart` and `post_raw_multipart` map a 400, 401, 403 or 404 to the
+  same errors as a JSON request (`InvalidRequest`, `InvalidToken`,
+  `PermissionDenied`, `NotFound`, ...) instead of `UnexpectedStatusCode`, and
+  `post_raw_multipart` returns a 429 as `RateLimited`.
+- `Gateway::send_raw`, `request_guild_members`, `request_soundboard_sounds`,
+  `request_channel_info` and `send_voice_state_update` (and so
+  `DiscordUser`'s voice calls) return `DiscordError::GatewayConnection` when
+  no connection is open: before `connect()`, while the gateway waits to
+  reconnect, after `disconnect()`. They used to return `Ok` and drop the
+  payload. `update_presence` still keeps the presence for the next
+  connection.
+- `ScheduledEventOps::get_guild_scheduled_events` takes a `with_user_count`
+  flag, which its docs described but it did not have, so `user_count` was
+  never filled in. `Route::GetGuildScheduledEvents` gains the same field.
+- `LobbyOps::bulk_update_lobby_members` returns the upserted
+  `Vec<LobbyMember>` instead of a `Lobby`, and `Route::LobbyMembers`
+  (`lobbies/{id}/members`, an endpoint Discord does not have) is replaced by
+  `Route::BulkUpdateLobbyMembers`.
+- `Route::GetGuildBans`, `GetPollAnswerVoters` and
+  `GetGuildScheduledEventUsers` gain `after` and `limit` paging fields.
+- `proto::StatusSettings::status_expires_at_ms` is field 4 (a `fixed64`), the
+  status expiry in Discord's schema. It used to read and write field 5, which
+  is when the status was set and is now `status_created_at_ms`
+  (`with_status_created_at`). `CustomStatus::emoji_id` is a `fixed64` as in
+  the schema; it was written as a varint, the wrong wire type, and a real
+  emoji id decoded as `None`. `ThreadMember` (in `operations`) gains
+  `member`.
+- Edit request fields that Discord clears with JSON `null` are
+  `Option<Option<T>>`: `None` leaves the value, `Some(None)` sends `null`.
+  These are `EditGuildMemberRequest::channel_id` and
+  `communication_disabled_until`, `EditProfileRequest::avatar`, `banner` and
+  `accent_color`, `EditChannelRequest::parent_id` and `default_sort_order`,
+  `EditGuildRequest::description`, `icon`, `banner`, `splash`,
+  `afk_channel_id`, `system_channel_id`, `rules_channel_id` and
+  `public_updates_channel_id`, `EditWebhookRequest::avatar`,
+  `EditScheduledEventRequest::channel_id` and `description`,
+  `EditVoiceStateRequest::request_to_speak_timestamp`, and
+  `EditSoundboardSoundRequest::emoji_id` and `emoji_name`.
+- `SlashCommandOps::edit_global_command` and `edit_guild_command` take the
+  new `EditCommandRequest`, whose fields are all optional, instead of
+  `CreateCommandRequest`.
+- The ID types (`ChannelId`, `UserId`, ...) implement `TryFrom<u64>`
+  instead of `From<u64>`, which panicked on 0, and `new_unchecked`, which
+  turned 0 into 1, is gone. `new` still panics on 0.
+- `Permissions` serializes as a decimal string, as Discord sends and expects
+  it. `GatewayIntents`, `RoleFlags`, `ApplicationFlags`, `SkuFlags` and
+  `LobbyMemberFlags` serialize as integers instead of flag-name text such as
+  `"GUILDS | GUILD_MEMBERS"`. `Message` gains `message_reference`.
+- `Component` gains `Button`, `StringSelect` and `TextInput` (Discord's
+  component types 2 to 4) and `Unknown(Value)`, which keeps a type this crate
+  does not know and sends it back unchanged; exhaustive matches need the new
+  arms. A message's button row or string select failed to parse with
+  "unsupported component type tag", as did any newer type, and a V2 `Label`
+  could not wrap a text input nor a `Section` take a button accessory.
+  `Component::Checkbox` loses `label` and `description`, which Discord's
+  checkbox does not have (its text comes from a wrapping `Label`), so a real
+  checkbox failed to parse; `Component::checkbox` takes only the `custom_id`.
+- `CommandFramework::dispatch` takes the message's `guild_id` (`None` for a
+  DM). `allow_dm(false)` was stored but never checked, so commands still ran
+  in DMs; such a DM is now ignored, hooks included. Command names are matched
+  as `case_insensitive` stands at dispatch time: one registered before
+  `case_insensitive(false)` was stored lower-cased and then never matched its
+  mixed-case name.
+- `EmbeddedActivityUpdateV2Event` is the activity instance Discord sends:
+  `application_id`, `instance_id`, `composite_instance_id`, `launch_id`,
+  `location` (`EmbeddedActivityLocation`, whose `guild_id` is `None` in a
+  private channel) and `participants` (`EmbeddedActivityParticipant`). It had
+  the V1 layout, with top-level `guild_id`, `channel_id` and
+  `embedded_activity`, so EMBEDDED_ACTIVITY_UPDATE_V2 never parsed.
+  `EmbeddedActivity` is removed.
+- The crate turns on only the tokio features the library uses (`macros`,
+  `net`, `rt`, `sync`, `time`, and `tracing` for named tasks under
+  `--cfg tokio_unstable`) instead of `full`; the `cli` feature adds
+  `rt-multi-thread` and `signal`. A dependent that got another tokio feature
+  through this crate (`rt-multi-thread` for `#[tokio::main]`, `signal`, `fs`,
+  `io-util`, ...) must enable it in its own `tokio` dependency, as the README
+  shows. bitflags' `serde` feature is no longer turned on either; no type of
+  the crate used it.
+- `GuildOps::bulk_ban` takes `reason: Option<&str>`, sent as the
+  `X-Audit-Log-Reason` header Discord documents for the endpoint. A bulk
+  ban could not be given an audit-log reason.
+- `Component::UserSelect`, `RoleSelect`, `MentionableSelect` and
+  `ChannelSelect` have `required` and `id`, `Component::FileUpload` has
+  `file_types`, and `Component::CheckboxGroup` has `required`. A component
+  received with them parsed, but lost them when it was serialized again.
+- `TypedEvent` has the variants `InteractionSuccess` and
+  `InteractionFailure`; a `match` on it without a wildcard arm needs them.
 
 ### Changed — library: bot tokens
 
@@ -110,6 +360,19 @@ expected the bot shapes.
   does not parse is an error instead of an early, partial `Ok`, a cursor that
   does not advance is an error, and the 202 "index not yet available" reply
   is waited out a bounded number of times.
+- MESSAGE_REACTION_ADD_MANY is a typed event,
+  `TypedEvent::MessageReactionAddMany` (`MessageReactionAddManyEvent`), with
+  `DiscordUser::on_reaction_add_many`. The default capabilities include
+  DEBOUNCE_MESSAGE_REACTIONS, with which Discord batches reactions added to a
+  message in quick succession into this event instead of one
+  MESSAGE_REACTION_ADD each, so typed handlers missed exactly the busy
+  moments: the event came through as `TypedEvent::Unknown`. An exhaustive
+  `match` on `TypedEvent` needs the new arm.
+- INTERACTION_CREATE parses for a user session, which gets only `id` and
+  `nonce` for an interaction it created. `InteractionCreateEvent` gains
+  `nonce`, and `application_id` and `interaction_type` are empty and 0 when
+  absent. The event was always `TypedEvent::Unknown`, and
+  `on_interaction_create` logged a deserialize warning instead of firing.
 
 ### Fixed — library
 
@@ -133,6 +396,18 @@ expected the bot shapes.
   did) and uses SIMD on a stock build; integers beyond `u64` read as floats,
   as with serde_json, instead of dropping the frame.
 - The unused `secrecy` dependency of the `cli` feature is gone.
+- The gateway and REST trust the same root certificates: the webpki
+  (Mozilla) roots bundled in the binary. The gateway used the operating
+  system's store while REST used the bundled roots, so in a container without
+  CA certificates REST worked and every gateway connection failed its TLS
+  handshake, and behind a TLS-intercepting proxy whose CA is installed in the
+  OS only the gateway worked. A CA trusted only by the OS store is now
+  refused by both.
+- The doc examples compile and are checked by `cargo test --doc`. They were
+  all marked `ignore`, and several no longer matched the API:
+  `DiscordUserBuilder::cache_settings` called `DiscordUser::builder()`,
+  `edit_message` built IDs with `ChannelId::new("123").unwrap()`, and
+  `messages_iter` called `next()` on a stream that must be pinned first.
 - Webhook and interaction tokens no longer reach logs or errors. Every
   non-2xx response logged its full URL at `warn`, a transport failure logged
   the raw `reqwest::Error` at `error`, and `DiscordError::Http`'s `Debug` and
@@ -152,12 +427,257 @@ expected the bot shapes.
   `Gateway::update_presence` sets any op-3 presence the same way; it returns
   `NotInitialized` once the gateway has stopped and `InvalidRequest` for a
   value that is not a presence object.
+- `content_safe` can no longer produce a ping from a display name. A name was
+  substituted for `<@id>` after `@everyone`/`@here` were neutralized and
+  without cleaning, so a nickname `everyone` turned `<@id>` into a live
+  `@everyone`, and a name containing `<@456>` came out as a mention of user
+  456. An `@` in a substituted name is now broken like the others, and
+  `@everyone`/`@here` are neutralized last, over the whole result.
 - `TypedEvent::from_raw` logs a warning when a known event's payload does not
   parse. It still returns `TypedEvent::Unknown` with the payload, but the
   failure used to be silent, so a shape change dropped that event type with
   no trace.
+- A rate-limit bucket left at zero is waited for by `X-RateLimit-Reset-After`
+  on the monotonic clock. The wait used to be Discord's `X-RateLimit-Reset`
+  epoch minus the local clock, so a clock 10 minutes slow added 10 minutes to
+  every wait and a fast one never waited. A wait over 30 s is returned as
+  `DiscordError::RateLimited` without sending, as a 429 that long already
+  was: after a channel rename answered "retry after 600 s", the next PATCH to
+  that channel used to hang for 10 minutes without an error.
+- A 429 on `post_multipart` is handled like one on a JSON request: a wait
+  over 30 s is returned as `RateLimited`, a global limit holds every route
+  while it lasts, the rate-limit callback runs, and with the rate limiter
+  disabled the 429 is returned. A file upload during a one-hour 429 used to
+  sleep the hour and resend, up to five times.
+- A `Retry-After` or `X-RateLimit-Reset*` header of `NaN`, `inf` or a huge
+  number no longer panics the request, nor every later one on its route. A
+  non-finite `Retry-After` reads as 5 s; a reset too far off is not recorded.
+- The rate-limit bucket map drops buckets whose reset has passed whenever it
+  records one, so it no longer keeps an entry for every route, emoji and
+  interaction the client ever used. Webhook and interaction tokens in bucket
+  keys are replaced by a hash, which keeps each token's own bucket (Discord
+  limits a webhook per id and token, and every interaction follow-up shares
+  the application's webhook id) without keeping the credential in memory.
+- `post_multipart` has 30 s plus one second per 16 KiB of attachments, and
+  `get_bytes` and `post_raw_multipart` have 10 minutes. All three shared the
+  30 s limit of a JSON request, so a 10 MB file on a 2 Mbit/s uplink always
+  failed, possibly after Discord had posted it.
+- A 404 names the resource from Discord's JSON error code and the id that
+  follows it in the route: `DELETE guilds/G/members/U/roles/R` answered
+  "Unknown Role" is role R. It used to take the first resource in the URL and
+  the last long number, so a missing message in a live channel read as
+  "channel not found".
+- A DELETE that is answered 404 after it was resent following a 5xx or a
+  lost connection returns the `NotFound` inside a `DiscordError::Context`
+  saying an earlier attempt may have carried it out, instead of a bare
+  `NotFound` for a delete that may have worked.
+- `DiscordUserBuilder::proxy` also carries the fetch of Discord's client
+  build number in `DiscordUser::init`, which went out directly, and an
+  invalid proxy URL fails `build()` instead of being dropped, which sent
+  every request directly. The gateway WebSocket still connects directly; the
+  method's docs now say so.
+- Calling `Gateway::connect()` on a running gateway, or `disconnect()` during
+  a slow reconnect and then `connect()`, no longer lets the old supervisor
+  close the new connection's socket and end its `frames()` stream. All
+  supervisors shared one writer, so the old one closed the new socket on its
+  way out, and the new IDENTIFY and heartbeats were dropped while "Sent
+  identify payload" was logged. `connect()` and `disconnect()` now stop the
+  running supervisor and give the gateway fresh state; the old supervisor
+  ends only the stream it was started with. A reconnect in progress also
+  stops at once on `disconnect()` instead of finishing its connect first.
+- A connection that ends is closed at once, with close code 4000 so the
+  session stays resumable, instead of being kept open through the backoff
+  (up to 60 s). `is_connected()` used to return `true` during that wait while
+  `stage()` said `Disconnected`.
+- `disconnect()` during a failed reconnect leaves the stage at
+  `Disconnected`; the stopping supervisor used to write `Connecting` over it.
+  A `connect()` that fails, and `connect_with_auto_reconnect` once it gives
+  up, set the stage back to `Disconnected` and end the `frames()` stream with
+  `Stopped` and the error. The stage used to stay at `Connecting` and the
+  stream never ended, so a task waiting on it hung.
+- The client build number is fetched by `Gateway::connect()` before the
+  socket opens, with a 5 s limit, and only a fetched number is cached. It was
+  fetched during the first IDENTIFY with no time limit, while the supervisor
+  read no frames, sent no heartbeat and ignored `disconnect()`, and a failed
+  fetch pinned the fallback number for the life of the process.
+- `Gateway::new` and `DiscordUserBuilder::event_buffer_size` accept a buffer
+  size of 0 as 1. `build()` accepted 0 and `init()` then panicked.
+- `connect_with_auto_reconnect` waits 60 s between attempts from the 64th
+  failure on. The backoff overflowed there: a panic in a debug build, no
+  wait at all in a release build.
+- A reconnect whose connect to READY's `resume_gateway_url` fails RESUMEs
+  through the base URL next. It used to retry the resume host forever, which
+  also kept a `with_url` proxy out of the path whenever direct access was
+  blocked. `with_url`'s docs say that a RESUME goes to the resume host, so a
+  proxy has to rewrite that field to stay in the path.
+- A `GatewayEvent::Status` that does not fit a bounded `frames()` stream is
+  sent again right after the `Lagged` report. An unchanged status is not
+  repeated, so the consumer used to keep the old one, for instance
+  `Connecting` after a dropped `Live`, until the next change.
+- Dropping the last listener for an event type hands that type back to
+  `on_unhandled_event` listeners. It stayed marked as handled, so after one
+  request/response or collector call (which subscribe to MESSAGE_CREATE
+  briefly) MESSAGE_CREATE never reached an unhandled-event listener again.
+- `GuildOps::ban_with_reason` and `begin_guild_prune` send the reason as the
+  `X-Audit-Log-Reason` header, where Discord documents it. It went in the
+  JSON body, which for a ban takes no `reason` (and for a prune only a
+  deprecated one), so the audit-log entry could lack it.
+- `GuildOps::get_bans` pages through every ban. It made one request, which
+  Discord caps at 1000, so a larger guild got a truncated list.
+- `GuildOps::bulk_ban` returns `DiscordError::InvalidRequest` for more than
+  200 user ids, without sending anything. It banned the first 200 and dropped
+  the rest without saying so.
+- `LobbyOps::bulk_update_lobby_members` sends `POST
+  lobbies/{id}/members/bulk`, the documented route, and refuses a list
+  outside 1 to 25 entries before sending it. It sent `PATCH
+  lobbies/{id}/members` and could never succeed; its docs promised
+  full-roster replacement, which Discord does not do (members not listed are
+  left alone). `unlink_channel_from_lobby` sends `PATCH
+  lobbies/{id}/channel-linking` with no `channel_id`, as documented, instead
+  of a `DELETE` Discord does not offer.
+- `MessageOps::get_poll_answer_voters` and
+  `ScheduledEventOps::get_guild_scheduled_event_users` page through every
+  voter or subscriber. They stopped at Discord's first page (25 voters, 100
+  subscribers) with no way to get the rest.
+- `SoundboardOps::get_guild_soundboard_sounds` reads the sounds from the
+  response's `items` object. It expected a bare array and failed on every
+  answer.
+- `StatusOps::set_custom_status` and `clear_custom_status` read the stored
+  status settings first and keep them. They sent
+  `show_current_game = false` on every call, turning off the user's "Share
+  your detected activities" setting, and wrote the custom-status expiry into
+  the status's creation time. Discord resets every status-settings field a
+  change leaves out, so the stored ones are now carried over; the stored
+  status expiry and creation time are dropped when the status itself
+  changes.
+- `StatusOps::set_custom_status_with_emoji` returns
+  `DiscordError::InvalidRequest` for an emoji with a `:` that is not
+  `name:id[:animated]` with a numeric id. `"smile:"` used to send an emoji
+  with id `""`.
+- `ThreadOps::get_thread_member` and `list_thread_members` keep the guild
+  member Discord embeds with `with_member`; `ThreadMember` had no field for
+  it. `get_thread_members` pages like `list_all_thread_members`, and
+  `list_all_thread_members` drops a page that does not move past the
+  cursor: without `with_member`, API v10 does not page (per Discord's docs)
+  and answers every call with all members, which the loop kept appending
+  for a thread of 100 or more.
+- Edit requests can clear a value. The docs said `None` cleared an avatar,
+  a banner or a voice channel, but `None` left the field out, so Discord
+  answered 200 and changed nothing: a channel could not leave its category
+  and a guild could not drop its AFK or system channel.
+  `EditGuildMemberRequest::disconnect_voice()` sent `"channel_id": ""`,
+  which Discord rejects with 400, and the documented timeout-lifting values
+  `""` and `"null"` are not timestamps. Both now send `null`, and
+  `EditGuildMemberRequest::clear_timeout()` lifts a timeout.
+- Editing an application command sends only the fields that are set. It
+  always sent `name` and `description`, so a partial edit sent empty ones
+  and got a 400, and options could not be removed.
+- `Permissions` reads Discord's decimal strings as well as integers; it read
+  only integers, so no role or overwrite field parsed. `RoleFlags`,
+  `ApplicationFlags`, `SkuFlags`, `LobbyMemberFlags` and `GatewayIntents`
+  read the integers Discord sends; they accepted only flag-name text.
+- Bits this crate does not name are kept: `Message::flags` and
+  `User::flags` dropped them on read and wrote the reduced value back, and
+  `Attachment::flag_bits()` returned `None` when any was set, hiding
+  `IS_SPOILER` beside a newer bit.
+- `Message` keeps `message_reference`, the only link to the source of a
+  forward, pin notice, crosspost or thread starter, and to a replied-to
+  message that has been deleted. `Message::is_forward()` reads it.
+- `Message::channel_id_typed`, `author_id`, `guild_id_typed`, `message_id`
+  and `Member::user_id_typed` / `role_ids` return `None` (or skip the role)
+  for an ID of `"0"` instead of panicking.
+- `FormattedTimestamp` serializes its style (as the format letter, `"R"`),
+  so a saved relative timestamp no longer comes back as `<t:unix>`.
+  Values saved without a style still read.
+- The auto-moderation `trigger_type` docs on `AutoModerationRule` and
+  `AutoModerationRuleRequest` give Discord's numbers (1 KEYWORD, 3 SPAM,
+  4 KEYWORD_PRESET, 5 MENTION_SPAM, 6 MEMBER_PROFILE). They listed 2 to 5,
+  so a caller following them created the wrong rule type.
+- `MessageBuilder::send` counts length limits in characters, as Discord
+  does. It counted UTF-8 bytes, so about 700 characters of Vietnamese text,
+  or an emoji-heavy embed title, were refused locally while `send_message`
+  sent them. Content over 2000 characters returns
+  `DiscordError::Model(ModelError::MessageTooLong)`, as `send_message` does.
+- `MessageBuilder::send` returns `DiscordError::InvalidRequest` for a
+  channel id that is not a snowflake (`<#123>`, ` 123`, `0`) without sending
+  anything. It used to post to channel 1 and return Discord's 404.
+- Collectors yield every matching event, in the order it was dispatched.
+  Matches went into a 64-slot channel and were dropped once it was full, and
+  each listener call ran on its own task, so two quick messages could come
+  out swapped. A collector's listener now runs inside dispatch and its
+  channel is unbounded: matches wait in memory until they are read.
+- `ComponentInteractionCollector` yields only component interactions (type
+  3: buttons and every select menu). It also let modal submissions (type 5)
+  through, taking them for select menus.
+- `compute_permissions` applies Discord's timeout and implicit rules. A
+  timed-out member who is neither owner nor administrator keeps only
+  `VIEW_CHANNEL` and `READ_MESSAGE_HISTORY`; without `VIEW_CHANNEL` no
+  permission is left; outside threads, without `SEND_MESSAGES` the member
+  also loses `SEND_TTS_MESSAGES`, `MENTION_EVERYONE`, `ATTACH_FILES` and
+  `EMBED_LINKS`. It reported `SEND_MESSAGES` for a timed-out member, or one
+  an overwrite hides the channel from, and Discord then answered 403.
+  Permission bits newer than the crate are kept by `parse_perms` and through
+  overwrite denials instead of being dropped.
+- The cache drops a channel's messages with the channel: on CHANNEL_DELETE
+  (a closed DM too), on THREAD_DELETE, when a fresh guild payload no longer
+  lists the channel, and when the user leaves the guild, its threads
+  included. Message rings were never removed, so one stayed for every
+  channel ever seen.
+- With `cache_guilds: false` the cache no longer stores guild channels and
+  roles. They outlived the guild they belonged to, since a left guild's roles
+  are found through the cached guild. DM channels are still cached.
+- With `time_to_live` set, writes to the cache sweep out expired guilds and
+  users at most once per TTL. They were evicted only when read, so a user
+  nobody looked up again stayed forever.
+- TTL eviction checks and removes an entry in one step. The value and its
+  timestamp sat in two maps, so an update landing between the check and the
+  removal was deleted, or kept without a timestamp and never expired.
+- `VoiceChannelEffectSendEvent::sound_id` reads an ID sent as a bare
+  integer, as Discord documents for default soundboard sounds; the whole
+  event failed to parse.
+- `Message::is_reply()` is true only for a message of type REPLY. It was
+  also true for a thread starter message, which carries `referenced_message`
+  as well. The `Message::as_reference` docs no longer say it can return
+  `None`.
+- A 429 with `X-RateLimit-Scope: shared` no longer counts toward the
+  invalid-request budget (`invalid_request_count`). Discord does not count
+  those toward the Cloudflare ban, so a burst of them could stop the client
+  with `InvalidRequestThresholdReached` for nothing.
+- The rate limiter takes one of a bucket's `remaining` slots for each
+  request it lets go, so concurrent requests on one bucket wait for its
+  reset once the slots the last answer reported are used. They all went out
+  until one of them got a 429.
+- `MessageOps::get_all_reactions` pages with the shared `after` walker: it
+  stops when a page does not move past the highest user id. An endpoint
+  that ignored `after` made it fetch the same full page forever.
+- `MessageBuilder::send` refuses, with `ModelError::EmbedTooLarge`, embeds
+  whose titles, descriptions, fields, footer texts and author names hold
+  more than 6000 characters together, Discord's limit for one message. Only
+  the per-field limits were checked, so Discord rejected it instead.
+- `ReactionCollector` also yields the reactions batched in
+  MESSAGE_REACTION_ADD_MANY, one item per user and emoji in the
+  MESSAGE_REACTION_ADD shape. With the default capabilities Discord sends
+  reactions added in quick succession that way, and the collector never
+  saw them.
+- `--no-default-features` builds no longer warn that
+  `EventEmitter::on_event_inline` is unused; it is compiled with the
+  `collector` feature, its only user.
+- Docs: `GatewayHooks` says a slow `identify` stalls its connection's
+  heartbeats; `StatusOps::set_custom_status` says it makes a GET and a PATCH
+  on the settings-proto endpoint, and `set_custom_status_with_emoji` no
+  longer claims the proto lacks the emoji; collectors say an unread one
+  keeps every match in memory until dropped; `CacheSettings::cache_messages`
+  says an archived thread keeps its messages; the `modal` module explains
+  Label-based modals instead of calling them pending.
+- `Cargo.toml` drops `homepage`, which repeated `repository`.
 
 ### Added — library
+
+- `DiscordUserBuilder::super_properties` and `timezone` send
+  `X-Super-Properties` and `X-Discord-Timezone` with every REST request of a
+  user token. `DiscordHttpClient`'s setters for them take `&mut self`, which
+  a `DiscordUser` never exposes, so they could not be set, while the docs
+  said every request carried them.
 
 - `DiscordHttpClient::set_token` and `replace_headers` replace the credential
   for every later request on the client and all its clones, keeping the
@@ -169,6 +689,18 @@ expected the bot shapes.
   recording proxy.
 - `tests/rest_loopback.rs` drives the client against a scripted HTTP server
   on 127.0.0.1 and counts how many times each call was sent.
+- `Component::from` turns a `CreateButton` into a `Component::Button` and a
+  `CreateSelectMenu` into a `Component::StringSelect`, for a `Section`
+  accessory or a `Component::ActionRow`. `CreateSelectMenuOption` implements
+  `Deserialize` and `PartialEq`.
+- `MessageUpdateEvent` has `sticker_items`, `poll` and `message_snapshots`.
+- `InteractionSuccessEvent` and `InteractionFailureEvent`, with
+  `DiscordUser::on_interaction_success` and `on_interaction_failure`: a user
+  session learns whether an interaction it created succeeded, and why not.
+- `typed_events` has fixture tests for READY and GUILD_CREATE as a user
+  session gets them, MESSAGE_CREATE and MESSAGE_UPDATE, reactions,
+  interactions, voice channel effects and embedded activities, each checked
+  to parse into its own variant rather than `TypedEvent::Unknown`.
 
 ## 0.7.0
 

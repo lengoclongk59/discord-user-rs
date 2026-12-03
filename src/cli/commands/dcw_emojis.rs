@@ -1,7 +1,5 @@
 //! `discord dc emoji ...` — custom guild emoji management.
 
-use std::io::{self, Write};
-
 use anyhow::Result;
 use clap::Subcommand;
 
@@ -85,18 +83,10 @@ pub async fn dispatch(ctx: &Ctx, cmd: EmojiCmd) -> Result<()> {
             emoji_id,
             yes,
         } => {
-            if !yes {
-                print!(
-                    "Delete emoji {} from guild {}? Type 'yes' to confirm: ",
-                    emoji_id, guild
-                );
-                io::stdout().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if input.trim() != "yes" {
-                    output::dim("Aborted.");
-                    return Ok(());
-                }
+            if !yes
+                && !output::confirm(&format!("Delete emoji {} from guild {}?", emoji_id, guild))?
+            {
+                return Ok(());
             }
             api.emoji_delete(&guild, &emoji_id).await?;
             if ctx.json {

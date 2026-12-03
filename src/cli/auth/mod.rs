@@ -9,6 +9,9 @@ mod macos;
 #[cfg(target_os = "linux")]
 mod linux;
 
+#[cfg(any(windows, target_os = "linux"))]
+mod local_storage;
+
 #[derive(Debug)]
 pub struct DiscoveredToken {
     pub token: String,

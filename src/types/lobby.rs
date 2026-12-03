@@ -21,7 +21,7 @@ pub struct LobbyMember {
 }
 
 bitflags::bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct LobbyMemberFlags: u64 {
         const CAN_LINK_LOBBY = 1 << 0;
     }

@@ -9,7 +9,8 @@
 //! - [`Cache::message`] / [`Cache::channel_messages`] — per-channel LRU ring
 //!
 //! # Usage
-//! ```ignore
+//! ```no_run
+//! # fn example(user: &discord_user::DiscordUser) {
 //! // Cache is populated automatically after init():
 //! if let Some(guild) = user.cache().guild("123456789") {
 //!     println!("Guild: {:?}", guild.name);
@@ -17,11 +18,12 @@
 //! if let Some(msg) = user.cache().message("channel_id", "message_id") {
 //!     println!("Cached message: {}", msg.content);
 //! }
+//! # }
 //! ```
 
 use std::{
     collections::{HashSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -53,18 +55,24 @@ pub const DEFAULT_MAX_MESSAGES: usize = 100;
 /// ```
 #[derive(Debug, Clone)]
 pub struct CacheSettings {
-    /// Cache guilds populated from READY and GUILD_CREATE/UPDATE/DELETE
-    /// events.
+    /// Cache guilds, with their channels and roles, populated from READY and
+    /// GUILD_CREATE/UPDATE/DELETE events. DM channels are cached either way.
     pub cache_guilds: bool,
-    /// Cache users from message authors and guild members.
+    /// Cache users from message authors and guild members. Users are never
+    /// tied to a guild, so without `time_to_live` every user seen stays.
     pub cache_users: bool,
-    /// Cache messages per-channel with LRU eviction.
+    /// Cache messages per-channel with LRU eviction. A channel's messages
+    /// are dropped with the channel (CHANNEL_DELETE, THREAD_DELETE, leaving
+    /// its guild). A thread that is archived, or that a THREAD_LIST_SYNC no
+    /// longer lists, keeps its messages until then: every thread the
+    /// session saw a message in holds up to `max_messages`.
     pub cache_messages: bool,
     /// Maximum messages stored per channel.  0 disables message caching
     /// regardless of `cache_messages`.
     pub max_messages: usize,
-    /// Optional TTL for guild and user cache entries.  Entries older than this
-    /// duration are evicted lazily on the next read access.
+    /// Optional TTL for guild and user cache entries.  An expired entry is
+    /// evicted when it is read or listed, and writes to the cache sweep out
+    /// every expired entry at most once per TTL.
     /// `None` (the default) means entries never expire.
     pub time_to_live: Option<Duration>,
 }
@@ -127,6 +135,22 @@ impl MessageRing {
     }
 }
 
+/// A guild or user with the time it was stored. One map entry holds both, so
+/// TTL eviction checks and removes it in one step.
+struct Timed<T> {
+    value: T,
+    stored_at: Instant,
+}
+
+impl<T> Timed<T> {
+    fn new(value: T) -> Self {
+        Self {
+            value,
+            stored_at: Instant::now(),
+        }
+    }
+}
+
 /// Shared, thread-safe in-memory cache.
 ///
 /// Clone is cheap — all fields are `Arc`-backed.
@@ -137,15 +161,13 @@ pub struct Cache {
     /// Guild objects keyed by guild ID string.
     /// Populated on READY (user sessions) and GUILD_CREATE, updated on
     /// GUILD_UPDATE, removed on GUILD_DELETE.
-    guilds: Arc<DashMap<String, Guild>>,
-    /// Insertion timestamps for guild entries (used for TTL eviction).
-    guild_timestamps: Arc<DashMap<String, Instant>>,
+    guilds: Arc<DashMap<String, Timed<Guild>>>,
     /// User objects keyed by user ID string.
     /// Populated from message authors, guild member data, and USER_UPDATE
     /// events.
-    users: Arc<DashMap<String, User>>,
-    /// Insertion timestamps for user entries (used for TTL eviction).
-    user_timestamps: Arc<DashMap<String, Instant>>,
+    users: Arc<DashMap<String, Timed<User>>>,
+    /// When writes last swept expired guilds and users (TTL only).
+    last_sweep: Arc<Mutex<Instant>>,
     /// Per-channel message ring-buffers.
     /// Key = channel_id string.  Each ring holds at most `max_messages`
     /// messages.
@@ -177,9 +199,8 @@ impl Cache {
         Self {
             settings,
             guilds: Arc::new(DashMap::new()),
-            guild_timestamps: Arc::new(DashMap::new()),
             users: Arc::new(DashMap::new()),
-            user_timestamps: Arc::new(DashMap::new()),
+            last_sweep: Arc::new(Mutex::new(Instant::now())),
             messages: Arc::new(DashMap::new()),
             channels: Arc::new(DashMap::new()),
             roles: Arc::new(DashMap::new()),
@@ -207,18 +228,7 @@ impl Cache {
     /// Returns `None` if the entry does not exist or has exceeded its TTL
     /// (lazily evicted on access when `CacheSettings::time_to_live` is set).
     pub fn guild(&self, guild_id: &str) -> Option<Guild> {
-        if let Some(ttl) = self.settings.time_to_live {
-            // Atomic check: only remove if timestamp exists and is expired
-            if let Some(ts_ref) = self.guild_timestamps.get(guild_id) {
-                if ts_ref.elapsed() > ttl {
-                    drop(ts_ref); // Release read lock before removal
-                    self.guilds.remove(guild_id);
-                    self.guild_timestamps.remove(guild_id);
-                    return None;
-                }
-            }
-        }
-        self.guilds.get(guild_id).map(|g| g.clone())
+        self.fresh(&self.guilds, guild_id)
     }
 
     /// Return an iterator over all cached guilds (excluding any TTL-expired
@@ -227,19 +237,8 @@ impl Cache {
     /// Each item is a clone of the stored `Guild`; the cache is not locked for
     /// the duration of the iteration.
     pub fn guilds(&self) -> Vec<Guild> {
-        if let Some(ttl) = self.settings.time_to_live {
-            let expired: Vec<String> = self
-                .guild_timestamps
-                .iter()
-                .filter(|r| r.value().elapsed() > ttl)
-                .map(|r| r.key().clone())
-                .collect();
-            for id in expired {
-                self.guilds.remove(&id);
-                self.guild_timestamps.remove(&id);
-            }
-        }
-        self.guilds.iter().map(|r| r.value().clone()).collect()
+        self.evict_expired(&self.guilds);
+        self.guilds.iter().map(|r| r.value.clone()).collect()
     }
 
     /// Number of guilds currently in the cache (including any not-yet-evicted
@@ -255,35 +254,13 @@ impl Cache {
     /// Returns `None` if the entry does not exist or has exceeded its TTL
     /// (lazily evicted on access when `CacheSettings::time_to_live` is set).
     pub fn user(&self, user_id: &str) -> Option<User> {
-        if let Some(ttl) = self.settings.time_to_live {
-            // Atomic check: only remove if timestamp exists and is expired
-            if let Some(ts_ref) = self.user_timestamps.get(user_id) {
-                if ts_ref.elapsed() > ttl {
-                    drop(ts_ref); // Release read lock before removal
-                    self.users.remove(user_id);
-                    self.user_timestamps.remove(user_id);
-                    return None;
-                }
-            }
-        }
-        self.users.get(user_id).map(|u| u.clone())
+        self.fresh(&self.users, user_id)
     }
 
     /// Return all cached users (excluding any TTL-expired entries).
     pub fn users(&self) -> Vec<User> {
-        if let Some(ttl) = self.settings.time_to_live {
-            let expired: Vec<String> = self
-                .user_timestamps
-                .iter()
-                .filter(|r| r.value().elapsed() > ttl)
-                .map(|r| r.key().clone())
-                .collect();
-            for id in expired {
-                self.users.remove(&id);
-                self.user_timestamps.remove(&id);
-            }
-        }
-        self.users.iter().map(|r| r.value().clone()).collect()
+        self.evict_expired(&self.users);
+        self.users.iter().map(|r| r.value.clone()).collect()
     }
 
     /// Number of users currently in the cache (including any not-yet-evicted
@@ -352,30 +329,33 @@ impl Cache {
     /// false.
     pub(crate) fn upsert_guild(&self, guild: Guild) {
         if self.settings.cache_guilds {
-            self.guild_timestamps
-                .insert(guild.id.clone(), Instant::now());
-            self.guilds.insert(guild.id.clone(), guild);
+            self.sweep_if_due();
+            self.guilds.insert(guild.id.clone(), Timed::new(guild));
         }
     }
 
-    /// Remove a guild, with its channels and roles, from the cache.  Returns
-    /// the removed guild if present.
+    /// Remove a guild, with its channels, roles and their messages, from the
+    /// cache.  Returns the removed guild if present.
     pub(crate) fn remove_guild(&self, guild_id: &str) -> Option<Guild> {
-        self.guild_timestamps.remove(guild_id);
-        self.channels
-            .retain(|_, channel| channel.guild_id.as_deref() != Some(guild_id));
+        self.remove_guild_channels(guild_id, |_| false);
+        // Threads are not cached as channels; their messages name the guild.
+        self.messages.retain(|_, ring| {
+            ring.messages
+                .front()
+                .is_none_or(|m| m.guild_id.as_deref() != Some(guild_id))
+        });
         let (_, guild) = self.guilds.remove(guild_id)?;
-        for role in &guild.roles {
+        for role in &guild.value.roles {
             self.roles.remove(&role.id);
         }
-        Some(guild)
+        Some(guild.value)
     }
 
     /// Insert or replace a user in the cache.  No-op if `cache_users` is false.
     pub(crate) fn upsert_user(&self, user: User) {
         if self.settings.cache_users {
-            self.user_timestamps.insert(user.id.clone(), Instant::now());
-            self.users.insert(user.id.clone(), user);
+            self.sweep_if_due();
+            self.users.insert(user.id.clone(), Timed::new(user));
         }
     }
 
@@ -397,9 +377,12 @@ impl Cache {
         self.messages.get_mut(channel_id)?.remove(message_id)
     }
 
-    /// Insert or replace a channel in the cache.
+    /// Insert or replace a channel in the cache.  A guild channel is skipped
+    /// if `cache_guilds` is false.
     pub(crate) fn upsert_channel(&self, channel: Channel) {
-        self.channels.insert(channel.id.clone(), channel);
+        if self.settings.cache_guilds || channel.guild_id.is_none() {
+            self.channels.insert(channel.id.clone(), channel);
+        }
     }
 
     /// Remove a channel from the cache. Returns the removed channel if present.
@@ -407,9 +390,12 @@ impl Cache {
         self.channels.remove(channel_id).map(|(_, c)| c)
     }
 
-    /// Insert or replace a role in the cache.
+    /// Insert or replace a role in the cache.  No-op if `cache_guilds` is
+    /// false.
     pub(crate) fn upsert_role(&self, role: Role) {
-        self.roles.insert(role.id.clone(), role);
+        if self.settings.cache_guilds {
+            self.roles.insert(role.id.clone(), role);
+        }
     }
 
     /// Remove a role from the cache. Returns the removed role if present.
@@ -500,30 +486,33 @@ impl Cache {
     pub(crate) fn update_channel(&self, channel: Channel) {
         let guild_id = channel.guild_id.as_deref();
         if let Some(mut guild) = guild_id.and_then(|id| self.guilds.get_mut(id)) {
-            match guild.channels.iter_mut().find(|c| c.id == channel.id) {
+            let channels = &mut guild.value.channels;
+            match channels.iter_mut().find(|c| c.id == channel.id) {
                 Some(slot) => *slot = channel.clone(),
-                None => guild.channels.push(channel.clone()),
+                None => channels.push(channel.clone()),
             }
         }
         self.upsert_channel(channel);
     }
 
-    /// Remove a channel on CHANNEL_DELETE, also from its cached guild's
-    /// `channels` list.
+    /// Remove a channel or thread on CHANNEL_DELETE or THREAD_DELETE, with
+    /// its messages, also from its cached guild's `channels` list.
     pub(crate) fn delete_channel(&self, guild_id: Option<&str>, channel_id: &str) {
         if let Some(mut guild) = guild_id.and_then(|id| self.guilds.get_mut(id)) {
-            guild.channels.retain(|c| c.id != channel_id);
+            guild.value.channels.retain(|c| c.id != channel_id);
         }
         self.remove_channel(channel_id);
+        self.messages.remove(channel_id);
     }
 
     /// Cache a role from GUILD_ROLE_CREATE or GUILD_ROLE_UPDATE, also in its
     /// cached guild's `roles` list.
     pub(crate) fn update_guild_role(&self, guild_id: Option<&str>, role: Role) {
         if let Some(mut guild) = guild_id.and_then(|id| self.guilds.get_mut(id)) {
-            match guild.roles.iter_mut().find(|r| r.id == role.id) {
+            let roles = &mut guild.value.roles;
+            match roles.iter_mut().find(|r| r.id == role.id) {
                 Some(slot) => *slot = role.clone(),
-                None => guild.roles.push(role.clone()),
+                None => roles.push(role.clone()),
             }
         }
         self.upsert_role(role);
@@ -533,7 +522,7 @@ impl Cache {
     /// `roles` list.
     pub(crate) fn delete_guild_role(&self, guild_id: Option<&str>, role_id: &str) {
         if let Some(mut guild) = guild_id.and_then(|id| self.guilds.get_mut(id)) {
-            guild.roles.retain(|r| r.id != role_id);
+            guild.value.roles.retain(|r| r.id != role_id);
         }
         self.remove_role(role_id);
     }
@@ -553,8 +542,8 @@ impl Cache {
         // A payload's channel or role list is the guild's whole list, so a
         // cached entry it lacks was deleted, e.g. while the session was down.
         if payload.get("channels").is_some() {
-            self.channels
-                .retain(|_, channel| channel.guild_id.as_deref() != Some(guild.id.as_str()));
+            let listed: HashSet<&str> = guild.channels.iter().map(|c| c.id.as_str()).collect();
+            self.remove_guild_channels(&guild.id, |id| listed.contains(id));
             for channel in &guild.channels {
                 self.upsert_channel(channel.clone());
             }
@@ -564,7 +553,8 @@ impl Cache {
                 .guilds
                 .get(&guild.id)
                 .map(|old| {
-                    old.roles
+                    old.value
+                        .roles
                         .iter()
                         .filter(|role| guild.roles.iter().all(|new| new.id != role.id))
                         .map(|role| role.id.clone())
@@ -579,6 +569,59 @@ impl Cache {
             }
         }
         self.upsert_guild(guild);
+    }
+
+    /// Remove the cached channels of `guild_id` for which `keep` is false,
+    /// with their messages.
+    fn remove_guild_channels(&self, guild_id: &str, keep: impl Fn(&str) -> bool) {
+        self.channels.retain(|id, channel| {
+            let drop = channel.guild_id.as_deref() == Some(guild_id) && !keep(id);
+            if drop {
+                self.messages.remove(id);
+            }
+            !drop
+        });
+    }
+
+    /// Returns the entry at `key` unless it has outlived the TTL, in which
+    /// case it is evicted. Checked and removed in one step, so an entry
+    /// stored meanwhile is never the one removed.
+    fn fresh<T: Clone>(&self, map: &DashMap<String, Timed<T>>, key: &str) -> Option<T> {
+        if let Some(ttl) = self.settings.time_to_live {
+            if map
+                .remove_if(key, |_, entry| entry.stored_at.elapsed() > ttl)
+                .is_some()
+            {
+                return None;
+            }
+        }
+        map.get(key).map(|entry| entry.value.clone())
+    }
+
+    /// Evicts every entry of `map` that has outlived the TTL.
+    fn evict_expired<T>(&self, map: &DashMap<String, Timed<T>>) {
+        if let Some(ttl) = self.settings.time_to_live {
+            map.retain(|_, entry| entry.stored_at.elapsed() <= ttl);
+        }
+    }
+
+    /// Evicts expired guilds and users if a TTL has passed since the last
+    /// sweep, so entries nobody reads again do not stay forever.
+    fn sweep_if_due(&self) {
+        let Some(ttl) = self.settings.time_to_live else {
+            return;
+        };
+        // Busy means another writer is sweeping right now.
+        let Ok(mut last_sweep) = self.last_sweep.try_lock() else {
+            return;
+        };
+        if last_sweep.elapsed() < ttl {
+            return;
+        }
+        *last_sweep = Instant::now();
+        drop(last_sweep);
+        self.evict_expired(&self.guilds);
+        self.evict_expired(&self.users);
     }
 }
 
@@ -1020,6 +1063,93 @@ mod tests {
         );
         assert!(cache.channel("c-g1").is_none());
         assert!(cache.channel("c2").is_some());
+    }
+
+    #[test]
+    fn messages_go_with_their_channel_thread_or_guild() {
+        let cache = Cache::new();
+        cache.upsert_gateway_guild(&serde_json::json!({
+            "id": "g1",
+            "channels": [
+                { "id": "c1", "type": 0, "guild_id": "g1" },
+                { "id": "c2", "type": 0, "guild_id": "g1" }
+            ]
+        }));
+        cache.upsert_gateway_guild(&gateway_guild("g2"));
+        // t1 is a thread of g1: threads are not cached as channels.
+        for (channel, guild) in [("c1", "g1"), ("c2", "g1"), ("t1", "g1"), ("c-g2", "g2")] {
+            let mut msg = make_msg(channel, "m1", "hi");
+            msg.guild_id = Some(guild.to_string());
+            cache.upsert_message(msg);
+        }
+        cache.upsert_message(make_msg("dm1", "m1", "hi"));
+
+        cache.delete_channel(None, "dm1");
+        assert!(cache.message("dm1", "m1").is_none(), "a closed DM");
+
+        // A new session after c2 was deleted while it was down.
+        cache.upsert_gateway_guild(&serde_json::json!({
+            "id": "g1",
+            "channels": [{ "id": "c1", "type": 0, "guild_id": "g1" }]
+        }));
+        assert!(cache.message("c2", "m1").is_none(), "c2 was deleted");
+        assert!(cache.message("c1", "m1").is_some());
+
+        cache.delete_gateway_guild(&serde_json::json!({ "id": "g1" }));
+        assert!(cache.message("c1", "m1").is_none());
+        assert!(cache.message("t1", "m1").is_none(), "the thread's messages");
+        assert!(
+            cache.message("c-g2", "m1").is_some(),
+            "other guilds are untouched"
+        );
+        assert_eq!(cache.message_count(), 1);
+    }
+
+    #[test]
+    fn writes_sweep_out_expired_entries_nobody_reads() {
+        let cache = Cache::with_settings(CacheSettings {
+            time_to_live: Some(Duration::from_millis(20)),
+            ..CacheSettings::default()
+        });
+        cache.upsert_user(make_user("old", "Old"));
+        cache.upsert_guild(make_guild("g-old", "Old"));
+        std::thread::sleep(Duration::from_millis(30));
+
+        cache.upsert_user(make_user("new", "New"));
+        assert_eq!(
+            cache.user_count(),
+            1,
+            "the write swept out the expired user"
+        );
+        assert_eq!(cache.guild_count(), 0, "and the expired guild");
+        assert!(cache.user("new").is_some());
+    }
+
+    #[test]
+    fn cache_guilds_false_skips_their_channels_and_roles() {
+        let cache = Cache::with_settings(CacheSettings {
+            cache_guilds: false,
+            ..CacheSettings::default()
+        });
+        cache.upsert_gateway_guild(&gateway_guild("g1"));
+        let role: Role = serde_json::from_value(serde_json::json!({ "id": "r1", "name": "mod" }))
+            .expect("role parses");
+        cache.update_guild_role(Some("g1"), role);
+        cache.update_channel(Channel {
+            id: "c2".into(),
+            guild_id: Some("g1".into()),
+            ..Default::default()
+        });
+        cache.update_channel(Channel {
+            id: "dm1".into(),
+            ..Default::default()
+        });
+
+        assert!(cache.guild("g1").is_none());
+        assert_eq!(cache.role_count(), 0, "roles would outlive the guild");
+        assert!(cache.channel("c-g1").is_none());
+        assert!(cache.channel("c2").is_none());
+        assert!(cache.channel("dm1").is_some(), "a DM belongs to no guild");
     }
 
     #[test]

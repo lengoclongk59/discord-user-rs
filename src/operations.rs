@@ -15,6 +15,7 @@ mod entitlement;
 mod guild;
 mod lobby;
 mod message;
+mod paging;
 mod relationship;
 mod role_connection;
 mod scheduled_event;

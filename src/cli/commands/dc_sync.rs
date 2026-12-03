@@ -4,7 +4,7 @@
 //! that name-keyed query commands (`search -c`, `recent -c`) work even when
 //! `dc sync-all` was never run.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::cli::api::{validate_limit, Api};
 use crate::cli::commands::Ctx;
@@ -44,11 +44,17 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32) -> Result<()> {
         output::dim(&format!("Initial sync of channel {}", channel));
     }
 
+    // Store each page before the next request, so a failure keeps the pages
+    // fetched before it.
+    let mut inserted = 0;
     let page = api
-        .fetch_messages_page(channel, last.as_deref(), None, limit, &meta)
-        .await?;
+        .fetch_messages_page(channel, last.as_deref(), None, limit, &meta, |messages| {
+            inserted += db.insert_batch(messages)?;
+            Ok(())
+        })
+        .await
+        .with_context(|| format!("stored {inserted} new messages before the failure"))?;
     let total = page.messages.len();
-    let inserted = db.insert_batch(&page.messages)?;
     output::success(&format!("Fetched {}, stored {} new", total, inserted));
     if page.hit_limit {
         output::warn(&format!(

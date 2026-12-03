@@ -187,12 +187,21 @@ impl GatewayCore {
     }
 
     /// The URL the next connection should open: READY's resume URL while a
-    /// session is held, the base URL otherwise.
+    /// session is held and no connect to it has failed, the base URL
+    /// otherwise.
     pub(crate) fn connect_url(&self) -> &str {
         match &self.resume_url {
             Some(url) if self.has_session() => url,
             _ => &self.base_url,
         }
+    }
+
+    /// Opening a socket at [`Self::connect_url`] failed. A held session
+    /// RESUMEs through the base URL from now on: the resume host may be what
+    /// is unreachable, and the base URL may be a proxy that the resume host
+    /// bypasses. Discord accepts a RESUME there, with more disconnects.
+    pub(crate) fn connect_failed(&mut self) {
+        self.resume_url = None;
     }
 
     /// Use `token` for the next connection. A held session belongs to the
@@ -1069,6 +1078,23 @@ mod tests {
             core.connect_url(),
             "wss://resume.example/?encoding=json&v=9"
         );
+    }
+
+    #[test]
+    fn a_failed_connect_resumes_through_the_base_url() {
+        let (mut core, t0) = after_hello(45_000);
+        frame(&mut core, &ready("sess"), t0, 0.5);
+        core.connection_lost(false);
+        core.connecting();
+        core.connect_failed();
+        assert_eq!(
+            core.connect_url(),
+            URL,
+            "an unreachable resume host is not retried forever"
+        );
+        core.opened(t0);
+        let handshake = frame(&mut core, &hello(45_000), t0, 1.0);
+        assert!(sends_op(&handshake[0], 6), "the session is kept");
     }
 
     #[test]

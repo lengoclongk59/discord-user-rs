@@ -86,6 +86,21 @@ impl Server {
     }
 }
 
+/// A `ws://` URL (no path) where every connection is accepted and dropped
+/// at once, so each WebSocket handshake fails. Unlike a port that was bound
+/// and closed, the address stays taken, so no other test can be handed it
+/// while this one runs.
+async fn failing_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    url
+}
+
 struct Conn {
     ws: WebSocketStream<TcpStream>,
     /// Path and query the client asked for.
@@ -652,6 +667,84 @@ async fn connect_without_a_credential_fails() {
         .is_none());
 }
 
+#[tokio::test]
+async fn a_failed_connect_leaves_the_gateway_stopped() {
+    let dead_url = failing_url().await;
+    let (mut gw, _rx) = gateway(&dead_url);
+    let mut events = gw.frames(FrameBuffer::Unbounded).unwrap();
+
+    assert!(gw.connect().await.is_err());
+
+    assert_eq!(
+        gw.stage().await,
+        ConnectionStage::Disconnected,
+        "no supervisor runs to move the stage on"
+    );
+    assert_eq!(next_status(&mut events).await.0, GatewayStatus::Connecting);
+    assert_eq!(next_status(&mut events).await.0, GatewayStatus::Stopped);
+    assert!(
+        timeout(WAIT, events.recv()).await.unwrap().is_none(),
+        "the stream closes after Stopped"
+    );
+}
+
+#[tokio::test]
+async fn a_second_connect_leaves_the_new_connection_alone() {
+    let server = Server::bind().await;
+    let (mut gw, _rx) = gateway(&server.url);
+    let mut events = gw.frames(FrameBuffer::Unbounded).unwrap();
+    let (connected, mut first) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    first.identify_and_ready("sess-1", "ws://127.0.0.1:9").await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    let (connected, mut second) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+
+    // The replaced supervisor ends the stream it was started with ...
+    assert_eq!(next_status(&mut events).await.0, GatewayStatus::Connecting);
+    assert_eq!(next_status(&mut events).await.0, GatewayStatus::Live);
+    assert_eq!(
+        next_status(&mut events).await,
+        (GatewayStatus::Stopped, Some("shutdown".to_string()))
+    );
+    assert!(timeout(WAIT, events.recv()).await.unwrap().is_none());
+    // ... and no longer closes the writer of the connection that replaced it.
+    second.hello(QUIET_INTERVAL_MS).await;
+    assert_eq!(second.recv_op(2).await["d"]["token"], TOKEN);
+    assert!(gw.is_connected().await);
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn disconnect_while_reconnecting_leaves_the_gateway_stopped() {
+    let server = Server::bind().await;
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_hooks(Arc::new(QuickReconnect));
+    let mut events = gw.frames(FrameBuffer::Unbounded).unwrap();
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    conn.identify_and_ready("sess-1", "ws://127.0.0.1:9").await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    // Every reconnect fails from here on.
+    drop(server);
+    conn.close(4009).await;
+    wait_for_stage(&gw, ConnectionStage::Connecting).await;
+    gw.disconnect().await;
+
+    loop {
+        let (status, detail) = next_status(&mut events).await;
+        if status == GatewayStatus::Stopped {
+            assert_eq!(detail.as_deref(), Some("shutdown"));
+            break;
+        }
+    }
+    // The supervisor has published its final state by now.
+    assert_eq!(gw.stage().await, ConnectionStage::Disconnected);
+}
+
 /// Sends fms-dash's IDENTIFY shape and stops on any 4000.
 struct LinuxClient;
 
@@ -917,6 +1010,93 @@ async fn a_stopped_gateway_refuses_a_presence() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+
+    gw.disconnect().await;
+}
+
+// ── The end of a connection ─────────────────────────────────────────────────
+
+/// A backoff long enough to observe the gateway while it waits.
+struct SlowReconnect;
+
+impl GatewayHooks for SlowReconnect {
+    fn delay(
+        &self,
+        _cause: ReconnectCause,
+        backoff: Duration,
+        _held: bool,
+        _rand: f64,
+    ) -> (Duration, Duration) {
+        (Duration::from_millis(1_500), backoff)
+    }
+}
+
+#[tokio::test]
+async fn an_ended_connection_is_closed_before_the_backoff() {
+    let server = Server::bind().await;
+    let resume_server = Server::bind().await;
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_hooks(Arc::new(SlowReconnect));
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    conn.identify_and_ready("sess-1", &resume_server.bare_url())
+        .await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    conn.send(json!({ "op": 7, "d": null })).await;
+
+    match timeout(WAIT, conn.ws.next()).await {
+        Ok(Some(Ok(Message::Close(Some(frame))))) => assert_eq!(
+            u16::from(frame.code),
+            4000,
+            "1000 and 1001 would end the session"
+        ),
+        other => panic!("expected a close frame before the backoff, got {other:?}"),
+    }
+    assert!(!gw.is_connected().await);
+    let sent = gw.send_raw(json!({ "op": 1, "d": null })).await;
+    assert!(
+        matches!(sent, Err(DiscordError::GatewayConnection(_))),
+        "a send while reconnecting reports that it went nowhere: {sent:?}"
+    );
+    gw.update_presence(presence("dnd")).await.unwrap();
+
+    let mut conn = resume_server.accept().await;
+    conn.hello(QUIET_INTERVAL_MS).await;
+    conn.recv_op(6).await;
+    conn.dispatch("RESUMED", 2, json!({})).await;
+    assert_eq!(
+        conn.recv_op(3).await["d"]["status"],
+        "dnd",
+        "a presence set during the backoff goes out once resumed"
+    );
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn an_unreachable_resume_host_falls_back_to_the_base_url() {
+    let server = Server::bind().await;
+    let dead_resume_url = failing_url().await;
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_hooks(Arc::new(QuickReconnect));
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    conn.identify_and_ready("sess-1", &dead_resume_url).await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    conn.send(json!({ "op": 7, "d": null })).await;
+
+    let mut conn = server
+        .accept_within(Duration::from_secs(8))
+        .await
+        .expect("the reconnect never came back to the base URL");
+    conn.hello(QUIET_INTERVAL_MS).await;
+    assert_eq!(
+        conn.recv_op(6).await["d"]["session_id"],
+        "sess-1",
+        "the session is kept"
+    );
 
     gw.disconnect().await;
 }

@@ -6,6 +6,7 @@ use std::sync::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use dashmap::mapref::entry::Entry;
 use dashmap::{DashMap, DashSet};
 use serde_json::Value;
 
@@ -110,6 +111,8 @@ pub type EventCallback = Arc<dyn Fn(DispatchEvent) + Send + Sync>;
 struct EventListener {
     id: String,
     callback: EventCallback,
+    /// Run inside `dispatch`, in dispatch order, instead of on its own task.
+    inline: bool,
 }
 
 /// Counter for unique listener IDs
@@ -180,10 +183,32 @@ impl EventEmitter {
     where
         F: Fn(DispatchEvent) + Send + Sync + 'static,
     {
+        self.add_event_listener(event_name, Arc::new(callback), false)
+    }
+
+    /// Like [`on_event`](Self::on_event), but `callback` runs inside
+    /// `dispatch` rather than on its own task, so it sees events in the order
+    /// they are dispatched. It must return at once: it holds up every later
+    /// event.
+    #[cfg(feature = "collector")]
+    pub(crate) fn on_event_inline<F>(&self, event_name: &str, callback: F) -> EventSubscription
+    where
+        F: Fn(DispatchEvent) + Send + Sync + 'static,
+    {
+        self.add_event_listener(event_name, Arc::new(callback), true)
+    }
+
+    fn add_event_listener(
+        &self,
+        event_name: &str,
+        callback: EventCallback,
+        inline: bool,
+    ) -> EventSubscription {
         let id = generate_listener_id();
         let listener = EventListener {
             id: id.clone(),
-            callback: Arc::new(callback),
+            callback,
+            inline,
         };
 
         // DashMap handles locking internally per shard
@@ -222,6 +247,7 @@ impl EventEmitter {
         let listener = EventListener {
             id: id.clone(),
             callback: Arc::new(callback),
+            inline: false,
         };
 
         self.any_events
@@ -243,6 +269,7 @@ impl EventEmitter {
         let listener = EventListener {
             id: id.clone(),
             callback: Arc::new(callback),
+            inline: false,
         };
 
         self.unhandled_events
@@ -257,13 +284,25 @@ impl EventEmitter {
 
     /// Remove a listener by ID (synchronous — safe to call from Drop)
     pub fn remove_listener(&self, listener_id: &str) -> bool {
-        // Check private events (DashMap is already synchronous)
-        for mut r in self.private_events.iter_mut() {
-            let listeners = r.value_mut();
-            if let Some(pos) = listeners.iter().position(|l| l.id == listener_id) {
-                listeners.remove(pos);
-                return true;
+        // Found first and removed after: the iterator holds a shard lock that
+        // `entry` takes again.
+        let event_name = self.private_events.iter_mut().find_map(|mut entry| {
+            let listeners = entry.value_mut();
+            let pos = listeners.iter().position(|l| l.id == listener_id)?;
+            listeners.remove(pos);
+            Some(entry.key().clone())
+        });
+        if let Some(event_name) = event_name {
+            // Its last listener gone, the event goes to unhandled listeners
+            // again. Checked under the shard lock, which `on_event` takes to
+            // add a listener before it marks the event handled.
+            if let Entry::Occupied(entry) = self.private_events.entry(event_name) {
+                if entry.get().is_empty() {
+                    self.handled_types.remove(entry.key());
+                    entry.remove();
+                }
             }
+            return true;
         }
 
         // Check any events — acquire write lock once to avoid TOCTOU race
@@ -322,6 +361,10 @@ impl EventEmitter {
         let specific_listeners = self.private_events.get(&event_type).map(|l| l.clone());
         if let Some(listeners) = specific_listeners {
             for listener in listeners {
+                if listener.inline {
+                    (listener.callback)(event.clone());
+                    continue;
+                }
                 let ev = event.clone();
                 let task_name = format!("dispatch::event_handler::{}", event_type);
                 spawn_listener(&task_name, async move {
@@ -411,6 +454,35 @@ mod tests {
         let e1 = DispatchEvent::new("A".to_string(), Value::Null);
         let e2 = DispatchEvent::new("B".to_string(), Value::Null);
         assert!(e2.seq > e1.seq);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_listener_returns_the_event_to_unhandled_listeners() {
+        let emitter = EventEmitter::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _unhandled = emitter
+            .on_unhandled_event(move |e| {
+                let _ = tx.send(e.event_type);
+            })
+            .await;
+        let first = emitter.on_event("MESSAGE_CREATE", |_| {}).await;
+        let second = emitter.on_event("MESSAGE_CREATE", |_| {}).await;
+        drop(first);
+        assert!(
+            emitter.handled_types.contains("MESSAGE_CREATE"),
+            "a listener is left"
+        );
+        drop(second);
+
+        emitter
+            .dispatch(DispatchEvent::new(
+                "MESSAGE_CREATE".to_string(),
+                Value::Null,
+            ))
+            .await;
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await;
+        assert_eq!(got.ok().flatten().as_deref(), Some("MESSAGE_CREATE"));
+        assert!(!emitter.private_events.contains_key("MESSAGE_CREATE"));
     }
 
     #[test]

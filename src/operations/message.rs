@@ -23,7 +23,10 @@ pub trait MessageOps: DiscordContext {
     /// Create a message builder for constructing messages with a fluent API
     ///
     /// # Example
-    /// ```ignore
+    /// ```no_run
+    /// use discord_user::operations::MessageOps;
+    ///
+    /// # async fn example(user: &discord_user::DiscordUser) -> discord_user::Result<()> {
     /// user.message()
     ///     .channel("123456789")
     ///     .content("Hello, world!")
@@ -31,6 +34,8 @@ pub trait MessageOps: DiscordContext {
     ///     .embed(|e| e.title("My Embed").description("Description").color(0x00FF00))
     ///     .send()
     ///     .await?;
+    /// # Ok(())
+    /// # }
     /// ```
     fn message(&self) -> crate::message_builder::MessageBuilder<'_> {
         crate::message_builder::MessageBuilder::new(self.http())
@@ -427,9 +432,15 @@ pub trait MessageOps: DiscordContext {
     /// * `reply` - Optional message reference for replies
     ///
     /// # Example
-    /// ```ignore
+    /// ```no_run
+    /// use discord_user::operations::MessageOps;
+    /// use discord_user::{ChannelId, CreateAttachment};
+    ///
+    /// # async fn example(user: &discord_user::DiscordUser, channel_id: ChannelId) -> discord_user::Result<()> {
     /// let file = CreateAttachment::bytes("hello.txt", b"Hello, world!".to_vec());
     /// user.send_files(&channel_id, "Here's a file", vec![file], None).await?;
+    /// # Ok(())
+    /// # }
     /// ```
     async fn send_files(
         &self,
@@ -505,8 +516,14 @@ pub trait MessageOps: DiscordContext {
     /// * `content` - New content for the message (None to keep current)
     ///
     /// # Example
-    /// ```ignore
-    /// user.edit_message(&ChannelId::new("123").unwrap(), &MessageId::new("456").unwrap(), Some("Updated content")).await?;
+    /// ```no_run
+    /// use discord_user::operations::MessageOps;
+    /// use discord_user::{ChannelId, MessageId};
+    ///
+    /// # async fn example(user: &discord_user::DiscordUser) -> discord_user::Result<()> {
+    /// user.edit_message(&ChannelId::new(123), &MessageId::new(456), Some("Updated content")).await?;
+    /// # Ok(())
+    /// # }
     /// ```
     async fn edit_message(
         &self,
@@ -579,11 +596,17 @@ pub trait MessageOps: DiscordContext {
     ///   "emoji_name:123456789")
     ///
     /// # Example
-    /// ```ignore
+    /// ```no_run
+    /// use discord_user::operations::MessageOps;
+    /// use discord_user::{ChannelId, MessageId};
+    ///
+    /// # async fn example(user: &discord_user::DiscordUser, channel_id: ChannelId, message_id: MessageId) -> discord_user::Result<()> {
     /// // Unicode emoji
     /// user.add_reaction(&channel_id, &message_id, "👍").await?;
     /// // Custom emoji
     /// user.add_reaction(&channel_id, &message_id, "custom_emoji:123456789").await?;
+    /// # Ok(())
+    /// # }
     /// ```
     async fn add_reaction(
         &self,
@@ -687,9 +710,9 @@ pub trait MessageOps: DiscordContext {
     /// Fetch all users who reacted with a given emoji, paginating with `after`
     /// until Discord returns a short page.
     ///
-    /// Mirrors the style of [`MessageOps::get_channel_messages_paginated`]:
-    /// pages of `limit` (default 100) are fetched until a page comes back
-    /// shorter than `limit`, indicating exhaustion.
+    /// Pages of `limit` (default 100) are fetched until a page comes back
+    /// shorter than `limit`, or one that does not move past the last user
+    /// id, so a cursor Discord ignores cannot loop forever.
     ///
     /// # Arguments
     /// * `channel_id` - The channel ID
@@ -707,12 +730,10 @@ pub trait MessageOps: DiscordContext {
         reaction_type: Option<u8>,
     ) -> Result<Vec<crate::types::user::User>> {
         let page_size = limit.unwrap_or(100).clamp(1, 100);
-        let mut all: Vec<crate::types::user::User> = Vec::new();
-        let mut after: Option<u64> = None;
-
-        loop {
-            let page = self
-                .get_reactions(
+        super::paging::collect_after(
+            page_size as usize,
+            |after| {
+                self.get_reactions(
                     channel_id,
                     message_id,
                     emoji,
@@ -720,22 +741,10 @@ pub trait MessageOps: DiscordContext {
                     Some(page_size),
                     reaction_type,
                 )
-                .await?;
-            let page_len = page.len() as u32;
-            if let Some(last) = page.last() {
-                after = last.id.parse::<u64>().ok();
-            }
-            all.extend(page);
-            if page_len < page_size {
-                break;
-            }
-            if after.is_none() {
-                // Defensive: without a cursor we'd loop forever
-                break;
-            }
-        }
-
-        Ok(all)
+            },
+            |user: &crate::types::user::User| user.id.parse().ok(),
+        )
+        .await
     }
 
     /// Send a message with an embedded poll.
@@ -780,7 +789,11 @@ pub trait MessageOps: DiscordContext {
             .await
     }
 
-    /// Get the users who voted for a specific answer in a poll.
+    /// Get every user who voted for a specific answer in a poll, as
+    /// `{"users": [...]}`.
+    ///
+    /// Discord returns at most 100 voters per request; this pages through
+    /// all of them.
     ///
     /// # Errors
     /// Returns [`DiscordError::Http`] on HTTP failure.
@@ -790,13 +803,32 @@ pub trait MessageOps: DiscordContext {
         message_id: &MessageId,
         answer_id: u64,
     ) -> Result<serde_json::Value> {
-        self.http()
-            .get(crate::route::Route::GetPollAnswerVoters {
-                channel_id: channel_id.get(),
-                message_id: message_id.get(),
-                answer_id,
-            })
-            .await
+        #[derive(serde::Deserialize)]
+        struct VotersPage {
+            users: Vec<Value>,
+        }
+
+        const PAGE_SIZE: u32 = 100;
+        let http = self.http();
+        let (channel_id, message_id) = (channel_id.get(), message_id.get());
+        let users = super::paging::collect_after(
+            PAGE_SIZE as usize,
+            |after| async move {
+                let page: VotersPage = http
+                    .get(Route::GetPollAnswerVoters {
+                        channel_id,
+                        message_id,
+                        answer_id,
+                        after,
+                        limit: Some(PAGE_SIZE),
+                    })
+                    .await?;
+                Ok(page.users)
+            },
+            |user: &Value| user.get("id")?.as_str()?.parse().ok(),
+        )
+        .await?;
+        Ok(json!({ "users": users }))
     }
 
     /// Lazily iterate over all messages in a channel, paginating backwards
@@ -810,12 +842,17 @@ pub trait MessageOps: DiscordContext {
     /// Mirrors serenity's `ChannelId::messages_iter()`.
     ///
     /// # Example
-    /// ```ignore
+    /// ```no_run
+    /// use discord_user::operations::MessageOps;
+    /// use discord_user::ChannelId;
     /// use futures::StreamExt;
-    /// let mut stream = user.messages_iter(&channel_id, None);
+    ///
+    /// # async fn example(user: &discord_user::DiscordUser, channel_id: ChannelId) {
+    /// let mut stream = std::pin::pin!(user.messages_iter(&channel_id, None));
     /// while let Some(Ok(msg)) = stream.next().await {
     ///     println!("{}: {}", msg.author.username, msg.content);
     /// }
+    /// # }
     /// ```
     #[cfg(feature = "collector")]
     fn messages_iter<'a>(

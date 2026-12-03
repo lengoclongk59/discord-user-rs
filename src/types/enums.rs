@@ -1,6 +1,6 @@
 //! Discord enums matching the JavaScript constants
 
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
 /// Declares a Discord integer enum that keeps values this crate does not name.
@@ -267,8 +267,7 @@ impl ConnectionStage {
 
 bitflags::bitflags! {
     /// Gateway intents to filter received events
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-    #[serde(transparent)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct GatewayIntents: u32 {
         const GUILDS = 1 << 0;
         const GUILD_MEMBERS = 1 << 1;
@@ -576,25 +575,64 @@ pub enum InteractionType {
     ModalSubmit = 5,
 }
 
-macro_rules! impl_serde_as_u64 {
+/// Reads a bitfield sent as an integer or as a decimal string. Discord sends
+/// permissions as strings and every other bitfield as an integer.
+fn deserialize_bits<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bits {
+        Integer(u64),
+        Decimal(String),
+    }
+    match Bits::deserialize(deserializer)? {
+        Bits::Integer(bits) => Ok(bits),
+        Bits::Decimal(text) => text.parse().map_err(de::Error::custom),
+    }
+}
+
+/// Serializes bitflags as the integer Discord uses. Deserializing keeps bits
+/// this crate does not name, so they survive a round trip.
+macro_rules! impl_serde_as_integer {
     ($($ty:ty),* $(,)?) => {
         $(
-            impl serde::Serialize for $ty {
-                fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                    s.serialize_u64(self.bits())
+            impl Serialize for $ty {
+                fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                    self.bits().serialize(serializer)
                 }
             }
-            impl<'de> serde::Deserialize<'de> for $ty {
-                fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                    let bits = u64::deserialize(d)?;
-                    Ok(Self::from_bits_truncate(bits))
+            impl<'de> Deserialize<'de> for $ty {
+                fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                    let bits = deserialize_bits(deserializer)?;
+                    bits.try_into().map(Self::from_bits_retain).map_err(de::Error::custom)
                 }
             }
         )*
     };
 }
 
-impl_serde_as_u64!(MessageFlags, UserPublicFlags, Permissions, AttachmentFlags);
+impl_serde_as_integer!(
+    GatewayIntents,
+    MessageFlags,
+    UserPublicFlags,
+    AttachmentFlags,
+    crate::types::guild::RoleFlags,
+    crate::types::application::ApplicationFlags,
+    crate::types::monetization::SkuFlags,
+    crate::types::lobby::LobbyMemberFlags,
+);
+
+/// Discord sends and expects permissions as a decimal string.
+impl Serialize for Permissions {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.bits())
+    }
+}
+
+impl<'de> Deserialize<'de> for Permissions {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_bits(deserializer).map(Self::from_bits_retain)
+    }
+}
 
 /// Auto-moderation rule trigger type.
 ///
@@ -765,6 +803,32 @@ mod tests {
             relationships[1].relationship_type,
             RelationshipType::Unknown(6)
         );
+    }
+
+    #[test]
+    fn bitflags_use_discords_wire_format() {
+        let permissions: Permissions = serde_json::from_value(json!("2251799813685247")).unwrap();
+        assert_eq!(permissions.bits(), 2_251_799_813_685_247);
+        assert_eq!(
+            serde_json::to_value(Permissions::SEND_MESSAGES).unwrap(),
+            json!("2048")
+        );
+        let from_number: Permissions = serde_json::from_value(json!(2048)).unwrap();
+        assert_eq!(from_number, Permissions::SEND_MESSAGES);
+
+        let role_flags: crate::types::RoleFlags = serde_json::from_value(json!(1)).unwrap();
+        assert_eq!(role_flags, crate::types::RoleFlags::IN_PROMPT);
+        assert_eq!(
+            serde_json::to_value(GatewayIntents::GUILDS | GatewayIntents::GUILD_MEMBERS).unwrap(),
+            json!(3)
+        );
+        let intents: GatewayIntents = serde_json::from_value(json!(3)).unwrap();
+        assert_eq!(intents.bits(), 3);
+        assert!(serde_json::from_value::<GatewayIntents>(json!(1u64 << 40)).is_err());
+
+        let user_flags: UserPublicFlags = serde_json::from_value(json!(1u64 << 44)).unwrap();
+        assert_eq!(user_flags.bits(), 1 << 44, "unknown bits are kept");
+        assert_eq!(serde_json::to_value(user_flags).unwrap(), json!(1u64 << 44));
     }
 
     #[test]
