@@ -124,14 +124,12 @@ pub async fn dispatch(ctx: &Ctx, cmd: MessageCmd) -> Result<()> {
                 ));
             }
 
-            if !yes
-                && !output::confirm(&format!(
+            if !yes {
+                output::confirm(&format!(
                     "Bulk-delete {} message(s) from channel {}?",
                     ids.len(),
                     channel
-                ))?
-            {
-                return Ok(());
+                ))?;
             }
 
             api.msg_bulk_delete(&channel, &ids).await?;
@@ -168,13 +166,11 @@ pub async fn dispatch(ctx: &Ctx, cmd: MessageCmd) -> Result<()> {
             message,
             yes,
         } => {
-            if !yes
-                && !output::confirm(&format!(
+            if !yes {
+                output::confirm(&format!(
                     "Clear ALL reactions from message {} in channel {}?",
                     message, channel
-                ))?
-            {
-                return Ok(());
+                ))?;
             }
             api.msg_remove_all_reactions(&channel, &message).await?;
             if ctx.json {
@@ -197,13 +193,11 @@ pub async fn dispatch(ctx: &Ctx, cmd: MessageCmd) -> Result<()> {
             emoji,
             yes,
         } => {
-            if !yes
-                && !output::confirm(&format!(
+            if !yes {
+                output::confirm(&format!(
                     "Clear all {} reactions from message {} in channel {}?",
                     emoji, message, channel
-                ))?
-            {
-                return Ok(());
+                ))?;
             }
             api.msg_clear_emoji(&channel, &message, &emoji).await?;
             if ctx.json {

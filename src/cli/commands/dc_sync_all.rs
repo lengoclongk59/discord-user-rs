@@ -64,10 +64,16 @@ pub async fn run(ctx: &Ctx, limit: u32) -> Result<()> {
 
     let mut total_new = 0usize;
     let mut hit_limit_targets: Vec<String> = Vec::new();
+    // A first sync walks backward from the newest message and moves the
+    // `dc history` cursor with each page; a later sync resumes after the
+    // newest stored, so the older part of an unfinished one is left to
+    // `dc history`.
+    let mut backfill_targets: Vec<String> = Vec::new();
 
     for (guild_id, guild_name, ch) in &all_channels {
         let ch_name = ch.name.clone().unwrap_or_else(|| ch.id.clone());
-        pb.set_message(format!("{} #{}", guild_name, ch_name));
+        let label = format!("{} #{}", guild_name, ch_name);
+        pb.set_message(output::sanitize(&label));
 
         let ctx = ChannelContext {
             guild_id: Some(guild_id.clone()),
@@ -77,21 +83,26 @@ pub async fn run(ctx: &Ctx, limit: u32) -> Result<()> {
         let last = db.last_msg_id(&ch.id)?;
         match api
             .fetch_messages_page(&ch.id, last.as_deref(), None, limit, &ctx, |messages| {
-                total_new += db.insert_batch(messages)?;
+                total_new += if last.is_some() {
+                    db.insert_batch(messages)?
+                } else {
+                    db.insert_history_page(&ch.id, messages)?
+                };
                 Ok(())
             })
             .await
         {
-            Ok(page) => {
-                if page.hit_limit {
-                    hit_limit_targets.push(format!("{} #{}", guild_name, ch_name));
-                }
+            Ok(page) if page.hit_limit && last.is_none() => {
+                backfill_targets.push(format!("{} ({})", label, ch.id));
             }
+            Ok(page) if page.hit_limit => hit_limit_targets.push(label),
+            Ok(_) => {}
             Err(e) if is_db_error(&e) => return Err(e),
             Err(e) => {
-                pb.suspend(|| {
-                    output::err(&format!("{} #{}: {}", guild_name, ch_name, e));
-                });
+                pb.suspend(|| output::err(&format!("{}: {}", label, e)));
+                if last.is_none() && db.last_msg_id(&ch.id)?.is_some() {
+                    backfill_targets.push(format!("{} ({})", label, ch.id));
+                }
             }
         }
         pb.inc(1);
@@ -99,7 +110,8 @@ pub async fn run(ctx: &Ctx, limit: u32) -> Result<()> {
 
     // Sync threads (same progress bar)
     for (guild_id, guild_name, thread_id, thread_name) in &all_threads {
-        pb.set_message(format!("{} thread #{}", guild_name, thread_name));
+        let label = format!("{} thread #{}", guild_name, thread_name);
+        pb.set_message(output::sanitize(&label));
 
         let ctx = ChannelContext {
             guild_id: Some(guild_id.clone()),
@@ -109,21 +121,26 @@ pub async fn run(ctx: &Ctx, limit: u32) -> Result<()> {
         let last = db.last_msg_id(thread_id)?;
         match api
             .fetch_messages_page(thread_id, last.as_deref(), None, limit, &ctx, |messages| {
-                total_new += db.insert_batch(messages)?;
+                total_new += if last.is_some() {
+                    db.insert_batch(messages)?
+                } else {
+                    db.insert_history_page(thread_id, messages)?
+                };
                 Ok(())
             })
             .await
         {
-            Ok(page) => {
-                if page.hit_limit {
-                    hit_limit_targets.push(format!("{} thread #{}", guild_name, thread_name));
-                }
+            Ok(page) if page.hit_limit && last.is_none() => {
+                backfill_targets.push(format!("{} ({})", label, thread_id));
             }
+            Ok(page) if page.hit_limit => hit_limit_targets.push(label),
+            Ok(_) => {}
             Err(e) if is_db_error(&e) => return Err(e),
             Err(e) => {
-                pb.suspend(|| {
-                    output::err(&format!("{} thread #{}: {}", guild_name, thread_name, e));
-                });
+                pb.suspend(|| output::err(&format!("{}: {}", label, e)));
+                if last.is_none() && db.last_msg_id(thread_id)?.is_some() {
+                    backfill_targets.push(format!("{} ({})", label, thread_id));
+                }
             }
         }
         pb.inc(1);
@@ -143,6 +160,13 @@ pub async fn run(ctx: &Ctx, limit: u32) -> Result<()> {
             hit_limit_targets.len(),
             limit,
             hit_limit_targets.join(", ")
+        ));
+    }
+    if !backfill_targets.is_empty() {
+        output::warn(&format!(
+            "{} target(s) synced for the first time have older messages left;              `dc history <id>` fetches them: {}",
+            backfill_targets.len(),
+            backfill_targets.join(", ")
         ));
     }
     Ok(())

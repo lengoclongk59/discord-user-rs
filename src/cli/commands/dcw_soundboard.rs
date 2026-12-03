@@ -210,13 +210,11 @@ pub async fn dispatch(ctx: &Ctx, cmd: SoundboardCmd) -> Result<()> {
             sound_id,
             yes,
         } => {
-            if !yes
-                && !output::confirm(&format!(
+            if !yes {
+                output::confirm(&format!(
                     "Delete soundboard sound {} from guild {}?",
                     sound_id, guild
-                ))?
-            {
-                return Ok(());
+                ))?;
             }
             api.soundboard_delete(&guild, &sound_id).await?;
             if ctx.json {

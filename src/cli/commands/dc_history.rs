@@ -58,10 +58,7 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32) -> Result<()> {
             limit,
             &meta,
             |messages| {
-                inserted += db.insert_batch(messages)?;
-                if let Some(oldest) = messages.first() {
-                    db.set_history_cursor(channel, &oldest.msg_id)?;
-                }
+                inserted += db.insert_history_page(channel, messages)?;
                 Ok(())
             },
         )

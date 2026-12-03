@@ -12,13 +12,11 @@ pub async fn run(ctx: &Ctx, channel: &str, message: &str, yes: bool) -> Result<(
     parse_snowflake(channel)?;
     parse_snowflake(message)?;
 
-    if !yes
-        && !output::confirm(&format!(
+    if !yes {
+        output::confirm(&format!(
             "Delete message {} in channel {}?",
             message, channel
-        ))?
-    {
-        return Ok(());
+        ))?;
     }
 
     let token = config::resolve_token(ctx.token_flag.clone())?;

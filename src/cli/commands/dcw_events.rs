@@ -226,9 +226,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: EventCmd) -> Result<()> {
             event_id,
             yes,
         } => {
-            if !yes && !output::confirm(&format!("Delete event {} in guild {}?", event_id, guild))?
-            {
-                return Ok(());
+            if !yes {
+                output::confirm(&format!("Delete event {} in guild {}?", event_id, guild))?;
             }
             api.event_delete(&guild, &event_id).await?;
             if ctx.json {

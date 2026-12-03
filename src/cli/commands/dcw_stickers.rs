@@ -116,13 +116,11 @@ pub async fn dispatch(ctx: &Ctx, cmd: StickerCmd) -> Result<()> {
             sticker_id,
             yes,
         } => {
-            if !yes
-                && !output::confirm(&format!(
+            if !yes {
+                output::confirm(&format!(
                     "Delete sticker {} from guild {}?",
                     sticker_id, guild
-                ))?
-            {
-                return Ok(());
+                ))?;
             }
             api.sticker_delete(&guild, &sticker_id).await?;
             if ctx.json {

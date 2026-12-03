@@ -57,6 +57,8 @@ fn run() -> ExitCode {
 
     match runtime.block_on(commands::dispatch(cli)) {
         Ok(()) => ExitCode::SUCCESS,
+        // `confirm` already printed "Aborted.".
+        Err(e) if e.is::<output::Declined>() => ExitCode::from(output::DECLINED_EXIT_CODE),
         Err(e) => {
             output::err(&format!("{:#}", e));
             ExitCode::FAILURE

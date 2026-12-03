@@ -105,13 +105,16 @@ pub async fn dispatch(ctx: &Ctx, cmd: FriendCmd) -> Result<()> {
         }
 
         FriendCmd::Remove { user, yes } => {
-            if !yes
-                && !output::confirm(&format!(
+            // The same DELETE unblocks a blocked user.
+            let relationships = Api::new(&token).get_relationships().await?;
+            if relationship_type(&relationships, &user) == Some(BLOCKED) {
+                bail!("user {user} is blocked; `dc friend unblock` unblocks them");
+            }
+            if !yes {
+                output::confirm(&format!(
                     "Remove friend / cancel request for user {}?",
                     user
-                ))?
-            {
-                return Ok(());
+                ))?;
             }
             api.friend_remove(&user).await?;
             if ctx.json {
@@ -125,8 +128,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: FriendCmd) -> Result<()> {
         }
 
         FriendCmd::Block { user, yes } => {
-            if !yes && !output::confirm(&format!("Block user {}?", user))? {
-                return Ok(());
+            if !yes {
+                output::confirm(&format!("Block user {}?", user))?;
             }
             api.friend_block(&user).await?;
             if ctx.json {

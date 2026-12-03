@@ -132,13 +132,11 @@ pub async fn dispatch(ctx: &Ctx, cmd: AppCommandCmd) -> Result<()> {
                 Some(g) => format!("guild {}", g),
                 None => "global".to_string(),
             };
-            if !yes
-                && !output::confirm(&format!(
+            if !yes {
+                output::confirm(&format!(
                     "Delete application command {} [{}]?",
                     command_id, scope
-                ))?
-            {
-                return Ok(());
+                ))?;
             }
             let app_id = api.app_id().await?;
             api.command_delete(&app_id, guild.as_deref(), &command_id)

@@ -149,6 +149,11 @@ fn guess_mime(path: &std::path::Path) -> &'static str {
     }
 }
 
+/// The largest attachment any account can upload (Nitro), 500 MiB. The
+/// account's own limit depends on its plan and the guild's boosts, so
+/// Discord reports a file under this that is still too large.
+const MAX_UPLOAD_BYTES: u64 = 500 * 1024 * 1024;
+
 /// Read a file and build its `attachments[]` metadata entry plus the matching
 /// `files[i]` multipart part. Returns `(metadata, part_name, part)`. Validates
 /// the file exists/readable and has a usable filename, failing fast otherwise.
@@ -156,6 +161,17 @@ fn build_file_part(
     index: usize,
     path: &std::path::Path,
 ) -> Result<(serde_json::Value, String, reqwest::multipart::Part)> {
+    // Checked before reading: the whole file is held in memory.
+    let size = std::fs::metadata(path)
+        .with_context(|| format!("reading attachment {}", path.display()))?
+        .len();
+    if size > MAX_UPLOAD_BYTES {
+        bail!(
+            "attachment {} is {} MiB; Discord takes at most 500 MiB per file",
+            path.display(),
+            size / (1024 * 1024)
+        );
+    }
     let bytes =
         std::fs::read(path).with_context(|| format!("reading attachment {}", path.display()))?;
     let filename = path
@@ -339,7 +355,8 @@ impl Api {
     /// Errors propagate — callers must NOT silently `unwrap_or_default()`,
     /// otherwise rows lose all metadata.
     ///
-    /// One request for a DM, two for a guild channel or thread.
+    /// One request for a DM, two for a guild channel or thread. When only
+    /// the second fails, it warns and leaves out the guild name.
     pub async fn resolve_channel_context(&self, channel_id: &str) -> Result<ChannelContext> {
         let chan = self.get_channel(channel_id).await?;
         let guild_name = match chan.guild_id.as_deref() {
@@ -348,7 +365,15 @@ impl Api {
                     guild_id: parse_snowflake(gid)?,
                     with_counts: false,
                 };
-                Some(self.http.get::<GuildSummary>(route).await?.name)
+                match self.http.get::<GuildSummary>(route).await {
+                    Ok(guild) => Some(guild.name),
+                    Err(e) => {
+                        crate::cli::output::warn(&format!(
+                            "could not fetch the name of guild {gid} ({e}); rows will lack it"
+                        ));
+                        None
+                    }
+                }
             }
             None => None,
         };

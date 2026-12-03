@@ -99,8 +99,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: WebhookCmd) -> Result<()> {
         }
 
         WebhookCmd::Delete { webhook_id, yes } => {
-            if !yes && !output::confirm(&format!("Delete webhook {}?", webhook_id))? {
-                return Ok(());
+            if !yes {
+                output::confirm(&format!("Delete webhook {}?", webhook_id))?;
             }
             api.webhook_delete(&webhook_id).await?;
             if ctx.json {

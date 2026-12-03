@@ -156,8 +156,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: ChannelCmd) -> Result<()> {
             yes,
             reason,
         } => {
-            if !yes && !output::confirm(&format!("Delete channel {}?", channel))? {
-                return Ok(());
+            if !yes {
+                output::confirm(&format!("Delete channel {}?", channel))?;
             }
             api.channel_delete(&channel, reason.as_deref()).await?;
             if ctx.json {

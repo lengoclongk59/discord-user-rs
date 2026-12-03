@@ -90,13 +90,11 @@ pub async fn dispatch(ctx: &Ctx, cmd: PermsCmd) -> Result<()> {
             overwrite_id,
             yes,
         } => {
-            if !yes
-                && !output::confirm(&format!(
+            if !yes {
+                output::confirm(&format!(
                     "Delete the permission overwrite for {} on channel {}?",
                     overwrite_id, channel
-                ))?
-            {
-                return Ok(());
+                ))?;
             }
             api.perms_clear(&channel, &overwrite_id).await?;
             if ctx.json {

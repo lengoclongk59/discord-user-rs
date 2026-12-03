@@ -8,6 +8,7 @@ use rusty_leveldb::{LdbIterator, Options, DB};
 use zeroize::Zeroizing;
 
 use crate::cli::config::looks_like_discord_token;
+use crate::cli::output;
 
 /// Prefix of a token that Discord encrypted with Electron `safeStorage`
 /// (DPAPI on Windows; libsecret, kwallet or the basic backend on Linux).
@@ -59,10 +60,16 @@ pub(super) fn read_tokens(dir: &Path) -> Result<Vec<Zeroizing<String>>> {
             }
         }
     }
-    // Drop ignores removal errors; a leftover copy of the token must be reported.
+    // Drop ignores removal errors; a leftover copy of the token must be
+    // reported. The tokens are read by then, and failing here would send
+    // Windows to the raw scan, which may pick another account.
     let copy_path = copy.path().display().to_string();
-    copy.close()
-        .with_context(|| format!("Could not remove the temporary storage copy {copy_path}"))?;
+    if let Err(e) = copy.close() {
+        output::warn(&format!(
+            "Could not remove the temporary storage copy {copy_path} ({e}); \
+             delete it, it holds your Discord token"
+        ));
+    }
     Ok(tokens)
 }
 

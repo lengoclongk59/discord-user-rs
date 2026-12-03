@@ -76,8 +76,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: InviteCmd) -> Result<()> {
         }
 
         InviteCmd::Delete { code, yes } => {
-            if !yes && !output::confirm(&format!("Delete invite {}?", code))? {
-                return Ok(());
+            if !yes {
+                output::confirm(&format!("Delete invite {}?", code))?;
             }
             let result = api.invite_delete(&code).await?;
             if ctx.json {

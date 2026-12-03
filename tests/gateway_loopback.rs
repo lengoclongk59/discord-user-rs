@@ -717,6 +717,61 @@ async fn a_second_connect_leaves_the_new_connection_alone() {
     gw.disconnect().await;
 }
 
+/// Holds the first IDENTIFY until `release` is notified.
+#[derive(Default)]
+struct SlowFirstIdentify {
+    calls: AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
+impl GatewayHooks for SlowFirstIdentify {
+    fn identify<'a>(
+        &'a self,
+        token: &'a str,
+        defaults: &'a IdentifyDefaults,
+    ) -> BoxFuture<'a, Value> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.release.notified().await;
+            }
+            defaults.payload(token).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_second_connect_closes_the_old_socket_before_a_slow_identify_uses_it() {
+    let server = Server::bind().await;
+    let hooks = Arc::new(SlowFirstIdentify::default());
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_hooks(hooks.clone());
+    let (connected, mut first) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    first.hello(QUIET_INTERVAL_MS).await;
+    let deadline = Instant::now() + WAIT;
+    while hooks.calls.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the IDENTIFY hook never ran");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (connected, mut second) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    hooks.release.notify_one();
+
+    // A second session would cost IDENTIFY quota and push a stale READY.
+    let frame = timeout(WAIT, first.ws.next())
+        .await
+        .expect("the old socket was left open");
+    assert!(
+        matches!(frame, Some(Ok(Message::Close(_))) | Some(Err(_)) | None),
+        "the old supervisor identified on its socket: {frame:?}"
+    );
+    second.hello(QUIET_INTERVAL_MS).await;
+    assert_eq!(second.recv_op(2).await["d"]["token"], TOKEN);
+
+    gw.disconnect().await;
+}
+
 #[tokio::test]
 async fn disconnect_while_reconnecting_leaves_the_gateway_stopped() {
     let server = Server::bind().await;

@@ -147,6 +147,103 @@ fn activity_emoji(emoji: &str) -> Result<Value> {
     }
 }
 
+/// Sets the live presence and stores the status settings, with
+/// `custom_status_text` as the custom status. A `status` of `None` keeps the
+/// stored one.
+async fn write_custom_status<C: DiscordContext + ?Sized>(
+    context: &C,
+    status: Option<UserStatus>,
+    custom_status_text: Option<&str>,
+    expires_at_ms: Option<u64>,
+) -> Result<SettingsProtoResponse> {
+    let stored: RawSettingsProtoResponse = context
+        .http()
+        .get(Route::SettingsProto { version: 1 })
+        .await?;
+    let stored = decode_settings(&stored.settings)?.status;
+    let status = match status {
+        Some(status) => status.as_str().to_string(),
+        // Never set: online, the default.
+        None => stored
+            .as_ref()
+            .map(|s| s.status.clone())
+            .filter(|status| !status.is_empty())
+            .unwrap_or_else(|| UserStatus::Online.as_str().to_string()),
+    };
+
+    // Build WebSocket presence payload
+    let mut activities = Vec::new();
+    if let Some(text) = custom_status_text {
+        if !text.is_empty() {
+            let mut activity = json!({
+                "name": "Custom Status",
+                "type": 4,
+                "state": text,
+                "emoji": null
+            });
+            if let Some(expires) = expires_at_ms {
+                activity["timestamps"] = json!({ "end": expires });
+            }
+            activities.push(activity);
+        }
+    }
+
+    let presence = json!({
+        "status": status,
+        "since": 0,
+        "activities": activities,
+        "afk": false
+    });
+
+    // Best-effort: the stored settings below still apply to every session,
+    // so a gateway that has stopped must not keep them from being written.
+    if let Some(gateway) = context.gateway() {
+        match gateway.update_presence(presence).await {
+            Ok(()) | Err(DiscordError::NotInitialized) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Build protobuf settings for persistence
+    let custom = custom_status_text
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let custom = CustomStatus::new(text).with_created_at(now_ms);
+            match expires_at_ms {
+                Some(expires) => custom.with_expiry(expires),
+                None => custom,
+            }
+        });
+    let status_settings = next_status_settings(stored, &status, custom);
+
+    let settings = PreloadedUserSettings::with_status(status_settings);
+    let encoded = settings.to_base64();
+
+    // Persist via HTTP API. Discord echoes the full authoritative proto
+    // back; parse it so callers can refresh local state and see the
+    // `out_of_date` flag (set when the supplied `required_data_version`
+    // was stale and the patch was discarded).
+    let raw: RawSettingsProtoResponse = context
+        .http()
+        .patch(
+            Route::SettingsProto { version: 1 },
+            json!({ "settings": encoded }),
+        )
+        .await?;
+
+    let settings = decode_settings(&raw.settings)?;
+
+    Ok(SettingsProtoResponse {
+        out_of_date: raw.out_of_date,
+        settings,
+        raw_settings_b64: raw.settings,
+    })
+}
+
 impl<T: DiscordContext + Send + Sync> StatusOps for T {}
 
 /// Extension trait providing status operations
@@ -176,7 +273,9 @@ pub trait StatusOps: DiscordContext {
     /// The stored status settings are read first and carried over, so the
     /// user's other status settings (such as "Share your detected
     /// activities") are kept. That makes two requests to the rate-limited
-    /// settings-proto endpoint, a GET and the PATCH.
+    /// settings-proto endpoint, a GET and the PATCH. The live presence is
+    /// updated too while the gateway runs; once it has stopped, the settings
+    /// are still stored.
     ///
     /// # Arguments
     /// * `status` - The user status (online, idle, dnd, invisible)
@@ -201,86 +300,17 @@ pub trait StatusOps: DiscordContext {
         custom_status_text: Option<&str>,
         expires_at_ms: Option<u64>,
     ) -> Result<SettingsProtoResponse> {
-        // Build WebSocket presence payload
-        let mut activities = Vec::new();
-        if let Some(text) = custom_status_text {
-            if !text.is_empty() {
-                let mut activity = json!({
-                    "name": "Custom Status",
-                    "type": 4,
-                    "state": text,
-                    "emoji": null
-                });
-                if let Some(expires) = expires_at_ms {
-                    activity["timestamps"] = json!({ "end": expires });
-                }
-                activities.push(activity);
-            }
-        }
-
-        let presence = json!({
-            "status": status.as_str(),
-            "since": 0,
-            "activities": activities,
-            "afk": false
-        });
-
-        // Send via WebSocket
-        if let Some(gateway) = self.gateway() {
-            gateway.update_presence(presence).await?;
-        }
-
-        // Build protobuf settings for persistence
-        let custom = custom_status_text
-            .filter(|text| !text.is_empty())
-            .map(|text| {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                let custom = CustomStatus::new(text).with_created_at(now_ms);
-                match expires_at_ms {
-                    Some(expires) => custom.with_expiry(expires),
-                    None => custom,
-                }
-            });
-
-        let stored: RawSettingsProtoResponse =
-            self.http().get(Route::SettingsProto { version: 1 }).await?;
-        let stored = decode_settings(&stored.settings)?.status;
-        let status_settings = next_status_settings(stored, status.as_str(), custom);
-
-        let settings = PreloadedUserSettings::with_status(status_settings);
-        let encoded = settings.to_base64();
-
-        // Persist via HTTP API. Discord echoes the full authoritative proto
-        // back; parse it so callers can refresh local state and see the
-        // `out_of_date` flag (set when the supplied `required_data_version`
-        // was stale and the patch was discarded).
-        let raw: RawSettingsProtoResponse = self
-            .http()
-            .patch(
-                Route::SettingsProto { version: 1 },
-                json!({ "settings": encoded }),
-            )
-            .await?;
-
-        let settings = decode_settings(&raw.settings)?;
-
-        Ok(SettingsProtoResponse {
-            out_of_date: raw.out_of_date,
-            settings,
-            raw_settings_b64: raw.settings,
-        })
+        write_custom_status(self, Some(status), custom_status_text, expires_at_ms).await
     }
 
-    /// Clear the current custom status, reverting to the default Online state.
+    /// Clear the current custom status, keeping the stored status (online,
+    /// idle, dnd or invisible) and its expiry.
     ///
-    /// # Errors
-    /// Returns [`DiscordError::NotInitialized`] if the gateway is not
-    /// connected.
+    /// Like [`set_custom_status`](StatusOps::set_custom_status), it makes a
+    /// GET and a PATCH on the settings-proto endpoint and updates the live
+    /// presence when the gateway runs.
     async fn clear_custom_status(&self) -> Result<SettingsProtoResponse> {
-        self.set_custom_status(UserStatus::Online, None, None).await
+        write_custom_status(self, None, None, None).await
     }
 
     /// Set a custom status with text and/or an emoji, live over the gateway.

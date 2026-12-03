@@ -1,6 +1,7 @@
 //! Discord WebSocket Gateway connection
 
 use std::{
+    mem,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -297,6 +298,9 @@ pub struct Gateway {
     /// Client build number pinned for IDENTIFY. `None` fetches it from
     /// discord.com once per process.
     client_build_number: Option<u32>,
+    /// Client for that fetch (a REST client's, so its proxy applies); `None`
+    /// uses a plain one.
+    build_number_http: Option<reqwest::Client>,
     hooks: Arc<dyn GatewayHooks>,
     writer: Arc<RwLock<Option<WsWriter>>>,
     event_sender: broadcast::Sender<DispatchEvent>,
@@ -348,6 +352,7 @@ impl Gateway {
                 shard: None,
                 url: None,
                 client_build_number: None,
+                build_number_http: None,
                 hooks: Arc::new(DefaultHooks),
                 writer: Arc::new(RwLock::new(None)),
                 event_sender,
@@ -417,6 +422,14 @@ impl Gateway {
     /// number), and the process caches a fetched number.
     pub fn with_client_build_number(mut self, build_number: u32) -> Self {
         self.client_build_number = Some(build_number);
+        self
+    }
+
+    /// Fetch the client build number with `http` instead of a plain client.
+    /// Unlike a pinned number, a failed fetch is tried again by the next
+    /// [`Self::connect`].
+    pub(crate) fn with_build_number_http(mut self, http: reqwest::Client) -> Self {
+        self.build_number_http = Some(http);
         self
     }
 
@@ -519,7 +532,8 @@ impl Gateway {
         // Fetched now: at IDENTIFY the supervisor would stop reading frames,
         // heartbeating and watching for shutdown while it waits.
         if identify.client_build_number.is_none() && !is_bot_token(&token) {
-            identify.client_build_number = Some(client_build_number(None).await);
+            let http = self.build_number_http.as_ref();
+            identify.client_build_number = Some(client_build_number(http).await);
         }
         let mut core = GatewayCore::new(self.gateway_url().to_string(), token);
         core.connecting();
@@ -556,19 +570,25 @@ impl Gateway {
         finish_stream(&self.events, error.to_string()).await;
     }
 
-    /// Stop the running supervisor, if any, and detach from it. It may be
-    /// inside a connect and exit later, so the gateway takes fresh state
-    /// instead of sharing what that supervisor still writes; the supervisor
-    /// ends the frames stream it was started with.
+    /// Stop the running supervisor, if any, close its socket and detach
+    /// from it. It may be inside a connect and exit later, so the gateway
+    /// takes fresh state instead of sharing what that supervisor still
+    /// writes; the supervisor ends the frames stream it was started with.
     async fn stop_supervisor(&mut self) {
         let Some(tx) = self.shutdown_tx.take() else {
             return;
         };
         let _ = tx.send(()).await;
-        self.writer = Arc::default();
+        let writer = mem::take(&mut self.writer);
         self.shared = Arc::default();
         let taken = self.events.lock().unwrap_or_else(|e| e.into_inner()).taken;
         self.events = Arc::new(Mutex::new(EventSlot { sink: None, taken }));
+        // Closed here too: a supervisor busy in a slow `GatewayHooks::identify`
+        // sees the shutdown only afterwards, and would IDENTIFY on it first.
+        let open = writer.write().await.take();
+        if let Some(mut w) = open {
+            let _ = w.close().await;
+        }
     }
 
     /// Connect to the gateway with automatic reconnection and exponential
@@ -825,13 +845,7 @@ impl Gateway {
 
     /// Disconnect from gateway
     pub async fn disconnect(&mut self) {
-        let writer = Arc::clone(&self.writer);
         self.stop_supervisor().await;
-        // Closed here too: the supervisor may be busy and exit later.
-        let open = writer.write().await.take();
-        if let Some(mut w) = open {
-            let _ = w.close().await;
-        }
     }
 
     /// Get current connection stage

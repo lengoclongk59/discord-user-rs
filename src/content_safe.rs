@@ -109,9 +109,11 @@ pub fn content_safe(
     if opts.clean_user {
         out = replace_mentions(&out, r"<@!?(\d+)>", |id| {
             if let Some(name) = user_map.get(id) {
-                // Names are user-controlled: a `<@456>` or `<@&1>` in one
-                // must not come out as a live mention.
-                format!("@{}", name.replace('@', "@\u{200B}"))
+                // Names are user-controlled, and the result is not rescanned:
+                // neither a name's own `<@456>` nor one it forms with the text
+                // around it (`<` + `@456` + `>`, `<` + `@456>`) may ping.
+                let name = name.replace('@', "@\u{200B}").replace('<', "<\u{200B}");
+                format!("@\u{200B}{name}")
             } else {
                 "@[unknown]".to_string()
             }
@@ -222,7 +224,7 @@ mod tests {
         let opts = ContentSafeOptions::default();
         let users = vec![("123".to_string(), "Alice".to_string())];
         let out = content_safe("Hello <@123>!", &opts, &users);
-        assert_eq!(out, "Hello @Alice!");
+        assert_eq!(out, "Hello @\u{200B}Alice!");
     }
 
     #[test]
@@ -261,8 +263,39 @@ mod tests {
         assert!(!out.contains("<@&7>"), "role ping via a name: {out:?}");
         assert_eq!(
             out,
-            "@\u{200B}everyone!! hi @<@\u{200B}456> and <@\u{200B}&7> @\u{200B}here"
+            "@\u{200B}everyone!! hi @\u{200B}<\u{200B}@\u{200B}456> and <\u{200B}@\u{200B}&7> \
+             @\u{200B}here"
         );
+    }
+
+    #[test]
+    fn a_name_cannot_form_a_mention_with_the_text_around_it() {
+        let opts = ContentSafeOptions::default();
+        let users = vec![
+            ("1".to_string(), "456".to_string()),
+            ("2".to_string(), "!456".to_string()),
+            ("3".to_string(), "&7".to_string()),
+            ("4".to_string(), "<".to_string()),
+        ];
+        // The attacker's id sits between a `<` and a `>`: the substituted
+        // `@` + nickname used to complete `<@456>`, a live mention of 456.
+        for content in [
+            "<<@1>>",
+            "<<@!1>>",
+            "<<@2>>",
+            "<<@3>>",
+            "<@4>@456>",
+            "<@4>@&7>",
+        ] {
+            let out = content_safe(content, &opts, &users);
+            for mention in ["<@456>", "<@!456>", "<@&7>"] {
+                assert!(
+                    !out.contains(mention),
+                    "{content:?} became {out:?}, which pings via {mention}"
+                );
+            }
+        }
+        assert_eq!(content_safe("<<@1>>", &opts, &users), "<@\u{200B}456>");
     }
 
     #[test]

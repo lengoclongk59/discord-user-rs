@@ -9,22 +9,39 @@ use serde::Serialize;
 
 use crate::cli::types::StoredMessage;
 
+/// Exit code of a command stopped at a confirmation prompt.
+pub const DECLINED_EXIT_CODE: u8 = 3;
+
+/// The error [`confirm`] returns when the user does not confirm. The binary
+/// exits with [`DECLINED_EXIT_CODE`] on it, so a script can tell a declined
+/// prompt from success and from a failure.
+#[derive(Debug)]
+pub struct Declined;
+
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not confirmed")
+    }
+}
+
+impl std::error::Error for Declined {}
+
 /// Prompt the user to confirm a destructive action on stdin.
 ///
 /// Prints `<prompt> Type 'yes' to confirm: ` to stderr, so it never mixes
-/// into `--json` output, and returns `Ok(true)` only if the user types
+/// into `--json` output, and fails with [`Declined`] unless the user types
 /// exactly `yes`. Shared by every `-y/--yes`-gated command so the
 /// confirmation UX stays uniform.
-pub fn confirm(prompt: &str) -> Result<bool> {
+pub fn confirm(prompt: &str) -> Result<()> {
     eprint!("{} Type 'yes' to confirm: ", sanitize(prompt));
     io::stderr().flush()?;
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
     if input.trim() == "yes" {
-        Ok(true)
+        Ok(())
     } else {
         dim("Aborted.");
-        Ok(false)
+        Err(Declined.into())
     }
 }
 

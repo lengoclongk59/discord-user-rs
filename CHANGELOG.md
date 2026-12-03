@@ -32,6 +32,15 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   between, so those messages were never archived. It also waits for READY
   before the snapshot, so a message posted while the gateway connects is
   not missed by both.
+- `dc tail` fetches what was posted while the gateway reconnected when the
+  session could not be resumed (Discord replays nothing then), before it
+  stores live messages again. It used to store them right away, which moved
+  the `dc sync` cursor past the outage, so those messages were never
+  archived.
+- `dc tail` stops with an error, pointing to `dc sync`, at the first archive
+  write that fails. A failed write used to be logged while later messages
+  were stored past the lost one, and when the writer could not open the
+  archive, tail went on as if it were archiving.
 - `dc presence set` IDENTIFYs with the requested status, so the account is no
   longer shown online for a moment before the update.
 - Text from Discord is printed with its control characters escaped. Message
@@ -40,13 +49,18 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   through, so any member of a shared channel could clear the screen, fake
   lines or write the clipboard of a user reading it. Control characters other
   than newline and tab, C1 controls and bidi overrides now show as `\u{..}`
-  (`\uXXXX` in JSON, which decodes to the same text).
+  (`\uXXXX` in JSON, which decodes to the same text). This covers the JSON
+  export and the guild, channel and thread names in the `sync-all` progress
+  bar too. The YAML export escapes control characters itself; YAML has no
+  escape for a bidi override outside double quotes, so those show as
+  `\u{..}` only when the export is written to a terminal.
 - Windows `auth` / `auth --save` reads the current `token` key from a private
   copy of the LevelDB, as Linux does, and decrypts that. It used to try every
   encrypted value in the raw files, stale ones and other signed-in accounts'
   tokens included, in byte order, and saved the first that Discord accepted,
   which could be another account. The raw scan is now only the fallback when
-  the copy cannot be read or has no token, and says so.
+  the copy cannot be read or has no token, and says so. A copy that cannot
+  be removed afterwards is reported, and the token read from it is used.
 - `export` writes every stored message of the channel. It used to keep only
   the newest 100,000 and still report success. It also no longer fails with
   "Cannot verify output path safety" for a new file in the current directory
@@ -55,14 +69,6 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   returns `\\?\C:\…` there, which the check never matched. Paths are compared
   by whole components, so `/etcetera` is no longer taken for `/etc`, and the
   check runs before the overwrite prompt.
-- `dc download` names each file `<attachment id>_<name>`, so an existing file
-  is that attachment, already downloaded. Names used to come from a per-run
-  counter (`image.png`, `image_1.png`, …), so a second channel's or a later
-  run's files clashed with ones already there and were skipped without being
-  counted; the summary said "Downloaded 0 files (0 errors)". Files kept under
-  the old names are downloaded once more under the new ones. Skipped files
-  are reported, and a file is written under a `.part` name first, so a failed
-  write never looks finished.
 - `dc download` asks Discord for fresh attachment URLs
   (`POST /attachments/refresh-urls`) before downloading. Stored CDN URLs are
   signed and expire about a day after a sync, so older archives failed with
@@ -70,13 +76,19 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   stored URLs. Links found in message text keep their query string, which is
   the signature; it used to be cut off.
 - `purge` also deletes the channel's attachment rows (file names and URLs)
-  and its `dc history` cursor, zeroes the freed pages and truncates the WAL.
-  The cursor made a re-archived channel resume behind messages that were
-  never fetched again.
+  and its `dc history` cursor, merges the search index so it no longer holds
+  the words of the deleted messages, zeroes the freed pages and truncates
+  the WAL; when another process keeps the WAL in use, it says the deleted
+  text stays there until a later checkpoint. The cursor made a re-archived
+  channel resume behind messages that were never fetched again. A channel
+  with no messages left loses its cursor too, so one purged by an older
+  release is fixed by purging it again.
 - `dc tail` no longer loses an edit or a delete that reaches the archive
   before the message itself. Each listener runs as its own task, so the
   order is not the gateway's; a change for a message not stored yet is held
-  (up to 1,000) and applied when the message is stored.
+  (up to 1,000) and applied when the message is stored. For the same reason
+  an edit older than the stored one, or one that arrives after the delete,
+  is ignored; it used to overwrite the newer text or the `[deleted]` mark.
 - `dc tail` stores an edited message with its `[attachment: …]` and
   `[embed: …]` lines rebuilt from the update, as a synced message has them.
   An edit used to replace them with the bare text, for good. A live message
@@ -85,21 +97,30 @@ messages, and a rotated token meant a new client and lost rate-limit state.
 - `dc tail` also keeps the `[forwarded] …`, `[sticker: …]` and `[poll: …]`
   lines of an edited message. The typed update had no snapshots, stickers or
   poll, so an edit of a forward, a sticker or a poll removed those lines.
-- A pre-FTS archive (schema version 1 or 2) has its existing messages indexed
-  on upgrade. The backfill selected nothing, so `search` never found them and
-  a later edit or purge of one corrupted the index.
+- The search index of an existing archive is rebuilt once, on the upgrade to
+  schema version 5. Archives created before the index (version 1 or 2) and
+  archives an older release upgraded (version 3 or 4) never had the messages
+  stored before it indexed, so `search` never found them and a later edit or
+  purge of one corrupted the index; the rebuild repairs that too.
 - `dc history`, `dc sync` and `sync-all` store each page of messages before
   they request the next, and `dc history` moves its resume cursor with every
   page. A failure part-way (a long 429, repeated 5xx, a timeout) or Ctrl+C
   used to throw away every page already fetched and leave the cursor where
   it was, so a long backfill that failed near the end started over. The
   error now says how many new messages were stored. In `sync-all` a failed
-  archive write still stops the run.
+  archive write still stops the run. The first `dc sync` or `sync-all` of a
+  channel walks backward from the newest message too, so it moves the
+  `dc history` cursor the same way, and when it stops early (an error or
+  `-n`) it points to `dc history` for the older messages. A later sync
+  resumes after the newest stored message and never fetches them; the
+  warnings used to say to re-run the sync.
 - `dc sync`, `dc history`, `dc tail` and `dc pins` take the channel's guild
   from `GET /channels/{id}` and make one more request for its name. They used
   to fetch the channel list of every joined guild: a thread never matched, so
   thread messages were archived without a guild, a DM cost one request per
   guild, and a failed request for the owning guild was skipped silently.
+  When only the guild's name cannot be fetched, the rows keep the guild id
+  and channel name, with a warning.
 - `dc send` and `dc edit` count Discord's 2,000-character limit in
   characters. They counted UTF-8 bytes and refused, for example, a
   1,000-character Vietnamese or CJK message before sending it.
@@ -108,7 +129,8 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   over 25 characters is refused. Without it Discord only echoed the nonce.
 - `dc send --file` no longer refuses files over 25 MB. Discord's upload limit
   depends on the account's Nitro plan and the guild's boosts, so Discord's own
-  error now reports a file that is too large.
+  error now reports a file that is too large. A file over 500 MiB, the most
+  any plan allows, is still refused before it is read into memory.
 - `sync-all` requests history only for text and announcement channels the
   account can see. It also asked for forum channels, which hold only threads
   (synced separately), and for channels Discord marks as hidden from the
@@ -118,18 +140,6 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   guild commands picks the guild with exactly that name (ignoring case)
   before looking for names that contain it. With "Rust" and "Rust Vietnam",
   `rust` used to fail with "2 guilds match".
-- `dc account edit --username` sends the current password Discord requires
-  for it, read from stdin with the new `--password-stdin`; without that flag
-  the command stops before any request. It used to send no password, so the
-  change failed and the `--bio`/`--pronouns` part of the same edit was never
-  sent. When the account fields are saved and the profile update then fails,
-  the error says so.
-- `dc compose embed` adds an embed only when it shows something (a title,
-  description, field, author, footer, image or thumbnail). `--content` alone,
-  with or without `--file`, used to send an empty embed that Discord rejects,
-  so nothing was posted. `--color`, `--url` or `--timestamp` without a visible
-  field, and `--footer-icon`, `--author-url` or `--author-icon` without their
-  parent flag, are refused instead of being sent or dropped.
 - `dc thread archive` without `--locked` leaves the thread's lock as it is. It
   sent `locked: false`, which unlocked a thread a moderator had locked.
 - `dc notify channel` sends `channel_overrides` as an object keyed by channel
@@ -144,17 +154,10 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   Discord is still indexing a guild (HTTP 202, code 110000), the search waits
   `retry_after` up to three times and then says the index is not ready; it
   used to fail with "missing field `messages`".
-- `dc snapshot` includes every channel (categories, voice, stage, forum and
-  media too) and pages through all members. It held only text channels and
-  the first 1,000 members, without marking the snapshot incomplete.
 - `dc automod edit` with `--keyword`, `--preset` or `--mention-limit` reads the
   rule first and sends its trigger metadata back with only those keys
   changed. It sent only the given keys, which could clear the rule's regex
   patterns, allow list and raid protection.
-- `dc friend unblock` refuses unless the user is blocked, and
-  `dc friend accept` unless a friend request from the user is pending.
-  Unblock used to remove a friendship of any kind and accept sent a new
-  friend request, each reporting success.
 - Forwarded messages are archived with the forwarded text and files
   (`[forwarded] …`, and the attachments for `dc download`), sticker-only
   messages with `[sticker: name]` and polls with `[poll: question]`. Their
@@ -172,6 +175,40 @@ messages, and a rotated token meant a new client and lost rate-limit state.
 
 ### Changed — CLI
 
+- A declined confirmation prompt exits with status 3. It exited 0, as if the
+  action had been carried out; 1 is still a failure and 2 a usage error.
+  `export -o FILE` asks before overwriting an existing file unless the new
+  `-y/--yes` is given, like the other prompts, and `purge` asks only when
+  there are messages to delete.
+- `dc friend unblock` refuses unless the user is blocked, and
+  `dc friend accept` unless a friend request from the user is pending.
+  Unblock used to remove a friendship of any kind and accept sent a new
+  friend request, each reporting success. `dc friend remove` refuses a
+  blocked user; it unblocked them.
+- `dc account edit --username` sends the current password Discord requires
+  for it, read from stdin with the new `--password-stdin`; without that flag
+  the command stops before any request. It used to send no password, so the
+  change failed and the `--bio`/`--pronouns` part of the same edit was never
+  sent. When the account fields are saved and the profile update then fails,
+  the error says so. `--password-stdin` refuses a terminal, where the
+  password would show as it is typed: pipe it or redirect a file.
+- `dc compose embed` adds an embed only when it shows something (a title,
+  description, field, author, footer, image or thumbnail). `--content` alone,
+  with or without `--file`, used to send an empty embed that Discord rejects,
+  so nothing was posted. `--color`, `--url` or `--timestamp` without a visible
+  field, and `--footer-icon`, `--author-url` or `--author-icon` without their
+  parent flag, are refused instead of being sent or dropped.
+- `dc snapshot` includes every channel (categories, voice, stage, forum and
+  media too) and pages through all members. It held only text channels and
+  the first 1,000 members, without marking the snapshot incomplete.
+- `dc download` names each file `<attachment id>_<name>`, so an existing file
+  is that attachment, already downloaded. Names used to come from a per-run
+  counter (`image.png`, `image_1.png`, …), so a second channel's or a later
+  run's files clashed with ones already there and were skipped without being
+  counted; the summary said "Downloaded 0 files (0 errors)". Files kept under
+  the old names are downloaded once more under the new ones. Skipped files
+  are reported, and a file is written under a `.part` name first, so a failed
+  write never looks finished.
 - `dc invite delete`, `dc perms clear`, `dc account connection-remove`,
   `dc friend remove`, `dc friend block` and `dc dm-group remove` ask for
   confirmation unless `-y` is given, like every other destructive command.
@@ -292,7 +329,9 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   in DMs; such a DM is now ignored, hooks included. Command names are matched
   as `case_insensitive` stands at dispatch time: one registered before
   `case_insensitive(false)` was stored lower-cased and then never matched its
-  mixed-case name.
+  mixed-case name. Names that differ only in case are separate commands: the
+  one typed exactly wins, and another spelling gets the first of them in byte
+  order, not whichever the map listed first.
 - `EmbeddedActivityUpdateV2Event` is the activity instance Discord sends:
   `application_id`, `instance_id`, `composite_instance_id`, `launch_id`,
   `location` (`EmbeddedActivityLocation`, whose `guild_id` is `None` in a
@@ -317,6 +356,10 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   received with them parsed, but lost them when it was serialized again.
 - `TypedEvent` has the variants `InteractionSuccess` and
   `InteractionFailure`; a `match` on it without a wildcard arm needs them.
+- `MessageUpdateEvent` has the public fields `sticker_items`, `poll` and
+  `message_snapshots`, and `InteractionCreateEvent` has `nonce` (see "Fixed —
+  library: user-account sessions"), so a struct literal of either must set
+  them.
 
 ### Changed — library: bot tokens
 
@@ -347,6 +390,9 @@ expected the bot shapes.
   wiped its channels, `joined_at` and member count. A GUILD_DELETE for a
   guild the user left also removes its channels and roles; one for an outage
   keeps the guild. Channel and role events update the cached guild's lists.
+  Each cached role records its guild, so a guild's roles are dropped this
+  way, and by a READY or guild payload that no longer lists them, also after
+  `time_to_live` evicted the guild itself.
 - READY relationships get their `user` from READY's `users`, or from the list
   fetched at startup, instead of replacing that list with user-less entries.
   `Relationship::get_user_id` falls back to the relationship's `id`.
@@ -431,7 +477,10 @@ expected the bot shapes.
   substituted for `<@id>` after `@everyone`/`@here` were neutralized and
   without cleaning, so a nickname `everyone` turned `<@id>` into a live
   `@everyone`, and a name containing `<@456>` came out as a mention of user
-  456. An `@` in a substituted name is now broken like the others, and
+  456. The result was not scanned again either, so a nickname `456` turned
+  the message `<<@id>>` into `<@456>`, a live mention. A substituted name now
+  starts with `@` and a zero-width space (`@\u{200B}Alice`, which reads as
+  `@Alice`), its own `@` and `<` are broken the same way, and
   `@everyone`/`@here` are neutralized last, over the whole result.
 - `TypedEvent::from_raw` logs a warning when a known event's payload does not
   parse. It still returns `TypedEvent::Unknown` with the payload, but the
@@ -471,8 +520,8 @@ expected the bot shapes.
   lost connection returns the `NotFound` inside a `DiscordError::Context`
   saying an earlier attempt may have carried it out, instead of a bare
   `NotFound` for a delete that may have worked.
-- `DiscordUserBuilder::proxy` also carries the fetch of Discord's client
-  build number in `DiscordUser::init`, which went out directly, and an
+- `DiscordUserBuilder::proxy` also carries the gateway's fetch of Discord's
+  client build number, which went out directly, and an
   invalid proxy URL fails `build()` instead of being dropped, which sent
   every request directly. The gateway WebSocket still connects directly; the
   method's docs now say so.
@@ -482,8 +531,10 @@ expected the bot shapes.
   supervisors shared one writer, so the old one closed the new socket on its
   way out, and the new IDENTIFY and heartbeats were dropped while "Sent
   identify payload" was logged. `connect()` and `disconnect()` now stop the
-  running supervisor and give the gateway fresh state; the old supervisor
-  ends only the stream it was started with. A reconnect in progress also
+  running supervisor, close its socket and give the gateway fresh state; the
+  old supervisor ends only the stream it was started with, and one still
+  inside a slow `GatewayHooks::identify` cannot IDENTIFY on the closed
+  socket, which would open a second session. A reconnect in progress also
   stops at once on `disconnect()` instead of finishing its connect first.
 - A connection that ends is closed at once, with close code 4000 so the
   session stays resumable, instead of being kept open through the backoff
@@ -499,7 +550,10 @@ expected the bot shapes.
   socket opens, with a 5 s limit, and only a fetched number is cached. It was
   fetched during the first IDENTIFY with no time limit, while the supervisor
   read no frames, sent no heartbeat and ignored `disconnect()`, and a failed
-  fetch pinned the fallback number for the life of the process.
+  fetch pinned the fallback number for the life of the process. A failed
+  fetch now sends the fallback on that connection's IDENTIFYs, and the next
+  `connect()`, or the next attempt of `connect_with_auto_reconnect` (which
+  `DiscordUser::init` uses), tries again.
 - `Gateway::new` and `DiscordUserBuilder::event_buffer_size` accept a buffer
   size of 0 as 1. `build()` accepted 0 and `init()` then panicked.
 - `connect_with_auto_reconnect` waits 60 s between attempts from the 64th
@@ -511,9 +565,10 @@ expected the bot shapes.
   blocked. `with_url`'s docs say that a RESUME goes to the resume host, so a
   proxy has to rewrite that field to stay in the path.
 - A `GatewayEvent::Status` that does not fit a bounded `frames()` stream is
-  sent again right after the `Lagged` report. An unchanged status is not
-  repeated, so the consumer used to keep the old one, for instance
-  `Connecting` after a dropped `Live`, until the next change.
+  sent again right after the `Lagged` report, or, when the report leaves no
+  room for it, ahead of anything else as soon as there is. An unchanged
+  status is not repeated, so the consumer used to keep the old one, for
+  instance `Connecting` after a dropped `Live`, until the next change.
 - Dropping the last listener for an event type hands that type back to
   `on_unhandled_event` listeners. It stayed marked as handled, so after one
   request/response or collector call (which subscribe to MESSAGE_CREATE
@@ -549,7 +604,10 @@ expected the bot shapes.
   the status's creation time. Discord resets every status-settings field a
   change leaves out, so the stored ones are now carried over; the stored
   status expiry and creation time are dropped when the status itself
-  changes.
+  changes. `clear_custom_status` keeps the stored status (online, idle, dnd
+  or invisible) and its expiry, live and stored; it set the user online. The
+  settings are read before the live presence changes, so a failed read
+  changes nothing, and they are stored even when the gateway has stopped.
 - `StatusOps::set_custom_status_with_emoji` returns
   `DiscordError::InvalidRequest` for an emoji with a `:` that is not
   `name:id[:animated]` with a numeric id. `"smile:"` used to send an emoji
@@ -693,7 +751,6 @@ expected the bot shapes.
   `CreateSelectMenu` into a `Component::StringSelect`, for a `Section`
   accessory or a `Component::ActionRow`. `CreateSelectMenuOption` implements
   `Deserialize` and `PartialEq`.
-- `MessageUpdateEvent` has `sticker_items`, `poll` and `message_snapshots`.
 - `InteractionSuccessEvent` and `InteractionFailureEvent`, with
   `DiscordUser::on_interaction_success` and `on_interaction_failure`: a user
   session learns whether an interaction it created succeeded, and why not.

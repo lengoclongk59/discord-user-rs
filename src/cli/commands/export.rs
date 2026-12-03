@@ -50,11 +50,8 @@ pub fn run(ctx: &Ctx, args: ExportArgs) -> Result<()> {
         }
 
         // 3. Check if file exists and get confirmation
-        if path.exists()
-            && !output::confirm(&format!("File {} exists. Overwrite?", path.display()))?
-        {
-            output::dim("Aborted.");
-            return Ok(());
+        if path.exists() && !args.yes {
+            output::confirm(&format!("File {} exists. Overwrite?", path.display()))?;
         }
     }
 
@@ -73,11 +70,21 @@ pub fn run(ctx: &Ctx, args: ExportArgs) -> Result<()> {
 
     match args.format {
         ExportFormat::Json => {
-            serde_json::to_writer_pretty(&mut writer, &msgs)?;
-            writeln!(writer)?;
+            let json = serde_json::to_string_pretty(&msgs)?;
+            writeln!(writer, "{}", output::sanitize_json(&json))?;
         }
         ExportFormat::Yaml => {
-            serde_saphyr::to_io_writer(&mut writer, &msgs)?;
+            use std::io::IsTerminal;
+
+            let yaml = serde_saphyr::to_string(&msgs)?;
+            // serde-saphyr escapes control characters but writes bidi
+            // overrides raw, and YAML can escape them only in double quotes:
+            // a terminal gets them shown as escapes, a file or pipe exact.
+            if args.output.is_none() && io::stdout().is_terminal() {
+                write!(writer, "{}", output::sanitize(&yaml))?;
+            } else {
+                write!(writer, "{}", yaml)?;
+            }
         }
         ExportFormat::Text => {
             for m in &msgs {

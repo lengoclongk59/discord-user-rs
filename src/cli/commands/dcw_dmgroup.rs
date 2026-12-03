@@ -81,8 +81,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: DmGroupCmd) -> Result<()> {
         }
 
         DmGroupCmd::Remove { channel, user, yes } => {
-            if !yes && !output::confirm(&format!("Remove {} from group DM {}?", user, channel))? {
-                return Ok(());
+            if !yes {
+                output::confirm(&format!("Remove {} from group DM {}?", user, channel))?;
             }
             api.group_dm_remove_recipient(&channel, &user).await?;
             if ctx.json {

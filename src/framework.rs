@@ -88,7 +88,9 @@ impl CommandFramework {
     /// Register a handler for a command name (without prefix).
     ///
     /// If `case_insensitive` is `true` (the default) when a message is
-    /// dispatched, the name matches in any case.
+    /// dispatched, the name matches in any case. Names that differ only in
+    /// case stay separate commands: the one typed exactly wins, and any other
+    /// spelling gets the first of them in byte order (`Ping` before `ping`).
     pub fn command<F>(&mut self, name: &str, handler: F)
     where
         F: Fn(CommandContext) + Send + Sync + 'static,
@@ -179,13 +181,17 @@ impl CommandFramework {
             channel_id: channel_id.to_string(),
         };
 
-        let handler = if self.case_insensitive {
-            self.commands
+        // An exact match wins. Names that differ only in case are then picked
+        // in a fixed order, not in the map's random one.
+        let handler = match self.commands.get(cmd_raw) {
+            Some(handler) => Some(handler),
+            None if self.case_insensitive => self
+                .commands
                 .iter()
-                .find(|(name, _)| name.to_lowercase() == key)
-                .map(|(_, handler)| handler)
-        } else {
-            self.commands.get(&key)
+                .filter(|(name, _)| name.to_lowercase() == key)
+                .min_by_key(|(name, _)| name.as_str())
+                .map(|(_, handler)| handler),
+            None => None,
         };
         if let Some(handler) = handler {
             // Run before hook — abort if it returns false
@@ -322,5 +328,27 @@ mod tests {
         let fw = fw.case_insensitive(false);
         assert!(fw.dispatch("!Ping", "u1", "c1", Some("g1")));
         assert!(!fw.dispatch("!ping", "u1", "c1", Some("g1")));
+    }
+
+    #[test]
+    fn names_differing_only_in_case_each_get_their_own_command() {
+        // Each framework hashes with its own random keys, so one run covers
+        // many map orders.
+        for _ in 0..16 {
+            let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut fw = CommandFramework::new("!");
+            for name in ["ping", "Ping"] {
+                let hits = Arc::clone(&hits);
+                fw.command(name, move |_| hits.lock().unwrap().push(name));
+            }
+            for typed in ["!ping", "!Ping", "!PING"] {
+                assert!(fw.dispatch(typed, "u1", "c1", Some("g1")));
+            }
+            assert_eq!(
+                *hits.lock().unwrap(),
+                ["ping", "Ping", "Ping"],
+                "an exact name wins; otherwise the same command every time"
+            );
+        }
     }
 }

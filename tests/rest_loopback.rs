@@ -20,7 +20,7 @@ use discord_user::{
     operations::{
         GuildOps, LobbyOps, MessageOps, ScheduledEventOps, SoundboardOps, StatusOps, ThreadOps,
     },
-    proto::{PreloadedUserSettings, StatusSettings},
+    proto::{CustomStatus, PreloadedUserSettings, StatusSettings},
     route::Route,
     BulkUpdateLobbyMembersRequest, ChannelId, CreateAttachment, DiscordContext, DiscordError,
     DiscordUserBuilder, GuildId, MessageId, ScheduledEventId, UserId, UserStatus,
@@ -526,10 +526,12 @@ async fn a_json_request_keeps_the_configured_content_type() {
 
 // ── members-search: an unindexed guild is waited out, never an empty Ok ────
 
-/// The HTTP client alone, enough for the `GuildOps` REST calls.
+/// The HTTP client alone, enough for the `GuildOps` REST calls, and a
+/// gateway if a test gives it one.
 struct HttpContext {
     http: DiscordHttpClient,
     events: EventEmitter,
+    gateway: Option<Gateway>,
 }
 
 impl DiscordContext for HttpContext {
@@ -542,7 +544,7 @@ impl DiscordContext for HttpContext {
     }
 
     fn gateway(&self) -> Option<&Gateway> {
-        None
+        self.gateway.as_ref()
     }
 }
 
@@ -550,6 +552,7 @@ fn http_context(base: &str) -> HttpContext {
     HttpContext {
         http: client(base, ResendPolicy::default()),
         events: EventEmitter::new(),
+        gateway: None,
     }
 }
 
@@ -1349,4 +1352,53 @@ async fn a_custom_status_keeps_the_stored_status_settings() {
     let custom = sent.custom_status.expect("the custom status is sent");
     assert_eq!(custom.text, "Working");
     assert_eq!(custom.expires_at_ms, Some(9_000));
+}
+
+/// The status settings a settings-proto PATCH carries.
+fn patched_status(seen: &Mutex<Vec<Seen>>) -> StatusSettings {
+    let body: Value = serde_json::from_str(&seen.lock().unwrap()[1].body).unwrap();
+    PreloadedUserSettings::from_base64(body["settings"].as_str().unwrap())
+        .unwrap()
+        .status
+        .expect("the PATCH carries the status settings")
+}
+
+#[tokio::test]
+async fn clearing_the_custom_status_keeps_the_stored_status() {
+    let stored = PreloadedUserSettings::with_status(
+        StatusSettings::new("dnd")
+            .with_custom_status(CustomStatus::new("busy"))
+            .with_status_expires_at(2_000)
+            .with_status_created_at(1_000),
+    )
+    .to_base64();
+    let settings = reply_json(json!({ "settings": stored }));
+    let (base, seen) = serve(vec![settings.clone(), settings]).await;
+    http_context(&base).clear_custom_status().await.unwrap();
+    let sent = patched_status(&seen);
+    assert_eq!(sent.status, "dnd", "clearing must not switch dnd to online");
+    assert_eq!(sent.status_expires_at_ms, Some(2_000));
+    assert_eq!(sent.status_created_at_ms, Some(1_000));
+    assert_eq!(sent.custom_status, None);
+}
+
+#[tokio::test]
+async fn a_stopped_gateway_does_not_keep_a_custom_status_from_being_stored() {
+    let stored = PreloadedUserSettings::with_status(StatusSettings::new("online")).to_base64();
+    let settings = reply_json(json!({ "settings": stored }));
+    let (base, seen) = serve(vec![settings.clone(), settings]).await;
+    // Never connected: `update_presence` answers NotInitialized, as it does
+    // once the supervisor has stopped.
+    let (gateway, _rx) = Gateway::new("test-token".to_string(), UserStatus::Online, 1);
+    let context = HttpContext {
+        gateway: Some(gateway),
+        ..http_context(&base)
+    };
+    context
+        .set_custom_status(UserStatus::Idle, Some("away"), None)
+        .await
+        .unwrap();
+    let sent = patched_status(&seen);
+    assert_eq!(sent.status, "idle");
+    assert_eq!(sent.custom_status.map(|c| c.text).as_deref(), Some("away"));
 }

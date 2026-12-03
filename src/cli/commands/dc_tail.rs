@@ -9,18 +9,25 @@
 //! newest stored id, so storing one early would skip what the snapshot had
 //! not fetched yet.
 //!
+//! A new gateway session (a READY after the first, when the old session
+//! could not be resumed) does not replay what was posted while it was down,
+//! so the writer catches up from the newest stored message again before it
+//! stores the live messages queued behind that READY.
+//!
 //! Persistence is funnelled through a single mpsc channel into a dedicated
 //! writer task that owns the SQLite `Db` handle. This replaces an earlier
 //! `Arc<tokio::sync::Mutex<Db>>` that held the lock across awaits and
 //! serialized live events one row at a time behind every snapshot insert.
+//! The first failed write stops the command: storing later messages would
+//! move the `dc sync` cursor past the one that was lost.
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::DateTime;
 use colored::Colorize;
 use tokio::sync::mpsc;
@@ -36,7 +43,12 @@ use crate::ConnectionStage;
 
 enum DbOp {
     Insert(Vec<StoredMessage>),
-    Change { msg_id: String, change: Change },
+    Change {
+        msg_id: String,
+        change: Change,
+    },
+    /// A new gateway session started; fetch what the old one missed.
+    Resync,
 }
 
 /// A live edit or delete of a stored message.
@@ -49,6 +61,8 @@ enum Change {
 }
 
 pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()> {
+    use crate::context::DiscordContext;
+
     let token = config::resolve_token(ctx.token_flag.clone())?;
     let api = Api::new(&token);
 
@@ -68,12 +82,10 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
             ChannelContext::default()
         });
 
-    // Read the resume cursor synchronously, before spawning the writer task,
-    // so there is at most one `Db` handle alive at any moment.
-    let last = {
-        let db = Db::open(&ctx.db_path)?;
-        db.last_msg_id(channel)?
-    };
+    // One `Db` handle for the whole command: it reads the resume cursor,
+    // stores the snapshot, then moves into the writer task.
+    let mut db = Db::open(&ctx.db_path)?;
+    let last = db.last_msg_id(channel)?;
 
     // All persistence flows through this channel into a single writer task,
     // which starts once the snapshot is stored; live events queue until then.
@@ -237,6 +249,18 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
         .await
     };
 
+    // READY — a later one is a new session. Inline, so the resync is queued
+    // ahead of every message of that session.
+    let _g_ready = {
+        let db_tx = db_tx.clone();
+        let first = AtomicBool::new(true);
+        user.events().on_event_inline("READY", move |_| {
+            if !first.swap(false, Ordering::Relaxed) {
+                let _ = db_tx.send(DbOp::Resync);
+            }
+        })
+    };
+
     user.init()
         .await
         .map_err(|e| anyhow!("Gateway connection failed: {}", e))?;
@@ -250,42 +274,27 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
     // An error here returns before the writer starts, so no live event is
     // stored past a gap.
     let (fetched, shown) =
-        store_snapshot(&api, &ctx.db_path, channel, last.as_deref(), limit, &meta).await?;
-    if !shown.is_empty() {
-        let counts = if shown.len() < fetched {
-            format!("{} messages, showing the last {}", fetched, shown.len())
-        } else {
-            format!("{} messages", fetched)
-        };
-        output::dim(&format!("--- {} ({}) ---", snapshot_label, counts));
-        for m in &shown {
-            println!("{}", output::format_message(m));
-        }
-        output::dim("--- live stream ---");
-    }
+        store_snapshot(&api, &mut db, channel, last.as_deref(), limit, &meta).await?;
+    print_caught_up(snapshot_label, fetched, &shown);
 
-    let db_path = ctx.db_path.clone();
-    let writer_handle = tokio::spawn(async move {
-        let mut db = match Db::open(&db_path) {
-            Ok(d) => d,
-            Err(e) => {
-                output::err(&format!("DB writer init failed: {}", e));
-                return;
-            }
-        };
-        let mut held = VecDeque::new();
-        while let Some(op) = db_rx.recv().await {
-            if let Err(e) = apply(&mut db, &mut held, op) {
-                output::err(&format!("persist failed: {}", e));
-            }
-        }
+    let channel_id = channel.to_owned();
+    let mut writer = tokio::spawn(async move {
+        write_ops(&mut db, &mut db_rx, &channel_id, limit, |cursor| {
+            fetch_after(&api, &channel_id, &meta, cursor)
+        })
+        .await
     });
 
     output::dim("Connected. Streaming messages, edits, and deletes...");
 
-    tokio::signal::ctrl_c()
-        .await
-        .map_err(|e| anyhow!("failed to install Ctrl+C handler: {}", e))?;
+    // The writer ends early only when a write fails.
+    let stopped = tokio::select! {
+        signal = tokio::signal::ctrl_c() => {
+            signal.map_err(|e| anyhow!("failed to install Ctrl+C handler: {}", e))?;
+            None
+        }
+        result = &mut writer => Some(result),
+    };
     output::dim("\nDisconnecting...");
     user.disconnect().await;
 
@@ -295,10 +304,73 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
     drop(_g_create);
     drop(_g_update);
     drop(_g_delete);
+    drop(_g_ready);
     drop(db_tx);
-    let _ = writer_handle.await;
+    let result = match stopped {
+        Some(result) => result,
+        None => writer.await,
+    };
+    result
+        .map_err(|e| anyhow!("the archive writer failed: {}", e))?
+        .with_context(|| {
+            format!(
+                "stopped archiving; `dc sync {}` fetches what was not stored",
+                channel
+            )
+        })?;
 
     output::dim("Stopped.");
+    Ok(())
+}
+
+/// Prints a snapshot or catch-up: `fetched` messages, of which `shown`.
+fn print_caught_up(label: &str, fetched: usize, shown: &[StoredMessage]) {
+    if shown.is_empty() {
+        return;
+    }
+    let counts = if shown.len() < fetched {
+        format!("{} messages, showing the last {}", fetched, shown.len())
+    } else {
+        format!("{} messages", fetched)
+    };
+    output::dim(&format!("--- {} ({}) ---", label, counts));
+    for m in shown {
+        println!("{}", output::format_message(m));
+    }
+    output::dim("--- live stream ---");
+}
+
+/// The writer: applies `ops` in order until every sender is gone, and
+/// returns the first failure. On [`DbOp::Resync`] it catches up from the
+/// newest stored message with `fetch` (see [`catch_up`]) before it applies
+/// the ops queued behind it.
+async fn write_ops<Page: Future<Output = Result<FetchedPage>>>(
+    db: &mut Db,
+    ops: &mut mpsc::UnboundedReceiver<DbOp>,
+    channel: &str,
+    limit: u32,
+    mut fetch: impl FnMut(String) -> Page,
+) -> Result<()> {
+    let mut held = VecDeque::new();
+    while let Some(op) = ops.recv().await {
+        if !matches!(op, DbOp::Resync) {
+            apply(db, &mut held, op)?;
+            continue;
+        }
+        // shortcut: with nothing stored for the channel there is no cursor to
+        // resume from, so what an empty channel got during the outage is left
+        // to `dc history`.
+        let Some(last) = db.last_msg_id(channel)? else {
+            continue;
+        };
+        output::warn("the gateway started a new session; fetching what it missed");
+        let (fetched, shown) = catch_up(&last, limit, &mut fetch, |messages| {
+            db.insert_batch(messages).map(|_| ())
+        })
+        .await
+        .context("could not fetch the messages posted while the gateway reconnected")?;
+        print_caught_up("missed while reconnecting", fetched, &shown);
+    }
     Ok(())
 }
 
@@ -364,6 +436,7 @@ fn apply(db: &mut Db, held: &mut VecDeque<(String, Change)>, op: DbOp) -> Result
                 held.push_back((msg_id, change));
             }
         }
+        DbOp::Resync => unreachable!("write_ops runs a resync itself, it needs the network"),
     }
     Ok(())
 }
@@ -408,13 +481,12 @@ const CATCH_UP_CHUNK: u32 = 1000;
 /// With no archive it stores the newest `limit`.
 async fn store_snapshot(
     api: &Api,
-    db_path: &Path,
+    db: &mut Db,
     channel: &str,
     last: Option<&str>,
     limit: u32,
     meta: &ChannelContext,
 ) -> Result<(usize, Vec<StoredMessage>)> {
-    let mut db = Db::open(db_path)?;
     let Some(last) = last else {
         let page = api
             .fetch_messages_page(channel, None, None, limit, meta, |_| Ok(()))
@@ -425,14 +497,22 @@ async fn store_snapshot(
     catch_up(
         last,
         limit,
-        move |cursor| async move {
-            api.fetch_messages_page(channel, Some(&cursor), None, CATCH_UP_CHUNK, meta, |_| {
-                Ok(())
-            })
-            .await
-        },
+        |cursor| fetch_after(api, channel, meta, cursor),
         |messages| db.insert_batch(messages).map(|_| ()),
     )
+    .await
+}
+
+/// One catch-up round: up to [`CATCH_UP_CHUNK`] messages after `cursor`.
+async fn fetch_after(
+    api: &Api,
+    channel: &str,
+    meta: &ChannelContext,
+    cursor: String,
+) -> Result<FetchedPage> {
+    api.fetch_messages_page(channel, Some(&cursor), None, CATCH_UP_CHUNK, meta, |_| {
+        Ok(())
+    })
     .await
 }
 
@@ -615,6 +695,61 @@ mod tests {
         }
         assert_eq!(held.len(), MAX_HELD_CHANGES);
         assert_eq!(held.front().unwrap().0, "1", "the oldest is dropped");
+    }
+
+    /// The ops the listeners queue across a reconnect that could not resume:
+    /// a message of the old session, the new session's READY, and a live
+    /// message of the new session.
+    fn reconnect_ops() -> mpsc::UnboundedReceiver<DbOp> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ops = [
+            DbOp::Insert(vec![message(1)]),
+            DbOp::Resync,
+            DbOp::Insert(vec![message(5)]),
+        ];
+        for op in ops {
+            tx.send(op).expect("the receiver is alive");
+        }
+        rx
+    }
+
+    fn stored_ids(db: &Db) -> Vec<String> {
+        let mut stored = ids(&db.channel_messages("c", None).unwrap());
+        stored.sort_by_key(|id| id.parse::<u64>().unwrap());
+        stored
+    }
+
+    #[tokio::test]
+    async fn a_new_session_fetches_the_outage_before_storing_live_messages() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut cursors = Vec::new();
+        write_ops(&mut db, &mut reconnect_ops(), "c", 20, |cursor| {
+            cursors.push(cursor);
+            async { Ok(page(2..5, false)) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            cursors,
+            ["1"],
+            "the catch-up starts after the last message stored before the outage"
+        );
+        assert_eq!(stored_ids(&db), ["1", "2", "3", "4", "5"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_catch_up_stops_archiving() {
+        let mut db = Db::open_in_memory().unwrap();
+        let result = write_ops(&mut db, &mut reconnect_ops(), "c", 20, |_| async {
+            Err(anyhow!("network down"))
+        })
+        .await;
+        assert!(result.is_err(), "the failure ends the writer");
+        assert_eq!(
+            stored_ids(&db),
+            ["1"],
+            "storing the live message would move the sync cursor past the outage"
+        );
     }
 
     #[tokio::test]

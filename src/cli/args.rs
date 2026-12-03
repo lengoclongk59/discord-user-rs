@@ -506,6 +506,9 @@ pub struct ExportArgs {
     /// Only messages from the last N hours
     #[arg(long)]
     pub hours: Option<i64>,
+    /// Overwrite an existing output file without asking
+    #[arg(short = 'y', long)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug)]

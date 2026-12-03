@@ -303,13 +303,11 @@ pub async fn dispatch(ctx: &Ctx, cmd: AutomodCmd) -> Result<()> {
             rule_id,
             yes,
         } => {
-            if !yes
-                && !output::confirm(&format!(
+            if !yes {
+                output::confirm(&format!(
                     "Delete auto-mod rule {} in guild {}?",
                     rule_id, guild
-                ))?
-            {
-                return Ok(());
+                ))?;
             }
             api.automod_delete(&guild, &rule_id).await?;
             if ctx.json {

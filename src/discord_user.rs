@@ -186,10 +186,8 @@ impl DiscordUser {
     pub async fn init(&mut self) -> Result<()> {
         use crate::operations::RelationshipOps;
 
-        let token = self.http.token();
-        let is_bot = crate::gateway::is_bot_token(&token);
         let (mut gateway, event_receiver) = Gateway::new_with_capabilities(
-            token,
+            self.http.token(),
             self.custom_status,
             self.event_buffer_size,
             self.capabilities,
@@ -197,13 +195,10 @@ impl DiscordUser {
         if let Some(intents) = self.intents {
             gateway = gateway.with_intents(intents);
         }
-        if !is_bot {
-            // Fetched through the REST client, so a configured proxy carries
-            // it too; the gateway would fetch it directly.
-            let http = Some(self.http.reqwest_client());
-            let build_number = crate::gateway::client_build_number(http).await;
-            gateway = gateway.with_client_build_number(build_number);
-        }
+        // The build number is fetched through the REST client, so a
+        // configured proxy carries it too, and each connect attempt retries a
+        // failed fetch.
+        gateway = gateway.with_build_number_http(self.http.reqwest_client().clone());
 
         gateway
             .connect_with_auto_reconnect(self.max_reconnect_attempts)

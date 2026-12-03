@@ -235,8 +235,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: MemberCmd) -> Result<()> {
             yes,
             reason,
         } => {
-            if !yes && !output::confirm(&format!("Kick user {} from guild {}?", user, guild))? {
-                return Ok(());
+            if !yes {
+                output::confirm(&format!("Kick user {} from guild {}?", user, guild))?;
             }
 
             let token = config::resolve_token(ctx.token_flag.clone())?;
@@ -282,13 +282,11 @@ pub async fn dispatch(ctx: &Ctx, cmd: MemberCmd) -> Result<()> {
             yes,
         } => {
             let roles = parse_id_list(include_roles.as_deref());
-            if !yes
-                && !output::confirm(&format!(
+            if !yes {
+                output::confirm(&format!(
                     "Prune members inactive {}+ days from guild {}?",
                     days, guild
-                ))?
-            {
-                return Ok(());
+                ))?;
             }
             let token = config::resolve_token(ctx.token_flag.clone())?;
             let api = WriteApi::new(&token);

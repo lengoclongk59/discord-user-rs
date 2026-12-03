@@ -83,10 +83,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: EmojiCmd) -> Result<()> {
             emoji_id,
             yes,
         } => {
-            if !yes
-                && !output::confirm(&format!("Delete emoji {} from guild {}?", emoji_id, guild))?
-            {
-                return Ok(());
+            if !yes {
+                output::confirm(&format!("Delete emoji {} from guild {}?", emoji_id, guild))?;
             }
             api.emoji_delete(&guild, &emoji_id).await?;
             if ctx.json {

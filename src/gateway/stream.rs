@@ -101,6 +101,9 @@ pub(crate) struct EventSink {
     /// The latest status event that did not fit. An unchanged status is not
     /// reported again, so it is resent after the next `Lagged`.
     dropped_status: Option<GatewayEvent>,
+    /// A dropped status whose `Lagged` went out without it. It goes before
+    /// anything else, or every later `Lagged` would take its place.
+    owed_status: Option<GatewayEvent>,
     last_status: Option<GatewayStatus>,
 }
 
@@ -127,6 +130,7 @@ impl EventSink {
                 tx,
                 dropped: 0,
                 dropped_status: None,
+                owed_status: None,
                 last_status: None,
             },
             GatewayEvents { rx },
@@ -141,7 +145,14 @@ impl EventSink {
                 let _ = tx.send(event);
             }
             Sender::Bounded(tx) => {
-                if self.dropped > 0 {
+                if let Some(status) = self.owed_status.take() {
+                    match tx.try_send(status) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(status)) => self.owed_status = Some(status),
+                        Err(TrySendError::Closed(_)) => return,
+                    }
+                }
+                if self.dropped > 0 && self.owed_status.is_none() {
                     match tx.try_send(GatewayEvent::Lagged {
                         dropped: self.dropped,
                     }) {
@@ -149,7 +160,7 @@ impl EventSink {
                             self.dropped = 0;
                             if let Some(status) = self.dropped_status.take() {
                                 if let Err(TrySendError::Full(status)) = tx.try_send(status) {
-                                    self.dropped_status = Some(status);
+                                    self.owed_status = Some(status);
                                 }
                             }
                         }
@@ -158,7 +169,7 @@ impl EventSink {
                     }
                 }
                 // Nothing overtakes a lag report or the status it owes.
-                let event = if self.dropped > 0 || self.dropped_status.is_some() {
+                let event = if self.dropped > 0 || self.owed_status.is_some() {
                     event
                 } else {
                     match tx.try_send(event) {
@@ -323,6 +334,34 @@ mod tests {
         assert_eq!(
             drain(&mut events),
             [GatewayEvent::Lagged { dropped: 1 }, frame(2)]
+        );
+    }
+
+    #[test]
+    fn a_status_that_missed_its_lag_report_goes_out_next() {
+        let live = GatewayEvent::Status {
+            status: GatewayStatus::Live,
+            detail: None,
+        };
+        let (mut sink, mut events) = EventSink::channel(FrameBuffer::Bounded(1));
+        sink.emit(frame(0));
+        sink.emit(live.clone());
+        let mut got = Vec::new();
+        // The consumer drains the channel before every frame.
+        for n in 1..4 {
+            got.extend(drain(&mut events));
+            sink.emit(frame(n));
+        }
+        got.extend(drain(&mut events));
+        assert_eq!(
+            got,
+            [
+                frame(0),
+                GatewayEvent::Lagged { dropped: 1 },
+                live,
+                GatewayEvent::Lagged { dropped: 2 }
+            ],
+            "each new Lagged used to take the only slot, so Live never arrived"
         );
     }
 

@@ -151,6 +151,13 @@ impl<T> Timed<T> {
     }
 }
 
+/// A cached role and its guild. A role does not name its guild, and the
+/// guild entry may have expired, so a guild's roles are found by this id.
+struct GuildRole {
+    guild_id: String,
+    role: Role,
+}
+
 /// Shared, thread-safe in-memory cache.
 ///
 /// Clone is cheap — all fields are `Arc`-backed.
@@ -176,10 +183,10 @@ pub struct Cache {
     /// Populated on READY and GUILD_CREATE (from guild channels),
     /// CHANNEL_CREATE/UPDATE/DELETE.
     channels: Arc<DashMap<String, Channel>>,
-    /// Role objects keyed by role ID string.
+    /// Role objects, with their guild, keyed by role ID string.
     /// Populated on READY and GUILD_CREATE (from guild roles),
     /// GUILD_ROLE_CREATE/UPDATE/DELETE.
-    roles: Arc<DashMap<String, Role>>,
+    roles: Arc<DashMap<String, GuildRole>>,
 }
 
 impl Default for Cache {
@@ -310,12 +317,12 @@ impl Cache {
 
     /// Look up a role by its ID string.
     pub fn role(&self, role_id: &str) -> Option<Role> {
-        self.roles.get(role_id).map(|r| r.clone())
+        self.roles.get(role_id).map(|r| r.role.clone())
     }
 
     /// Return all cached roles.
     pub fn roles(&self) -> Vec<Role> {
-        self.roles.iter().map(|r| r.value().clone()).collect()
+        self.roles.iter().map(|r| r.role.clone()).collect()
     }
 
     /// Number of roles currently in the cache.
@@ -344,11 +351,9 @@ impl Cache {
                 .front()
                 .is_none_or(|m| m.guild_id.as_deref() != Some(guild_id))
         });
-        let (_, guild) = self.guilds.remove(guild_id)?;
-        for role in &guild.value.roles {
-            self.roles.remove(&role.id);
-        }
-        Some(guild.value)
+        // By guild id: a guild the TTL evicted is gone, its roles are not.
+        self.roles.retain(|_, r| r.guild_id != guild_id);
+        self.guilds.remove(guild_id).map(|(_, guild)| guild.value)
     }
 
     /// Insert or replace a user in the cache.  No-op if `cache_users` is false.
@@ -390,17 +395,19 @@ impl Cache {
         self.channels.remove(channel_id).map(|(_, c)| c)
     }
 
-    /// Insert or replace a role in the cache.  No-op if `cache_guilds` is
-    /// false.
-    pub(crate) fn upsert_role(&self, role: Role) {
+    /// Insert or replace a role of `guild_id` in the cache.  No-op if
+    /// `cache_guilds` is false.
+    pub(crate) fn upsert_role(&self, guild_id: &str, role: Role) {
         if self.settings.cache_guilds {
-            self.roles.insert(role.id.clone(), role);
+            let guild_id = guild_id.to_string();
+            self.roles
+                .insert(role.id.clone(), GuildRole { guild_id, role });
         }
     }
 
     /// Remove a role from the cache. Returns the removed role if present.
     pub(crate) fn remove_role(&self, role_id: &str) -> Option<Role> {
-        self.roles.remove(role_id).map(|(_, r)| r)
+        self.roles.remove(role_id).map(|(_, r)| r.role)
     }
 
     // ── Gateway event updates (payloads already normalized) ─────────────────
@@ -415,12 +422,10 @@ impl Cache {
     pub(crate) fn update_from_ready(&self, ready: &Value) {
         if let Some(guilds) = ready["guilds"].as_array() {
             let listed: HashSet<&str> = guilds.iter().filter_map(|g| g["id"].as_str()).collect();
-            let gone: Vec<String> = self
-                .guilds
-                .iter()
-                .map(|g| g.key().clone())
-                .filter(|id| !listed.contains(id.as_str()))
-                .collect();
+            let mut gone: HashSet<String> = self.guilds.iter().map(|g| g.key().clone()).collect();
+            // A guild the TTL evicted still has its roles cached.
+            gone.extend(self.roles.iter().map(|r| r.guild_id.clone()));
+            gone.retain(|id| !listed.contains(id.as_str()));
             for id in gone {
                 self.remove_guild(&id);
             }
@@ -472,10 +477,9 @@ impl Cache {
                 self.store_guild(Value::Object(fields), payload);
             }
             _ => {
-                if let Ok(roles) = serde_json::from_value::<Vec<Role>>(payload["roles"].clone()) {
-                    for role in roles {
-                        self.upsert_role(role);
-                    }
+                let roles = serde_json::from_value::<Vec<Role>>(payload["roles"].clone());
+                if let (Some(id), Ok(roles)) = (payload["id"].as_str(), roles) {
+                    self.replace_guild_roles(id, &roles);
                 }
             }
         }
@@ -508,14 +512,18 @@ impl Cache {
     /// Cache a role from GUILD_ROLE_CREATE or GUILD_ROLE_UPDATE, also in its
     /// cached guild's `roles` list.
     pub(crate) fn update_guild_role(&self, guild_id: Option<&str>, role: Role) {
-        if let Some(mut guild) = guild_id.and_then(|id| self.guilds.get_mut(id)) {
+        // Without its guild, nothing would ever remove it.
+        let Some(guild_id) = guild_id else {
+            return;
+        };
+        if let Some(mut guild) = self.guilds.get_mut(guild_id) {
             let roles = &mut guild.value.roles;
             match roles.iter_mut().find(|r| r.id == role.id) {
                 Some(slot) => *slot = role.clone(),
                 None => roles.push(role.clone()),
             }
         }
-        self.upsert_role(role);
+        self.upsert_role(guild_id, role);
     }
 
     /// Remove a role on GUILD_ROLE_DELETE, also from its cached guild's
@@ -549,26 +557,20 @@ impl Cache {
             }
         }
         if payload.get("roles").is_some() {
-            let stale: Vec<String> = self
-                .guilds
-                .get(&guild.id)
-                .map(|old| {
-                    old.value
-                        .roles
-                        .iter()
-                        .filter(|role| guild.roles.iter().all(|new| new.id != role.id))
-                        .map(|role| role.id.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            for role_id in stale {
-                self.roles.remove(&role_id);
-            }
-            for role in &guild.roles {
-                self.upsert_role(role.clone());
-            }
+            self.replace_guild_roles(&guild.id, &guild.roles);
         }
         self.upsert_guild(guild);
+    }
+
+    /// Cache `roles` as the whole role list of `guild_id`, dropping its
+    /// cached roles that `roles` lacks.
+    fn replace_guild_roles(&self, guild_id: &str, roles: &[Role]) {
+        let listed: HashSet<&str> = roles.iter().map(|r| r.id.as_str()).collect();
+        self.roles
+            .retain(|id, r| r.guild_id != guild_id || listed.contains(id.as_str()));
+        for role in roles {
+            self.upsert_role(guild_id, role.clone());
+        }
     }
 
     /// Remove the cached channels of `guild_id` for which `keep` is false,
@@ -1027,6 +1029,40 @@ mod tests {
             cache.channel("c-g2").is_some(),
             "other guilds are untouched"
         );
+    }
+
+    #[test]
+    fn an_expired_guild_still_takes_its_roles_with_it() {
+        let ttl = Duration::from_millis(5);
+        let cache = Cache::with_settings(CacheSettings {
+            time_to_live: Some(ttl),
+            ..CacheSettings::default()
+        });
+        let expire = |id: &str| {
+            std::thread::sleep(ttl * 2);
+            assert!(cache.guild(id).is_none(), "{id} outlived its TTL");
+        };
+        let with_mod = serde_json::json!({
+            "id": "g1",
+            "roles": [{ "id": "g1", "name": "@everyone" }, { "id": "r1", "name": "mod" }]
+        });
+
+        cache.upsert_gateway_guild(&with_mod);
+        expire("g1");
+        // A new session after r1 was deleted while it was down.
+        cache.upsert_gateway_guild(&gateway_guild("g1"));
+        assert!(cache.role("r1").is_none(), "r1 was deleted");
+
+        expire("g1");
+        cache.update_guild(&with_mod);
+        assert!(cache.role("r1").is_some(), "GUILD_UPDATE caches its roles");
+        cache.delete_gateway_guild(&serde_json::json!({ "id": "g1" }));
+        assert_eq!(cache.role_count(), 0, "leaving g1 drops its roles");
+
+        cache.upsert_gateway_guild(&gateway_guild("g2"));
+        expire("g2");
+        cache.update_from_ready(&serde_json::json!({ "guilds": [] }));
+        assert_eq!(cache.role_count(), 0, "a READY without g2 drops its roles");
     }
 
     #[test]

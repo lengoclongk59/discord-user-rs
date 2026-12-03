@@ -23,7 +23,8 @@ pub enum AccountCmd {
         /// signed-in client (an open Gateway session) for this change.
         #[arg(long)]
         username: Option<String>,
-        /// Read your current password from the first line of stdin.
+        /// Read your current password from the first line of stdin, which
+        /// must be a pipe or a file: a terminal would echo it.
         #[arg(long = "password-stdin")]
         password_stdin: bool,
         /// New global display name (the non-unique name shown in chat).
@@ -229,8 +230,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: AccountCmd) -> Result<()> {
             conn_id,
             yes,
         } => {
-            if !yes && !output::confirm(&format!("Remove connection {}/{}?", conn_type, conn_id))? {
-                return Ok(());
+            if !yes {
+                output::confirm(&format!("Remove connection {}/{}?", conn_type, conn_id))?;
             }
             let token = config::resolve_token(ctx.token_flag.clone())?;
             let api = WriteApi::new(&token);
@@ -279,6 +280,14 @@ pub async fn dispatch(ctx: &Ctx, cmd: AccountCmd) -> Result<()> {
 
 /// The first line of stdin, without its line ending.
 fn read_password() -> Result<String> {
+    use std::io::IsTerminal;
+
+    if io::stdin().is_terminal() {
+        bail!(
+            "--password-stdin reads a pipe or a file, not the terminal, \
+             where the password would show as it is typed"
+        );
+    }
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
     let password = line.trim_end_matches(['\r', '\n']);

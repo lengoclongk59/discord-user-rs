@@ -157,8 +157,8 @@ pub async fn dispatch(ctx: &Ctx, cmd: RoleCmd) -> Result<()> {
         }
 
         RoleCmd::Delete { guild, role, yes } => {
-            if !yes && !output::confirm(&format!("Delete role {} in guild {}?", role, guild))? {
-                return Ok(());
+            if !yes {
+                output::confirm(&format!("Delete role {} in guild {}?", role, guild))?;
             }
             api.role_delete(&guild, &role).await?;
             if ctx.json {

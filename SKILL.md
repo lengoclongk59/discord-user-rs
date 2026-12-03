@@ -75,10 +75,10 @@ ID arguments are raw snowflakes for write commands. Read commands that take `<gu
 |---|---|
 | `dc guilds` | List joined guilds |
 | `dc channels <guild>` | List text channels |
-| `dc sync <channel> [-n N=5000]` | Incremental sync — only new messages since last |
-| `dc sync-all [-n N=200]` | Discover every guild+text channel and sync each |
+| `dc sync <channel> [-n N=5000]` | Incremental sync — only new messages since last. A first sync of a channel walks backward from the newest message; when it stops early (error or `-n`), `dc history` continues it |
+| `dc sync-all [-n N=200]` | Discover every guild+text channel and sync each; lists the first-time targets that `dc history <id>` should continue |
 | `dc history <channel> [-n N=1000]` | Backfill older messages |
-| `dc tail <channel> [-n N=20] [--once]` | Live-stream via Gateway WebSocket (`--once` = snapshot then exit). With an archive for the channel it first stores everything since the last sync and prints the last N |
+| `dc tail <channel> [-n N=20] [--once]` | Live-stream via Gateway WebSocket (`--once` = snapshot then exit). With an archive for the channel it first stores everything since the last sync and prints the last N. After a reconnect that cannot resume the session it fetches what was posted in between the same way. The first failed archive write stops it (run `dc sync` to fill in) |
 | `dc search <guild> [keyword] [-c CHAN] [--author ID] [--mentions ID] [--has link\|embed\|file\|image\|video\|sound] [--pinned] [--before ID] [--after ID] [-n N=25]` | Remote search via Discord's API; keyword optional when another filter is given |
 | `dc members <guild> [-n N=50]` | List members |
 | `dc info <guild>` | Guild details |
@@ -91,7 +91,7 @@ ID arguments are raw snowflakes for write commands. Read commands that take `<gu
 | `dc profile [USER_ID]` | Profile (self if omitted) |
 | `dc audit <guild> [-n N=50] [--user ID] [--action-type N] [--before ID] [--after ID]` | Audit log (`-n` is `u8`, max 255); filter by moderator, action type, and ID cursors |
 | `dc events <guild>` | Scheduled events |
-| `dc download <channel> [-o DIR=downloads] [--hours N]` | Save attachments from stored messages |
+| `dc download <channel> [-o DIR=downloads] [--hours N]` | Save attachments from stored messages as `<attachment id>_<name>` (an existing file is skipped as already downloaded); asks Discord for fresh signed URLs first, since stored CDN URLs expire |
 | `dc snapshot <guild> [-o FILE]` | Dump full guild as JSON (stdout if no `-o`) |
 | `dc dms` | List your open DM and group-DM channels (`GET /users/@me/channels`) |
 
@@ -101,7 +101,7 @@ These mutate Discord state. For **user** tokens, `dc send`/`dc dm` auto-include 
 
 | Command | What it does |
 |---|---|
-| `dc send <channel> <content> [--reply MSG] [--file PATH …] [--sticker ID …] [--tts] [--silent] [--suppress-embeds] [--no-mentions] [--nonce N]` | Send a message; `--reply` makes it a reply; `--file` attaches files (repeatable, multipart); `--sticker` attaches stickers (repeatable, max 3); `--tts` text-to-speech; `--silent` no notification (flag 1<<12); `--suppress-embeds` hide unfurls (flag 1<<2); `--no-mentions` ping no one; `--nonce` idempotency key |
+| `dc send <channel> <content> [--reply MSG] [--file PATH …] [--sticker ID …] [--tts] [--silent] [--suppress-embeds] [--no-mentions] [--nonce N]` | Send a message; `--reply` makes it a reply; `--file` attaches files (repeatable, multipart, at most 500 MiB each; the account's plan may allow less); `--sticker` attaches stickers (repeatable, max 3); `--tts` text-to-speech; `--silent` no notification (flag 1<<12); `--suppress-embeds` hide unfurls (flag 1<<2); `--no-mentions` ping no one; `--nonce` idempotency key (at most 25 characters; sent with `enforce_nonce`, so a retry returns the existing message) |
 | `dc edit <channel> <message> <content>` | Edit a message you authored |
 | `dc delete <channel> <message> [-y]` | Delete a message |
 | `dc react <channel> <message> <emoji> [--burst]` | Add a reaction (unicode `👍` or custom `name:id`); `--burst` = super/burst reaction |
@@ -114,7 +114,7 @@ These mutate Discord state. For **user** tokens, `dc send`/`dc dm` auto-include 
 
 ### `dc` — write / client (nested groups)
 
-Run `discord dc <group> --help` for each. All take raw snowflake IDs (validated locally before any request). Destructive actions prompt for confirmation unless `-y/--yes` is given; moderation actions accept `--reason` (recorded in the audit log).
+Run `discord dc <group> --help` for each. All take raw snowflake IDs (validated locally before any request). Destructive actions prompt for confirmation unless `-y/--yes` is given (a declined prompt exits with status 3); moderation actions accept `--reason` (recorded in the audit log).
 
 | Group | Subcommands |
 |---|---|
@@ -125,7 +125,7 @@ Run `discord dc <group> --help` for each. All take raw snowflake IDs (validated 
 | `dc ban` | `add <guild> <user> [--delete-seconds N] [--reason] [-y]`, `remove <guild> <user> [--reason] [-y]`, `list <guild>`, `get <guild> <user>`, `bulk <guild> <id,id,…> [--delete-seconds N] [--reason] [-y]` (≤200 users) |
 | `dc role` | `create <guild> [--name/--color/--hoist/--mentionable/--permissions]`, `edit <guild> <role> [...]`, `delete <guild> <role> [-y]`, `list <guild>` |
 | `dc invite` | `create <chan> [--max-age/--max-uses/--temporary/--unique]`, `delete <code> [-y]`, `list-channel <chan>`, `list-guild <guild>`, `get <code>` |
-| `dc friend` | `add <user>`, `request <username>`, `accept <user>` (refused without a pending request), `remove <user> [-y]`, `block <user> [-y]`, `unblock <user>` (refused unless the user is blocked), `nickname <user> <nick>` (PATCH relationship; `""` clears) |
+| `dc friend` | `add <user>`, `request <username>`, `accept <user>` (refused without a pending request), `remove <user> [-y]` (refused for a blocked user), `block <user> [-y]`, `unblock <user>` (refused unless the user is blocked), `nickname <user> <nick>` (PATCH relationship; `""` clears) |
 | `dc emoji` | `create <guild> <name> <image_path>`, `rename <guild> <emoji_id> <name>`, `delete <guild> <emoji_id> [-y]` |
 | `dc sticker` | `create <guild> <name> <tags> <file_path> [--description]`, `edit <guild> <sticker_id> [...]`, `delete <guild> <sticker_id> [-y]` |
 | `dc message` | `bulk-delete <chan> <id,id,…> [-y]` (2–100), `crosspost <chan> <msg>`, `forward <src_chan> <msg> <dest_chan> [--content TEXT]` (message_reference type 1), `clear-reactions <chan> <msg> [-y]`, `clear-emoji <chan> <msg> <emoji> [-y]`, `remove-user-reaction <chan> <msg> <user> <emoji>`, `reactors <chan> <msg> <emoji> [-n N]` |
@@ -135,7 +135,7 @@ Run `discord dc <group> --help` for each. All take raw snowflake IDs (validated 
 | `dc compose` | `embed <chan> [--content/--title/--description/--color/--url/--footer/--footer-icon/--author/--author-url/--author-icon/--image/--thumbnail/--timestamp] [--field "name\|value\|inline" …] [--file PATH …]`, `tts <chan> <content>`, `poll <chan> <question> <ans,ans,…> [--duration H] [--multiselect]`, `mark-read <chan> <msg>` |
 | `dc dm-group` | `create <user,user,…>` (2+ recipients), `add <chan> <user>`, `remove <chan> <user> [-y]`, `set-name <chan> <name>` |
 | `dc presence` | `set <online\|idle\|dnd\|invisible> [--activity TEXT] [--type playing\|streaming\|listening\|watching\|competing\|custom] [--url URL] [--emoji 🎮\|name:id]` — connects the Gateway and **holds the connection open until Ctrl+C** (presence reverts on disconnect); `--emoji` applies to `--type custom` (live only, not persisted) |
-| `dc account` | `edit [--username --password-stdin/--global-name/--bio/--pronouns/--accent-color/--avatar PATH/--banner PATH]` — edits your own profile (PATCH `/users/@me` + `/users/@me/profile`; at least one field required); `connections` (list linked accounts), `connection-edit <type> <id> [--visible BOOL] [--show-activity BOOL]`, `connection-remove <type> <id> [-y]`, `note-get <user>`, `note-set <user> <note>` (`""` clears) |
+| `dc account` | `edit [--username --password-stdin (password piped or redirected, never typed at the terminal)/--global-name/--bio/--pronouns/--accent-color/--avatar PATH/--banner PATH]` — edits your own profile (PATCH `/users/@me` + `/users/@me/profile`; at least one field required); `connections` (list linked accounts), `connection-edit <type> <id> [--visible BOOL] [--show-activity BOOL]`, `connection-remove <type> <id> [-y]`, `note-get <user>`, `note-set <user> <note>` (`""` clears) |
 | `dc notify` | `guild <guild> [--muted BOOL] [--level all\|mentions\|nothing] [--suppress-everyone BOOL] [--suppress-roles BOOL]`, `channel <guild\|@me> <chan> [--muted BOOL] [--level …]`, `read-channel <chan> <msg>` (mark read up to message), `read-guild <guild>` (mark whole guild read) |
 | `dc automod` | `list <guild>`, `get <guild> <rule>`, `create <guild> <name> --event-type N --trigger-type N [--keyword w,w] [--preset N,N] [--mention-limit N] [--enabled true\|false] [--exempt-roles ids] [--exempt-channels ids]`, `edit <guild> <rule> [...]`, `delete <guild> <rule> [-y]` (trigger: 1=KEYWORD 3=SPAM 4=KEYWORD_PRESET 5=MENTION_SPAM; event: 1=MESSAGE_SEND; default action BLOCK_MESSAGE) |
 | `dc soundboard` | `list-default`, `list <guild>`, `get <guild> <sound>`, `create <guild> <name> <file> [--volume 0.0-1.0] [--emoji-id ID] [--emoji-name 😀]` (mp3/ogg ≤512 KB), `edit <guild> <sound> [...]`, `delete <guild> <sound> [-y]`, `send <channel> <sound> [--source-guild ID]` (plays into a voice channel you're connected to) |
@@ -146,7 +146,7 @@ Run `discord dc <group> --help` for each. All take raw snowflake IDs (validated 
 
 | Command | What it does |
 |---|---|
-| `auth [--save]` | Auto-discover token from local Discord install (DPAPI on Windows). `--save` writes `./.env` |
+| `auth [--save]` | Auto-discover the token of the local Discord desktop app (Windows: DPAPI + AES-GCM; Linux: an unencrypted token in Local Storage, stable/PTB/Canary, Flatpak, Snap; a keyring-encrypted one is reported, not read; not macOS). `--save` writes `./.env` |
 | `status` | Verify the configured token via `GET /users/@me` |
 | `whoami` | Show the authenticated user profile |
 | `search <keyword> [-c CHAN] [-n N=50]` | Case-insensitive substring search over stored messages |
@@ -155,7 +155,7 @@ Run `discord dc <group> --help` for each. All take raw snowflake IDs (validated 
 | `top [-c CHAN] [--hours N] [-n N=20]` | Most active senders |
 | `stats` | Per-channel message counts |
 | `timeline [-c CHAN] [--hours N] [--by day\|hour]` | Activity over time |
-| `export <channel> [-f text\|json\|yaml] [-o FILE] [--hours N]` | Export messages |
+| `export <channel> [-f text\|json\|yaml] [-o FILE] [--hours N] [-y]` | Export messages; asks before overwriting an existing `-o` file unless `-y` |
 | `purge <channel> [-y]` | Delete stored messages for a channel (local only) |
 
 ## Typical workflows
@@ -211,17 +211,17 @@ discord dc notify read-guild 111       # mark a whole guild read
 ## Gotchas
 
 - **Self-botting violates Discord ToS.** Account bans are a real risk; throttle write activity.
-- **Confirmation prompts:** destructive commands (`delete`, `kick`, `ban`, channel/role/emoji/sticker/event/webhook `delete`, `guild leave`, `message bulk-delete`/`clear-reactions`/`clear-emoji`, `automod delete`, `soundboard delete`, `stage stop`, `command delete`, `guild integration-delete`/`template-delete`) prompt for `yes` on stdin unless `-y/--yes` is passed.
+- **Confirmation prompts:** destructive commands (`delete`, `kick`, `ban`, channel/role/emoji/sticker/event/webhook `delete`, `guild leave`, `message bulk-delete`/`clear-reactions`/`clear-emoji`, `automod delete`, `soundboard delete`, `stage stop`, `command delete`, `guild integration-delete`/`template-delete`, `friend remove`/`block`, `invite delete`, `perms clear`, `dm-group remove`, `account connection-remove`, `purge`, and `export` over an existing file) prompt for `yes` on stdin unless `-y/--yes` is passed. Any other answer aborts with exit status 3 (1 is an error, 2 a usage error), so a script can tell a declined prompt from success.
 - **`dc presence set` holds the Gateway connection open** until Ctrl+C — Discord only honors a gateway presence update while the originating socket stays connected, so a one-shot send would revert immediately. Leave it running to keep the status live.
 - **`dc command run` is intentionally unsupported:** invoking a slash command as a user needs the undocumented `/interactions` flow (live `session_id` + nonce) and isn't reachable over REST. The subcommand prints an explanation and exits; use `dc command list`/`create` (which work for bot/application tokens). Voice messages and soundboard `send` upload/trigger over REST but **do not stream real-time audio** — the CLI has no UDP/Opus voice media transport.
 - **Local validation:** snowflake IDs, `bulk-delete` count (2–100), `reactors --limit` (≤100), and `thread --auto-archive` (60/1440/4320/10080) are checked locally and fail fast before any request.
 - **Audit-log `--reason`** is supported on `ban add/remove`, `member kick/timeout/untimeout`, and `channel delete`.
 - **`mobile_network_type`** fingerprint is auto-added on message sends for user tokens and omitted for `Bot `/`Bearer ` tokens (Discord 403 code 40333 otherwise).
-- **Hardcoded gateway client build number** in the IDENTIFY handshake — must be refreshed periodically when Discord pushes new client versions (symptom: gateway closes immediately / rejects identify). Gateway host is hardcoded to `wss://gateway-us-east1-c.discord.gg`.
+- **Gateway client build number:** each `connect()` fetches the current one from discord.com (5 s timeout, through the configured proxy) and keeps it once fetched; only when that fails does IDENTIFY use the compiled-in fallback, which goes stale as Discord ships new clients (symptom: gateway closes right after IDENTIFY). Gateway host is hardcoded to `wss://gateway-us-east1-c.discord.gg`.
 - **`.env` is read from CWD only**, not walked up (by design).
 - **The archive is per-user, not CWD-relative:** `--db` → `$DISCORD_DB` → `~/.discord/discord.db` (`%USERPROFILE%\.discord\discord.db` on Windows), with the parent directory created on first open. A leading `~` is expanded in either override (`~user` is left literal, since resolving it needs a passwd lookup). A directory or archive the CLI creates itself is chmod'd `0700`/`0600` — it holds message bodies — while a pre-existing one is left untouched. Only when no home directory can be resolved does it fall back to `./discord.db`. Archives written by ≤ 0.6.1, which defaulted to `./discord.db`, are not picked up automatically — the CLI prints a warning whenever a stranded `./discord.db` is present; move the file or point `$DISCORD_DB` at it.
 - **`DISCORD_DB` works only as a real environment variable, not from `.env`.** The archive path is resolved in `Ctx::from_cli` before any command runs, whereas `.env` is loaded lazily by `resolve_token`, so a `DISCORD_DB=` line in `.env` is read too late and is silently ignored — unlike `DISCORD_TOKEN=`, which works there. Export it in the shell or pass `--db`.
-- **Rate limiting:** the HTTP client parses `X-RateLimit-*` and retries up to 5× with backoff; per-route buckets normalize all-digit path segments to `{id}`. Sustained 429s mean you're going too fast (Cloudflare 1015 IP-ban risk).
+- **Rate limiting:** the HTTP client tracks `X-RateLimit-*` per route bucket (all-digit path segments normalized to `{id}`) and waits out a 429 or an exhausted bucket up to 30 s; a longer wait comes back as a rate-limit error instead of sleeping. A POST/PATCH whose outcome is unknown (5xx, dropped connection) is never re-sent. Sustained 429s mean you're going too fast (Cloudflare 1015 IP-ban risk).
 
 ## Source map (extending the CLI)
 
@@ -237,7 +237,7 @@ discord dc notify read-guild 111       # mark a whole guild read
 | Multipart upload helpers (files / stickers / voice / soundboard / images) | `post_raw_multipart`, `post_message_with_files`, `send_message_with_files`, `send_voice_message`, `build_file_part`, `guess_mime` in `src/cli/api.rs` |
 | Generic endpoint escape hatch | `Route::Custom` in `src/route.rs` |
 | Token resolution, default archive path, `.env` upsert | `src/cli/config.rs` |
-| Token auto-discovery (per-platform) | `src/cli/auth/{windows,macos,linux}.rs` |
+| Token auto-discovery (per-platform) | `src/cli/auth/{windows,macos,linux}.rs`, LevelDB copy reader shared by Windows and Linux in `src/cli/auth/local_storage.rs` |
 | SQLite schema + queries | `src/cli/db.rs` |
 | Output (tables, JSON, colors, `confirm()`) | `src/cli/output.rs` |
 | Binary entrypoint (worker thread) | `src/bin/discord.rs` |
