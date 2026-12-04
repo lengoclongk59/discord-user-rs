@@ -463,8 +463,8 @@ impl GatewayCore {
                 if let Some(d) = &d {
                     if let Some(sid) = d["session_id"].as_str() {
                         // A session id lets its holder resume this gateway, so
-                        // it stays out of info-level logs.
-                        debug!("Captured session_id: {}", sid);
+                        // it stays out of every log.
+                        debug!("Captured a session id");
                         self.session_id = Some(sid.to_string());
                     }
                     self.resume_url = d["resume_gateway_url"]

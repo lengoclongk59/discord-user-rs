@@ -1005,6 +1005,11 @@ async fn each_end_of_a_connection_is_reported_with_its_kind() {
         next_disconnect(&mut events).await,
         (DisconnectKind::CloseFrame, Some(4000), "test".to_string())
     );
+    assert_eq!(
+        next_status(&mut events).await,
+        (GatewayStatus::Connecting, Some("Resume".to_string())),
+        "the close policy's verdict on 4000"
+    );
     let mut conn = server.accept().await;
     conn.send(json!({ "op": 7, "d": null })).await;
     assert_eq!(
@@ -1446,7 +1451,7 @@ async fn a_session_snapshot_resumes_in_another_gateway() {
 }
 
 #[tokio::test]
-async fn subscriptions_are_kept_sent_on_each_ready_and_a_4002_drops_the_last() {
+async fn subscriptions_are_kept_sent_one_at_a_time_and_a_4002_drops_the_one_just_written() {
     let server = Server::bind().await;
     let (gw, _rx) = gateway(&server.url);
     let mut gw = gw.with_hooks(Arc::new(QuickReconnect));
@@ -1505,21 +1510,45 @@ async fn subscriptions_are_kept_sent_on_each_ready_and_a_4002_drops_the_last() {
         "guild 1's op 37 would come first had RESUMED sent it again"
     );
 
-    // A new session gets every kept subscription, in key order.
+    // A new session gets every kept subscription, one at a time in key
+    // order, so a 4002 right after the first is blamed on it, not on the
+    // second.
     conn.send(json!({ "op": 9, "d": false })).await;
+    assert_eq!(
+        next_disconnect(&mut events).await.0,
+        DisconnectKind::InvalidSession { resumable: false }
+    );
     let mut conn = server.accept().await;
     conn.identify_and_ready("sess-2", &server.bare_url()).await;
     assert_eq!(
         conn.recv_op(37).await["d"]["subscriptions"]["1"]["typing"],
         true
     );
+    conn.close(4002).await;
+    assert_eq!(next_disconnect(&mut events).await.1, Some(4002));
+    assert_eq!(
+        next_gateway_event(&mut events).await,
+        GatewayEvent::SubscriptionDropped {
+            guild_id: 1,
+            op: 37
+        },
+        "the second subscription waits out the gap, so it was not written"
+    );
+
+    let mut conn = server.accept().await;
+    conn.hello(QUIET_INTERVAL_MS).await;
+    conn.recv_op(6).await;
+    conn.send(json!({ "op": 9, "d": false })).await;
+    let mut conn = server.accept().await;
+    conn.identify_and_ready("sess-3", &server.bare_url()).await;
     assert_eq!(
         conn.recv_op(14).await["d"]["guild_id"],
         "3",
-        "guild 2's dropped subscription is not sent again"
+        "the dropped subscriptions of guilds 1 and 2 are not sent again"
     );
     assert!(gw.remove_guild_subscription(3));
     assert!(!gw.remove_guild_subscription(2));
+    assert!(!gw.remove_guild_subscription(1));
 
     gw.disconnect().await;
 }

@@ -42,10 +42,11 @@ pub enum GatewayEvent {
         /// connect attempt; empty otherwise.
         reason: String,
     },
-    /// The connection closed with 4002 (decode error) after a guild
-    /// subscription was written on it, and the gateway dropped the one
-    /// written last, so that no later session sends it again. A 4002 names
-    /// no frame, so this is the likeliest cause, not a certain one. Sent
+    /// The connection closed with 4002 (decode error) within 1.5 s of a
+    /// guild subscription, the last frame of the caller's written on it, and
+    /// the gateway dropped that subscription, so that no later session sends
+    /// it again. A 4002 names no frame, so this is the likeliest cause, not a
+    /// certain one. Sent
     /// right after that connection's [`GatewayEvent::Disconnected`]; send
     /// the subscription again to keep it after all.
     SubscriptionDropped {
@@ -89,7 +90,12 @@ pub enum DisconnectKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewayStatus {
     /// A socket is being opened, or is open and has not yet reached READY or
-    /// RESUMED.
+    /// RESUMED. On a reconnect, the status event's `detail` is why the last
+    /// connection ended, the [`ReconnectCause`](super::ReconnectCause) as its
+    /// `Debug` prints it: `Resume` (the next connect RESUMEs if a session is
+    /// held), `Identify` (it IDENTIFYs) or `Failure` (it retries, and
+    /// RESUMEs if a session is held). After a close frame, that is the close
+    /// policy's verdict. `None` on the first connect.
     Connecting,
     /// READY or RESUMED arrived on the current connection.
     Live,

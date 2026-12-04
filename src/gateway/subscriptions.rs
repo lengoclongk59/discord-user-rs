@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use futures::SinkExt;
 use serde_json::{json, Map, Value};
@@ -22,6 +23,15 @@ const MAX_SUBSCRIBED_CHANNELS: usize = 5;
 
 /// How many list indexes one member-list range may cover: `[0, 99]`.
 const MAX_MEMBER_LIST_RANGE: u32 = 100;
+
+/// How long a written subscription stays the suspect of a 4002, which names
+/// no frame: no other subscription goes out before it has passed, and a 4002
+/// after it blames none. The recorded client waits as long between its
+/// subscriptions, for the same reason.
+// shortcut: a 4002 slower than this is blamed on the next subscription, if
+// one went out meanwhile; prove each frame with a heartbeat ACK if that shows
+// up.
+pub(super) const SUBSCRIPTION_GAP: Duration = Duration::from_millis(1_500);
 
 /// What a user session subscribes to in one guild. Send it with
 /// [`Gateway::subscribe_guild`](super::Gateway::subscribe_guild) (op 37) or
@@ -155,8 +165,12 @@ pub(super) struct SubscriptionSlot {
     desired: BTreeMap<SubscriptionKey, String>,
     /// Kept subscriptions not yet written on the current session.
     unsent: BTreeSet<SubscriptionKey>,
-    /// The subscription written last on the current connection.
+    /// The subscription a 4002 is blamed on: written last on the current
+    /// connection, with no frame of the caller's after it.
     last_sent: Option<SubscriptionKey>,
+    /// When a subscription or a frame of the caller's was last written on the
+    /// current connection.
+    last_write: Option<Instant>,
 }
 
 impl SubscriptionSlot {
@@ -166,6 +180,7 @@ impl SubscriptionSlot {
             desired: self.desired.clone(),
             unsent: self.desired.keys().copied().collect(),
             last_sent: None,
+            last_write: None,
         }
     }
 
@@ -192,28 +207,61 @@ impl SubscriptionSlot {
     /// The connection ended: a later close is not about what it sent.
     pub(super) fn connection_ended(&mut self) {
         self.last_sent = None;
+        self.last_write = None;
     }
 
-    /// The connection closed with 4002 (decode error), which names no frame.
-    /// Forget the subscription written last on it, the likeliest cause, so
-    /// that no later session sends it again into the same close. Returns
-    /// it, if one was written.
-    pub(super) fn drop_rejected(&mut self) -> Option<SubscriptionKey> {
+    /// A frame of the caller's (a presence, a voice state, a raw frame...)
+    /// was written at `now`. A 4002 after it may be its fault, so it clears
+    /// the blame, and the next subscription waits out the gap after it.
+    pub(super) fn other_frame_written(&mut self, now: Instant) {
+        self.last_sent = None;
+        self.last_write = Some(now);
+    }
+
+    /// The connection closed with 4002 (decode error) at `now`. A 4002 names
+    /// no frame, so it is blamed on the subscription written last, when that
+    /// was the last frame of the caller's and the close came within
+    /// [`SUBSCRIPTION_GAP`]. Forget that subscription, so that no later
+    /// session sends it again into the same close, and return it.
+    pub(super) fn drop_rejected(&mut self, now: Instant) -> Option<SubscriptionKey> {
+        let written = self.last_write?;
         let key = self.last_sent.take()?;
+        if now.saturating_duration_since(written) > SUBSCRIPTION_GAP {
+            return None;
+        }
         self.desired.remove(&key);
         self.unsent.remove(&key);
         Some(key)
     }
 
-    pub(super) fn has_unsent(&self) -> bool {
-        !self.unsent.is_empty()
+    /// When the next unsent subscription may go out, or `None` when none
+    /// is unsent.
+    pub(super) fn next_send_at(&self, now: Instant) -> Option<Instant> {
+        if self.unsent.is_empty() {
+            return None;
+        }
+        Some(self.last_write.map_or(now, |at| at + SUBSCRIPTION_GAP))
     }
 
-    fn next_unsent(&mut self) -> Option<(SubscriptionKey, String)> {
+    pub(super) fn is_unsent(&self, key: SubscriptionKey) -> bool {
+        self.unsent.contains(&key)
+    }
+
+    /// The next unsent subscription, unless the gap after the last write
+    /// has not passed at `now`. Starts the next gap.
+    fn next_unsent(&mut self, now: Instant) -> Option<(SubscriptionKey, String)> {
+        if self
+            .last_write
+            .is_some_and(|at| now < at + SUBSCRIPTION_GAP)
+        {
+            return None;
+        }
         while let Some(key) = self.unsent.pop_first() {
             // A failed write marks its key unsent again, even when the caller
             // forgot the subscription meanwhile.
             if let Some(frame) = self.desired.get(&key) {
+                // Set before the write, so a failed one is retried a gap later.
+                self.last_write = Some(now);
                 return Some((key, frame.clone()));
             }
         }
@@ -227,11 +275,12 @@ pub(super) fn lock(slot: &Mutex<SubscriptionSlot>) -> MutexGuard<'_, Subscriptio
         .expect("the subscription lock is never poisoned")
 }
 
-/// Write every unsent subscription to the socket. The caller checks that the
-/// connection is live: a subscription before IDENTIFY gets the connection
-/// closed (4003).
-// shortcut: one frame per subscription, all at once; Discord allows 120
-// frames a minute, so batch the op-37 ones if a caller keeps about 100.
+/// Write the next unsent subscription to the socket, unless the
+/// [`SUBSCRIPTION_GAP`] after the last write has not passed: one at a time,
+/// so that a 4002 points at one frame. The caller checks that the connection
+/// is live: a subscription before IDENTIFY gets the connection closed (4003).
+// shortcut: one frame per subscription; batch the op-37 ones if a caller
+// keeps so many that the gaps delay the last one too long.
 pub(super) async fn flush(
     writer: &RwLock<Option<WsWriter>>,
     slot: &Mutex<SubscriptionSlot>,
@@ -240,16 +289,17 @@ pub(super) async fn flush(
     let Some(w) = writer.as_mut() else {
         return Err(DiscordError::GatewayConnection("not connected".to_string()));
     };
-    loop {
-        let Some((key, frame)) = lock(slot).next_unsent() else {
-            return Ok(());
-        };
-        if let Err(e) = w.send(WsMessage::Text(frame.into())).await {
-            lock(slot).unsent.insert(key);
-            return Err(e.into());
-        }
-        lock(slot).last_sent = Some(key);
+    let Some((key, frame)) = lock(slot).next_unsent(Instant::now()) else {
+        return Ok(());
+    };
+    if let Err(e) = w.send(WsMessage::Text(frame.into())).await {
+        lock(slot).unsent.insert(key);
+        return Err(e.into());
     }
+    let mut slot = lock(slot);
+    slot.last_sent = Some(key);
+    slot.last_write = Some(Instant::now());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -322,23 +372,67 @@ mod tests {
     }
 
     #[test]
-    fn a_4002_drops_only_the_subscription_written_last_on_that_connection() {
+    fn subscriptions_go_out_a_gap_apart_and_a_4002_blames_only_a_fresh_last_one() {
         let key = |guild_id, op| SubscriptionKey { guild_id, op };
+        // What `flush` does when the write succeeds.
+        let send = |slot: &mut SubscriptionSlot, now: Instant| {
+            let (key, _) = slot.next_unsent(now)?;
+            slot.last_sent = Some(key);
+            slot.last_write = Some(now);
+            Some(key)
+        };
+        let gap = SUBSCRIPTION_GAP;
+        let t0 = Instant::now();
         let mut slot = SubscriptionSlot::default();
         slot.insert(key(1, 37), "a".to_string());
         slot.insert(key(1, 14), "b".to_string());
-        while let Some((sent, _)) = slot.next_unsent() {
-            slot.last_sent = Some(sent);
-        }
-        assert_eq!(slot.drop_rejected(), Some(key(1, 37)), "sent last");
-        assert_eq!(slot.drop_rejected(), None, "one frame is blamed once");
+
+        assert_eq!(send(&mut slot, t0), Some(key(1, 14)));
+        assert_eq!(
+            send(&mut slot, t0 + gap / 2),
+            None,
+            "the next waits out the gap"
+        );
+        assert_eq!(slot.next_send_at(t0), Some(t0 + gap));
+        assert_eq!(
+            slot.drop_rejected(t0 + gap / 2),
+            Some(key(1, 14)),
+            "the only frame written in the gap"
+        );
+        assert_eq!(
+            slot.drop_rejected(t0 + gap / 2),
+            None,
+            "one frame is blamed once"
+        );
+
+        assert_eq!(send(&mut slot, t0 + gap), Some(key(1, 37)));
+        assert_eq!(slot.next_send_at(t0), None, "nothing left to send");
+        assert_eq!(
+            slot.drop_rejected(t0 + gap * 3),
+            None,
+            "a subscription the gap passed over was accepted"
+        );
+
+        let t1 = t0 + gap * 4;
+        slot.session_started();
+        assert_eq!(send(&mut slot, t1), Some(key(1, 37)));
+        slot.other_frame_written(t1 + gap / 4);
+        assert_eq!(
+            slot.drop_rejected(t1 + gap / 2),
+            None,
+            "a frame of the caller's written after it may be the cause"
+        );
 
         slot.session_started();
-        assert_eq!(slot.next_unsent(), Some((key(1, 14), "b".to_string())));
-        slot.last_sent = Some(key(1, 14));
+        assert_eq!(
+            send(&mut slot, t1 + gap),
+            None,
+            "the caller's frame starts a gap too"
+        );
+        assert_eq!(send(&mut slot, t1 + gap * 2), Some(key(1, 37)));
         slot.connection_ended();
         assert_eq!(
-            slot.drop_rejected(),
+            slot.drop_rejected(t1 + gap * 2),
             None,
             "a frame of an earlier connection is not blamed"
         );

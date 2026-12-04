@@ -44,8 +44,9 @@ pub struct ReadyEvent {
     /// carries them, as it does for IDENTIFY capabilities 0. With the default
     /// capabilities they come in READY_SUPPLEMENTAL's `merged_presences`
     /// instead. Later, only guildless PRESENCE_UPDATEs change them, and those
-    /// cover few friends for a long time.
-    #[serde(default)]
+    /// cover few friends for a long time. An entry that does not parse is
+    /// left out.
+    #[serde(default, deserialize_with = "skip_unparsable")]
     pub presences: Vec<PresenceUpdateEvent>,
     /// The user's per-guild notification settings (mutes, opt-ins), as
     /// received. USER_GUILD_SETTINGS_UPDATE carries later changes.
@@ -77,13 +78,13 @@ pub struct ReadState {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ReadStateWire {
-    Entries(Vec<ReadStateEntry>),
+    Entries(#[serde(deserialize_with = "skip_unparsable")] Vec<ReadStateEntry>),
     Versioned {
         #[serde(default)]
         version: Option<u64>,
         #[serde(default)]
         partial: bool,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "skip_unparsable")]
         entries: Vec<ReadStateEntry>,
     },
 }
@@ -109,7 +110,8 @@ impl From<ReadStateWire> for ReadState {
     }
 }
 
-/// One entry of [`ReadState`].
+/// One entry of [`ReadState`]. An entry that does not parse, such as one
+/// with no `id`, is left out of [`ReadState::entries`].
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReadStateEntry {
     /// The channel's id; for a `read_state_type` other than 0, the id of what
@@ -119,8 +121,9 @@ pub struct ReadStateEntry {
     /// as guild events, under other values.
     #[serde(default)]
     pub read_state_type: u8,
-    /// The last message read in the channel; `None` when none was.
-    #[serde(default)]
+    /// The last message read in the channel; `None` when none was, which
+    /// Discord may also send as `0`.
+    #[serde(default, deserialize_with = "snowflake_or_none")]
     pub last_message_id: Option<String>,
     /// Unread mentions in the channel; for a DM, unread messages.
     #[serde(default)]
@@ -142,6 +145,41 @@ fn read_state_or_none<'de, D: Deserializer<'de>>(
             Ok(None)
         }
     }
+}
+
+/// Reads a list, leaving out the entries that do not parse as `T`, with a
+/// warning: one entry of an unexpected shape must not cost the others.
+fn skip_unparsable<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let values = Option::<Vec<Value>>::deserialize(deserializer)?.unwrap_or_default();
+    let total = values.len();
+    let parsed: Vec<T> = values
+        .into_iter()
+        .filter_map(|value| serde_json::from_value(value).ok())
+        .collect();
+    if parsed.len() < total {
+        tracing::warn!(
+            skipped = total - parsed.len(),
+            total,
+            "List entries that did not parse were left out"
+        );
+    }
+    Ok(parsed)
+}
+
+/// Reads a snowflake sent as a string or an integer. `0`, `null` and any
+/// other value read as `None`.
+fn snowflake_or_none<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<Value>::deserialize(deserializer)? {
+        Some(Value::String(id)) => Some(id),
+        Some(Value::Number(id)) => id.as_u64().filter(|&id| id != 0).map(|id| id.to_string()),
+        _ => None,
+    })
 }
 
 /// RESUMED event data — sent after a successful session resume.
@@ -168,7 +206,7 @@ pub struct MessageCreateEvent {
 /// inherent `MessageUpdateEvent::deserialize` reads the fields below only.
 #[derive(Debug, Clone, Deserialize)]
 // Derives the field parse as an inherent `deserialize`, which the
-// `Deserialize` impl below runs beside the whole-message parse.
+// `Deserialize` impl below runs when the whole-message parse fails.
 #[serde(remote = "Self")]
 pub struct MessageUpdateEvent {
     pub id: String,
@@ -206,10 +244,26 @@ pub struct MessageUpdateEvent {
 impl<'de> Deserialize<'de> for MessageUpdateEvent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
-        let mut event =
-            MessageUpdateEvent::deserialize(&value).map_err(serde::de::Error::custom)?;
-        event.message = Message::deserialize(&value).ok().map(Box::new);
-        Ok(event)
+        let Ok(message) = Message::deserialize(&value) else {
+            return MessageUpdateEvent::deserialize(&value).map_err(serde::de::Error::custom);
+        };
+        // The fields come from the whole message, which is parsed once.
+        let list = |key: &str| value[key].as_array().cloned().unwrap_or_default();
+        Ok(Self {
+            id: message.id.clone(),
+            channel_id: message.channel_id.clone(),
+            guild_id: message.guild_id.clone(),
+            content: Some(message.content.clone()),
+            edited_timestamp: message.edited_timestamp.clone(),
+            author: Some(message.author.clone()),
+            embeds: list("embeds"),
+            attachments: list("attachments"),
+            sticker_items: message.sticker_items.clone(),
+            poll: message.poll.clone(),
+            message_snapshots: message.message_snapshots.clone(),
+            message: Some(Box::new(message)),
+            old_message: None,
+        })
     }
 }
 
@@ -2382,6 +2436,39 @@ mod tests {
     }
 
     #[test]
+    fn ready_leaves_out_only_the_presences_and_read_states_that_do_not_parse() {
+        let event = parse(
+            "READY",
+            json!({
+                "v": 9, "user": { "id": "7", "username": "me" }, "session_id": "s",
+                "presences": [
+                    { "user_id": "8", "status": "online" },
+                    { "user": { "id": "9" }, "status": "dnd" }
+                ],
+                "read_state": { "version": 1, "partial": false, "entries": [
+                    { "id": "20", "last_message_id": 0, "mention_count": 1 },
+                    { "id": "21", "last_message_id": 22 },
+                    { "last_message_id": "23" }
+                ] }
+            }),
+        );
+        let TypedEvent::Ready(ready) = event else {
+            unreachable!("parse checked the variant")
+        };
+        let presences: Vec<&str> = ready.presences.iter().map(|p| p.user.id.as_str()).collect();
+        assert_eq!(presences, ["9"], "the deduped `user_id` shape is left out");
+        let entries: Vec<(&str, Option<&str>, u32)> = ready
+            .read_state
+            .as_ref()
+            .expect("one bad entry does not cost the read state")
+            .entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.last_message_id.as_deref(), e.mention_count))
+            .collect();
+        assert_eq!(entries, [("20", None, 1), ("21", Some("22"), 0)]);
+    }
+
+    #[test]
     fn message_update_carries_the_whole_message_and_a_partial_still_parses() {
         let event = parse(
             "MESSAGE_UPDATE",
@@ -2415,6 +2502,29 @@ mod tests {
             "an embed-only update is no whole message"
         );
         assert_eq!(unfurl.embeds.len(), 1);
+    }
+
+    #[test]
+    fn a_whole_message_update_fills_the_fields_the_field_parse_would() {
+        let payload = json!({
+            "id": "1", "channel_id": "9", "guild_id": "2", "type": 0, "content": "v2",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "edited_timestamp": "2026-01-01T00:00:01+00:00",
+            "author": { "id": "7", "username": "a" },
+            "embeds": [{ "type": "rich", "title": "t" }],
+            "attachments": [{ "id": "3", "filename": "f.png", "size": 1, "url": "u", "proxy_url": "p" }],
+            "sticker_items": [{ "id": "4", "name": "wave", "format_type": 1 }],
+            "poll": { "question": { "text": "q" }, "answers": [] }
+        });
+        let shared = <MessageUpdateEvent as Deserialize>::deserialize(&payload)
+            .expect("a whole message parses");
+        assert!(shared.message.is_some(), "the payload is a whole message");
+        let fields = MessageUpdateEvent::deserialize(&payload).expect("the fields parse");
+        let shared = MessageUpdateEvent {
+            message: None,
+            ..shared
+        };
+        assert_eq!(format!("{shared:?}"), format!("{fields:?}"));
     }
 
     #[test]

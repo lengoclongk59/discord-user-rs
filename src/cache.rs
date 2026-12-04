@@ -51,7 +51,8 @@ use tracing::warn;
 
 use crate::typed_events::{MessageAckEvent, PresenceUpdateEvent, ReadState, ReadStateEntry};
 use crate::types::{
-    Channel, Emoji, Guild, Message, Reaction, ReactionCountDetails, Role, ThreadMember, User,
+    Channel, Emoji, Guild, Message, MessageFlags, Reaction, ReactionCountDetails, Role,
+    ThreadMember, User,
 };
 
 /// Default maximum number of messages kept per channel.
@@ -93,9 +94,9 @@ pub struct CacheSettings {
     /// Maximum messages stored per channel.  0 disables message caching
     /// regardless of `cache_messages`.
     pub max_messages: usize,
-    /// Optional TTL for guild and user cache entries.  An expired entry is
-    /// evicted when it is read or listed, and writes to the cache sweep out
-    /// every expired entry at most once per TTL.
+    /// Optional TTL for guild, user and presence cache entries.  An expired
+    /// entry is evicted when it is read or listed, and writes to the cache
+    /// sweep out every expired entry at most once per TTL.
     /// `None` (the default) means entries never expire.
     pub time_to_live: Option<Duration>,
 }
@@ -164,8 +165,8 @@ impl MessageRing {
     }
 }
 
-/// A guild or user with the time it was stored. One map entry holds both, so
-/// TTL eviction checks and removes it in one step.
+/// A guild, user or presence with the time it was stored. One map entry
+/// holds both, so TTL eviction checks and removes it in one step.
 struct Timed<T> {
     value: T,
     stored_at: Instant,
@@ -231,8 +232,9 @@ pub struct Cache {
     current_user_id: Arc<Mutex<Option<String>>>,
     /// Read states keyed by channel ID string, from READY and MESSAGE_ACK.
     read_states: Arc<DashMap<String, ChannelReadState>>,
-    /// Presences keyed by user ID string, from READY and PRESENCE_UPDATE.
-    presences: Arc<DashMap<String, PresenceUpdateEvent>>,
+    /// Presences keyed by user ID string, from READY, READY_SUPPLEMENTAL and
+    /// PRESENCE_UPDATE.
+    presences: Arc<DashMap<String, Timed<PresenceUpdateEvent>>>,
 }
 
 impl Default for Cache {
@@ -404,15 +406,16 @@ impl Cache {
         self.read_states.get(channel_id).map(|s| s.entry.clone())
     }
 
-    /// The last presence received for `user_id`, from READY's `presences` or
-    /// a PRESENCE_UPDATE, guild or friend, whichever came last.
+    /// The last presence received for `user_id`, from READY's `presences`,
+    /// READY_SUPPLEMENTAL's `merged_presences.friends` or a PRESENCE_UPDATE,
+    /// guild or friend, whichever came last.
     ///
-    /// READY carries the friends' presences only for IDENTIFY capabilities 0;
-    /// with the default ones they come in READY_SUPPLEMENTAL, which is not
-    /// read, so a friend's presence is known from its next update. Each READY
-    /// replaces them all. Kept only when `cache_users` is set.
+    /// READY carries the friends' presences for IDENTIFY capabilities 0, and
+    /// READY_SUPPLEMENTAL with the default ones. Each READY replaces them
+    /// all. Kept only when `cache_users` is set, and evicted after
+    /// `CacheSettings::time_to_live` like a user.
     pub fn presence(&self, user_id: &str) -> Option<PresenceUpdateEvent> {
-        self.presences.get(user_id).map(|p| p.clone())
+        self.fresh(&self.presences, user_id)
     }
 
     // ── Internal mutators (called by event processing) ───────────────────────
@@ -470,13 +473,29 @@ impl Cache {
     /// the ring is in creation order, and an old message would go in as the
     /// newest. `keep_reactions` keeps the cached reactions, for an update
     /// that carries none.
+    ///
+    /// An update that takes HAS_THREAD off a cached message also drops the
+    /// message's thread, like a THREAD_DELETE: Discord clears the flag when
+    /// the thread is deleted, and a user session misses most THREAD_DELETEs.
     pub(crate) fn update_message(&self, mut msg: Message, keep_reactions: bool) -> Option<Message> {
-        let mut ring = self.messages.get_mut(&msg.channel_id)?;
-        let cached = ring.get_mut(&msg.id)?;
-        if keep_reactions {
-            msg.reactions = cached.reactions.clone();
+        let guild_id = msg.guild_id.clone();
+        let (old, unhooked) = {
+            let mut ring = self.messages.get_mut(&msg.channel_id)?;
+            let cached = ring.get_mut(&msg.id)?;
+            if keep_reactions {
+                msg.reactions = cached.reactions.clone();
+            }
+            // A thread started from a message has the message's id.
+            let unhooked = (cached.flags.contains(MessageFlags::HAS_THREAD)
+                && !msg.flags.contains(MessageFlags::HAS_THREAD))
+            .then(|| msg.thread_id().unwrap_or(&msg.id).to_owned());
+            (mem::replace(cached, msg), unhooked)
+        };
+        // Only now: the delete takes the message map's lock the ring held.
+        if let Some(thread_id) = unhooked {
+            self.delete_channel(guild_id.as_deref(), &thread_id);
         }
-        Some(mem::replace(cached, msg))
+        Some(old)
     }
 
     /// Remove a message from its channel ring.
@@ -664,7 +683,28 @@ impl Cache {
             return;
         }
         if let Ok(presence) = PresenceUpdateEvent::deserialize(payload) {
-            self.presences.insert(presence.user.id.clone(), presence);
+            self.sweep_if_due();
+            self.presences
+                .insert(presence.user.id.clone(), Timed::new(presence));
+        }
+    }
+
+    /// Cache the friends' presences of READY_SUPPLEMENTAL's
+    /// `merged_presences`, which name the user by `user_id` rather than with
+    /// a `user` object. An entry that does not parse is skipped.
+    pub(crate) fn update_from_ready_supplemental(&self, supplemental: &Value) {
+        let Some(friends) = supplemental["merged_presences"]["friends"].as_array() else {
+            return;
+        };
+        for friend in friends {
+            let mut presence = friend.clone();
+            if let Some(fields) = presence.as_object_mut() {
+                if !fields.contains_key("user") {
+                    let user = serde_json::json!({ "id": friend["user_id"] });
+                    fields.insert("user".to_owned(), user);
+                }
+            }
+            self.update_presence(&presence);
         }
     }
 
@@ -948,8 +988,8 @@ impl Cache {
         }
     }
 
-    /// Evicts expired guilds and users if a TTL has passed since the last
-    /// sweep, so entries nobody reads again do not stay forever.
+    /// Evicts expired guilds, users and presences if a TTL has passed since
+    /// the last sweep, so entries nobody reads again do not stay forever.
     fn sweep_if_due(&self) {
         let Some(ttl) = self.settings.time_to_live else {
             return;
@@ -965,6 +1005,7 @@ impl Cache {
         drop(last_sweep);
         self.evict_expired(&self.guilds);
         self.evict_expired(&self.users);
+        self.evict_expired(&self.presences);
     }
 
     /// The current user's id, from the last READY.
@@ -1622,6 +1663,45 @@ mod tests {
     }
 
     #[test]
+    fn an_update_that_takes_has_thread_off_a_message_drops_its_thread() {
+        let cache = Cache::new();
+        cache.upsert_gateway_guild(&serde_json::json!({
+            "id": "g1",
+            "threads": [thread("m1", "c1", false), thread("m2", "c1", false)]
+        }));
+        let message = |id: &str, flags: MessageFlags| {
+            let mut msg = make_msg("c1", id, "hi");
+            msg.guild_id = Some("g1".to_string());
+            msg.flags = flags;
+            msg
+        };
+        cache.upsert_message(message("m1", MessageFlags::HAS_THREAD));
+        cache.upsert_message(message("m2", MessageFlags::empty()));
+
+        cache.update_message(message("m2", MessageFlags::empty()), true);
+        assert!(
+            cache.channel("m2").is_some(),
+            "an edit of a message the cache never saw with a thread drops nothing"
+        );
+        cache.update_message(message("m1", MessageFlags::HAS_THREAD), true);
+        assert!(cache.channel("m1").is_some(), "the thread is still there");
+        cache.update_message(message("m1", MessageFlags::empty()), true);
+        assert!(cache.channel("m1").is_none(), "the thread was deleted");
+        let threads: Vec<String> = cache
+            .guild("g1")
+            .expect("g1 stays cached")
+            .threads
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(threads, ["m2"]);
+        assert!(
+            cache.message("c1", "m1").is_some(),
+            "the message itself stays"
+        );
+    }
+
+    #[test]
     fn thread_list_sync_replaces_the_active_threads_of_its_parents() {
         let cache = Cache::new();
         cache.upsert_gateway_guild(&serde_json::json!({
@@ -1852,6 +1932,40 @@ mod tests {
             cache.presence("u2").is_none(),
             "a READY replaces the presences"
         );
+
+        // The default capabilities send them in READY_SUPPLEMENTAL, by user id.
+        cache.update_from_ready_supplemental(&serde_json::json!({
+            "merged_presences": { "guilds": [], "friends": [
+                { "user_id": "u3", "status": "idle", "activities": [] },
+                { "status": "online" },
+                "unexpected"
+            ] }
+        }));
+        assert_eq!(
+            cache.presence("u3").map(|p| p.status).as_deref(),
+            Some("idle")
+        );
+        assert_eq!(cache.presences.len(), 1, "entries with no user are skipped");
+    }
+
+    #[test]
+    fn writes_sweep_out_expired_presences() {
+        let cache = Cache::with_settings(CacheSettings {
+            time_to_live: Some(Duration::from_millis(20)),
+            ..CacheSettings::default()
+        });
+        let presence =
+            |user_id: &str| serde_json::json!({ "user": { "id": user_id }, "status": "online" });
+        cache.update_presence(&presence("old"));
+        std::thread::sleep(Duration::from_millis(30));
+
+        cache.update_presence(&presence("new"));
+        assert_eq!(
+            cache.presences.len(),
+            1,
+            "the write swept out the expired presence"
+        );
+        assert!(cache.presence("new").is_some());
     }
 
     #[test]

@@ -343,8 +343,9 @@
   `DiscordError::GatewayConnection` (and `connect_with_auto_reconnect`
   retries it); a reconnect counts it as a failed connect and tries again on
   the backoff ladder. A token hook that takes longer, such as a browser
-  harvest, must raise the limit. The client build-number fetch keeps its own
-  5 s limit and does not count.
+  harvest, must raise the limit; `Duration::MAX` is taken as a year, in
+  effect no limit. The client build-number fetch keeps its own 5 s limit and
+  does not count.
 - **A user token IDENTIFYs with no presence unless a status was chosen**, so
   the session takes the status saved in the account's settings. It always
   sent one, `online` by default, which overrode the saved status on every new
@@ -356,7 +357,8 @@
   one. A status set at runtime (`set_status`, `set_activity`) still rides in
   every later IDENTIFY, and a bot token still IDENTIFYs as `online`. Pass
   `Some(UserStatus::Online)` (or call `with_status`) to keep the old
-  behaviour.
+  behaviour. `DiscordUser::current_sessions` shows the status a session
+  inherited (see "Added — library").
 - `GatewayEvent` has the variant `Disconnected` (see "Added — library"); a
   `match` on it without a wildcard arm needs it. The `frames()` stream now
   carries one before `Stopped` when `disconnect()` closes a connection.
@@ -788,7 +790,11 @@ expected the bot shapes.
   (the user's `member` entry and `member_count`). Threads were never cached,
   though in a recorded user session 69% of created and 86% of updated
   messages were in threads. Threads nested in a guild payload get the
-  guild's id, as channels do.
+  guild's id, as channels do. A user session misses most THREAD_DELETEs, so
+  a MESSAGE_UPDATE that takes HAS_THREAD off a cached message also drops
+  the message's thread, as Discord clears the flag when the thread is
+  deleted; a thread whose message is not cached stays until a
+  THREAD_LIST_SYNC of its parent or the next READY.
 - A MESSAGE_UPDATE for a message the cache does not hold no longer goes in
   as the channel's newest message. In a recorded session, 157 updates of
   uncached messages, some days old, left 24 of 84 rings out of order, so
@@ -817,7 +823,10 @@ expected the bot shapes.
   `ConnectFailed` or `Shutdown`. A socket that failed or ended without a
   close frame, a zombie and a read timeout used to look alike, as a
   reconnect with `ReconnectCause::Failure` seen only in the log. The event
-  holds no URL and no token.
+  holds no URL and no token. The `Connecting` status of the reconnect that
+  follows carries the `ReconnectCause` as its detail (`Resume`, `Identify`
+  or `Failure`), so after a close frame the close policy's verdict is
+  visible too.
 - `Gateway::heartbeat_requests` counts the heartbeat requests (op 1)
   Discord sent since `connect()`, and `Gateway::last_ack_age` is the time
   since the last heartbeat ACK, beside `latency()`. In a recording, 28 of 34
@@ -829,7 +838,8 @@ expected the bot shapes.
   instead of IDENTIFYing. A process that stores the snapshot before it stops
   keeps its session across a restart while Discord still holds it; a refused
   RESUME falls back to IDENTIFY. `SessionSnapshot`'s `Debug` prints the
-  session id as `<redacted>`.
+  session id as `<redacted>`, and the debug log line on READY no longer
+  prints it either.
 - `DiscordUserBuilder::super_properties` and `timezone` send
   `X-Super-Properties` and `X-Discord-Timezone` with every REST request of a
   user token. `DiscordHttpClient`'s setters for them take `&mut self`, which
@@ -873,12 +883,16 @@ expected the bot shapes.
   while the connection was not live once it is; the call returns
   `DiscordError::GatewayConnection` when the frame was not written to a
   live connection. `Gateway::remove_guild_subscription` forgets a guild's.
-- When a connection closes with 4002 after a subscription was written on
-  it, the gateway drops the one written last and reports
-  `GatewayEvent::SubscriptionDropped { guild_id, op }` on the `frames()`
-  stream, right after the `Disconnected` event, so a rejected subscription
-  is not sent again after every READY into the same close. A 4002 names no
-  frame, so this blames the last one, as the recorded client does.
+- A 4002 close names no frame, so subscriptions go out one at a time, 1.5 s
+  apart and 1.5 s after any other frame of the caller's (presence,
+  `send_raw`, voice state, member requests), as the recorded client paces
+  them; `subscribe_guild` and `request_lazy_guild` wait their turn. When a
+  connection closes with 4002 within 1.5 s of a subscription, with no frame
+  of the caller's written after it, the gateway drops that subscription and
+  reports `GatewayEvent::SubscriptionDropped { guild_id, op }` on the
+  `frames()` stream, right after the `Disconnected` event, so a rejected
+  subscription is not sent again after every READY into the same close. A
+  later 4002, or one after a frame of the caller's, drops nothing.
 - `GuildMemberListUpdateEvent` (GUILD_MEMBER_LIST_UPDATE, the member
   sidebar: 17.8% of the dispatches in a recorded user session) and
   `ThreadMemberListUpdateEvent` (THREAD_MEMBER_LIST_UPDATE), with
@@ -895,7 +909,10 @@ expected the bot shapes.
   thread, reference, mentions and member. An update that is not a whole
   message, such as an embed added to a link, still parses, with `message`
   `None`. The cache now parses each MESSAGE_CREATE and MESSAGE_UPDATE once,
-  taking the author from the message instead of parsing it again.
+  taking the author from the message instead of parsing it again, and a
+  typed MESSAGE_UPDATE that is a whole message fills its other fields from
+  that one parse. Each typed listener and the cache still parse an update
+  separately.
 - `ReadyEvent::presences` holds the friends' statuses READY carries (11 to
   17 per READY in a recorded session; in 18 of its 29 sessions the guildless
   PRESENCE_UPDATEs that followed never covered half of them), as
@@ -909,7 +926,10 @@ expected the bot shapes.
   `read_state_type`, `last_message_id` and `mention_count`), read from the
   versioned object the default capabilities ask for or from the plain array
   sent without them. A `read_state` that does not parse is logged and left
-  `None` instead of failing READY.
+  `None` instead of failing READY. A presence or read-state entry that does
+  not parse (a presence keyed by `user_id`, an entry with no `id`) is left
+  out with a warning, so one such entry costs neither READY nor the other
+  entries, and a `last_message_id` sent as `0` reads as `None`.
 - `Message::channel_type` (gateway messages carry it; in the recording 69% of
   created and 86% of updated messages were in threads) and
   `Message::thread_id()`, the thread a message announces or starts: a type 18
@@ -924,7 +944,8 @@ expected the bot shapes.
   message that arrive milliseconds apart (in a recording, 44 create-then-edit
   and 273 edit-then-edit pairs within 5 ms) could reach them in either order.
   An ordered handler holds up later events while it runs, so it must return
-  at once.
+  at once. A panic in one is caught and logged, so it does not end the task
+  that updates the cache and runs every handler.
 - `SlashCommandOps::invoke_application_command` runs a slash command as the
   user, as the Discord client does: `POST /interactions` with a type 2 body
   carrying the application, guild, channel, the gateway session's id
@@ -948,10 +969,22 @@ expected the bot shapes.
   MESSAGE_ACK, a read in any of the user's clients. An ack older than the
   last one applied to the channel, by its `version`, is ignored.
 - `Cache::presence(user_id)` gives the last presence received for a user,
-  from READY's `presences` and PRESENCE_UPDATE; a READY replaces them.
-  With the default capabilities READY carries no friend presences, and
-  READY_SUPPLEMENTAL is not read.
+  from READY's `presences`, READY_SUPPLEMENTAL's `merged_presences.friends`
+  (where the default capabilities send the friends' presences, each read on
+  its own and skipped when it does not parse) and PRESENCE_UPDATE; a READY
+  replaces them. `CacheSettings::time_to_live` evicts presences as it does
+  users.
 - `Channel::is_thread()`.
+- `DiscordUser::current_sessions` returns the account's sessions on every
+  device, with their statuses, from READY's `sessions` and the latest
+  SESSIONS_REPLACE. A user session that IDENTIFYs without a status takes the
+  account's saved one, and these say which it took.
+- `DiscordUser::with_gateway_config` and `DiscordUserBuilder::gateway_config`
+  configure the `Gateway` that `init()` builds, before it connects, so a
+  `DiscordUser` can RESUME a stored session (`Gateway::with_session`),
+  enable `zlib-stream` (`Gateway::with_compression`), change the connect
+  timeout or install hooks. `init()` built the gateway itself, so these
+  were out of reach.
 
 ## 0.7.0
 

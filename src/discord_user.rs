@@ -1,10 +1,11 @@
 //! Main DiscordUser client combining HTTP, WebSocket, and event handling
 
+use std::panic::{self, AssertUnwindSafe};
 use std::{any::Any, collections::HashMap, sync::Arc};
 
 use serde::Deserialize;
 use tokio::sync::{broadcast, RwLock};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     client::DiscordHttpClient,
@@ -58,6 +59,8 @@ pub struct DiscordUser {
     user: Arc<RwLock<Option<User>>>,
     /// Friend list / relationships
     relationships: Arc<RwLock<Vec<Relationship>>>,
+    /// The account's sessions, from READY and the latest SESSIONS_REPLACE.
+    sessions: Arc<RwLock<Vec<Session>>>,
     /// Broadcast receiver for gateway events
     event_receiver: Option<broadcast::Receiver<DispatchEvent>>,
     /// Status IDENTIFY sets; `None` keeps the account's saved status (user
@@ -74,10 +77,15 @@ pub struct DiscordUser {
     /// non-privileged one when this is `None`; a user token sends them only
     /// when this is `Some`.
     intents: Option<u64>,
+    /// Configures the gateway `init()` builds; see [`Self::with_gateway_config`].
+    gateway_config: Option<GatewayConfig>,
     /// In-memory event-driven cache (guilds, users, messages)
     #[cfg(feature = "cache")]
     cache: crate::cache::Cache,
 }
+
+/// What [`DiscordUser::with_gateway_config`] runs on the gateway.
+type GatewayConfig = Arc<dyn Fn(Gateway) -> Gateway + Send + Sync>;
 
 // Implement CacheHttp — DiscordUser has both a cache and an HTTP client.
 #[cfg(feature = "cache")]
@@ -115,12 +123,14 @@ impl DiscordUser {
             events: EventEmitter::new(),
             user: Arc::new(RwLock::new(None)),
             relationships: Arc::new(RwLock::new(Vec::new())),
+            sessions: Arc::new(RwLock::new(Vec::new())),
             event_receiver: None,
             custom_status: None,
             max_reconnect_attempts: 5,
             event_buffer_size: 256,
             capabilities: 16381,
             intents: None,
+            gateway_config: None,
             #[cfg(feature = "cache")]
             cache: crate::cache::Cache::new(),
         }
@@ -140,12 +150,14 @@ impl DiscordUser {
             events: EventEmitter::new(),
             user: Arc::new(RwLock::new(None)),
             relationships: Arc::new(RwLock::new(Vec::new())),
+            sessions: Arc::new(RwLock::new(Vec::new())),
             event_receiver: None,
             custom_status: None,
             max_reconnect_attempts: 5,
             event_buffer_size: 256,
             capabilities: 16381,
             intents: None,
+            gateway_config: None,
             #[cfg(feature = "cache")]
             cache: crate::cache::Cache::new(),
         })
@@ -189,6 +201,36 @@ impl DiscordUser {
         self
     }
 
+    /// Configure the [`Gateway`] that [`Self::init`] builds, before it
+    /// connects, for what `DiscordUser` has no option of its own for:
+    /// [`Gateway::with_session`] to RESUME a stored session,
+    /// [`Gateway::with_compression`], [`Gateway::with_connect_timeout`],
+    /// [`Gateway::with_hooks`] and the like. It runs on every `init()`, after
+    /// the status, capabilities, intents and build-number client are set.
+    /// Read the session to store through [`DiscordContext::gateway`] and
+    /// [`Gateway::session_snapshot`].
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::time::Duration;
+    ///
+    /// use discord_user::gateway::CompressionKind;
+    /// use discord_user::DiscordUser;
+    ///
+    /// let user = DiscordUser::new("token").with_gateway_config(|gateway| {
+    ///     gateway
+    ///         .with_compression(CompressionKind::Zlib)
+    ///         .with_connect_timeout(Duration::from_secs(60))
+    /// });
+    /// ```
+    pub fn with_gateway_config(
+        mut self,
+        configure: impl Fn(Gateway) -> Gateway + Send + Sync + 'static,
+    ) -> Self {
+        self.gateway_config = Some(Arc::new(configure));
+        self
+    }
+
     /// Initialize the WebSocket connection
     pub async fn init(&mut self) -> Result<()> {
         use crate::operations::RelationshipOps;
@@ -206,6 +248,9 @@ impl DiscordUser {
         // configured proxy carries it too, and each connect attempt retries a
         // failed fetch.
         gateway = gateway.with_build_number_http(self.http.reqwest_client().clone());
+        if let Some(configure) = &self.gateway_config {
+            gateway = configure(gateway);
+        }
 
         gateway
             .connect_with_auto_reconnect(self.max_reconnect_attempts)
@@ -235,6 +280,7 @@ impl DiscordUser {
             let events = self.events.clone();
             let user = Arc::clone(&self.user);
             let relationships = Arc::clone(&self.relationships);
+            let sessions = Arc::clone(&self.sessions);
             #[cfg(feature = "cache")]
             let cache = self.cache.clone();
 
@@ -248,6 +294,7 @@ impl DiscordUser {
                             match event.event_type.as_str() {
                                 "READY" => {
                                     handle_ready_event(&event.data, &user, &relationships).await;
+                                    store_sessions(&event.data["sessions"], &sessions).await;
                                     #[cfg(feature = "cache")]
                                     cache.update_from_ready(&event.data);
                                 }
@@ -323,6 +370,11 @@ impl DiscordUser {
                                 "MESSAGE_ACK" => cache.apply_message_ack(&event.data),
                                 #[cfg(feature = "cache")]
                                 "PRESENCE_UPDATE" => cache.update_presence(&event.data),
+                                "SESSIONS_REPLACE" => store_sessions(&event.data, &sessions).await,
+                                #[cfg(feature = "cache")]
+                                "READY_SUPPLEMENTAL" => {
+                                    cache.update_from_ready_supplemental(&event.data)
+                                }
                                 #[cfg(feature = "cache")]
                                 "GUILD_MEMBER_ADD" | "GUILD_MEMBER_UPDATE" => {
                                     if let Ok(member_user) = User::deserialize(&event.data["user"])
@@ -412,6 +464,15 @@ impl DiscordUser {
     /// Get current relationships
     pub async fn get_relationships(&self) -> Vec<Relationship> {
         self.relationships.read().await.clone()
+    }
+
+    /// The account's sessions on every device, this one among them, from
+    /// READY's `sessions` and the latest SESSIONS_REPLACE; empty before READY
+    /// and for a bot. A user session that IDENTIFYs with no status takes the
+    /// account's saved one, which these show. A `session_id` lets its holder
+    /// RESUME that session, so keep them out of logs.
+    pub async fn current_sessions(&self) -> Vec<Session> {
+        self.sessions.read().await.clone()
     }
 
     /// Access the in-memory cache (guilds, users, messages).
@@ -582,7 +643,9 @@ impl DiscordUser {
     /// events in the order they arrived, each with the cache updated for its
     /// event and no later one. It holds up every later event while it runs,
     /// so it must return at once; hand slow work to a channel or a task of
-    /// your own.
+    /// your own. It must not panic either: a panic is caught and logged, so
+    /// the event loop goes on, but whatever the handler had half done stays
+    /// half done.
     ///
     /// `T` is the event's struct, for instance
     /// [`MessageUpdateEvent`](crate::typed_events::MessageUpdateEvent) for
@@ -596,8 +659,15 @@ impl DiscordUser {
         T: serde::de::DeserializeOwned + 'static,
         F: Fn(T) + Send + Sync + 'static,
     {
+        // The handler runs on the task that updates the cache and dispatches
+        // every event, which a panic would end for good.
+        let guarded = move |event: T| {
+            if panic::catch_unwind(AssertUnwindSafe(|| callback(event))).is_err() {
+                error!(event_type, "An ordered event handler panicked");
+            }
+        };
         self.events
-            .on_event_inline(event_type, typed_listener(event_type, callback))
+            .on_event_inline(event_type, typed_listener(event_type, guarded))
     }
 
     /// Register a handler for all events with typed data via TypedEvent enum
@@ -931,6 +1001,14 @@ async fn handle_ready_event(
     }
 }
 
+/// Replace the stored sessions with `list`, READY's `sessions` or a
+/// SESSIONS_REPLACE. A list that does not parse leaves them as they are.
+async fn store_sessions(list: &serde_json::Value, sessions: &RwLock<Vec<Session>>) {
+    if let Ok(list) = Vec::<Session>::deserialize(list) {
+        *sessions.write().await = list;
+    }
+}
+
 /// Handle RELATIONSHIP_ADD event: add or update a relationship in the list
 async fn handle_relationship_add(
     data: &serde_json::Value,
@@ -974,6 +1052,7 @@ pub struct DiscordUserBuilder {
     /// Optional gateway intents bitmask for bot-token connections. See
     /// [`DiscordUser::with_intents`] for semantics.
     intents: Option<u64>,
+    gateway_config: Option<GatewayConfig>,
     #[cfg(feature = "cache")]
     cache_settings: crate::cache::CacheSettings,
 }
@@ -1000,6 +1079,7 @@ impl DiscordUserBuilder {
             resend_policy: crate::client::ResendPolicy::default(),
             capabilities: 16381,
             intents: None,
+            gateway_config: None,
             #[cfg(feature = "cache")]
             cache_settings: crate::cache::CacheSettings::default(),
         }
@@ -1109,6 +1189,17 @@ impl DiscordUserBuilder {
         self
     }
 
+    /// Configure the gateway [`DiscordUser::init`] builds, before it
+    /// connects: session, compression, connect timeout, hooks. See
+    /// [`DiscordUser::with_gateway_config`].
+    pub fn gateway_config(
+        mut self,
+        configure: impl Fn(Gateway) -> Gateway + Send + Sync + 'static,
+    ) -> Self {
+        self.gateway_config = Some(Arc::new(configure));
+        self
+    }
+
     /// Build the DiscordUser
     pub fn build(self) -> Result<DiscordUser> {
         let token = self.token.ok_or_else(|| {
@@ -1139,12 +1230,14 @@ impl DiscordUserBuilder {
             events: EventEmitter::new(),
             user: Arc::new(RwLock::new(None)),
             relationships: Arc::new(RwLock::new(Vec::new())),
+            sessions: Arc::new(RwLock::new(Vec::new())),
             event_receiver: None,
             custom_status: self.custom_status,
             max_reconnect_attempts: self.max_reconnect_attempts,
             event_buffer_size: self.event_buffer_size,
             capabilities: self.capabilities,
             intents: self.intents,
+            gateway_config: self.gateway_config,
             #[cfg(feature = "cache")]
             cache: crate::cache::Cache::with_settings(self.cache_settings),
         })
@@ -1357,6 +1450,78 @@ mod tests {
             ("update", "v3".to_string()),
         ];
         assert_eq!(seen, expected);
+    }
+
+    #[tokio::test]
+    async fn sessions_come_from_ready_and_then_sessions_replace() {
+        let mut client = DiscordUser::new("token");
+        let (tx, rx) = broadcast::channel(8);
+        client.event_receiver = Some(rx);
+        client.start_event_processing();
+        let session = |id: &str, status: &str| json!({ "session_id": id, "status": status, "client_info": { "client": "web" } });
+        let statuses_become = |expected: &'static [&'static str]| {
+            let client = &client;
+            async move {
+                for _ in 0..500 {
+                    let statuses: Vec<String> = client
+                        .current_sessions()
+                        .await
+                        .into_iter()
+                        .map(|s| s.status)
+                        .collect();
+                    if statuses == expected {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("the sessions never became {expected:?}");
+            }
+        };
+
+        let ready = json!({
+            "user": { "id": "7", "username": "me" }, "sessions": [session("s1", "idle")]
+        });
+        tx.send(DispatchEvent::new("READY".to_string(), ready))
+            .expect("the event loop listens");
+        statuses_become(&["idle"]).await;
+        let replace = json!([session("s1", "dnd"), session("s2", "online")]);
+        tx.send(DispatchEvent::new("SESSIONS_REPLACE".to_string(), replace))
+            .expect("the event loop listens");
+        statuses_become(&["dnd", "online"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_panicking_ordered_handler_leaves_the_dispatch_going() {
+        use crate::typed_events::MessageCreateEvent;
+
+        let client = DiscordUser::new("token");
+        let _panics = client
+            .on_typed_event_ordered("MESSAGE_CREATE", |e: MessageCreateEvent| {
+                if e.message.content == "boom" {
+                    panic!("a bug in the caller's handler");
+                }
+            })
+            .await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let after = Arc::clone(&seen);
+        let _after = client
+            .on_typed_event_ordered("MESSAGE_CREATE", move |e: MessageCreateEvent| {
+                after.lock().expect("test lock").push(e.message.content);
+            })
+            .await;
+        for content in ["boom", "next"] {
+            let message = json!({
+                "id": "1", "channel_id": "9", "content": content, "type": 0,
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "author": { "id": "7", "username": "a" }
+            });
+            client
+                .events
+                .dispatch(DispatchEvent::new("MESSAGE_CREATE".to_string(), message))
+                .await;
+        }
+        let seen: Vec<String> = seen.lock().expect("test lock").clone();
+        assert_eq!(seen, ["boom", "next"], "the panic ended neither dispatch");
     }
 
     #[tokio::test]
