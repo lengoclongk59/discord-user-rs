@@ -36,7 +36,7 @@ pub use self::machine::{
 };
 use self::machine::{Action, GatewayCore};
 use self::stream::EventSink;
-pub use self::stream::{FrameBuffer, GatewayEvent, GatewayEvents, GatewayStatus};
+pub use self::stream::{DisconnectKind, FrameBuffer, GatewayEvent, GatewayEvents, GatewayStatus};
 use crate::{
     error::{DiscordError, Result},
     events::DispatchEvent,
@@ -218,8 +218,25 @@ enum GatewayLoopOutcome {
     Closed { code: Option<u16>, reason: String },
     /// The connection ended; reconnect. A [`ReconnectCause::Identify`] cause
     /// means Discord told us our session is gone, so the next connection
-    /// performs a full IDENTIFY rather than RESUME.
-    Reconnect(ReconnectCause),
+    /// performs a full IDENTIFY rather than RESUME. `reason` is the socket
+    /// error, if any.
+    Reconnect {
+        cause: ReconnectCause,
+        kind: DisconnectKind,
+        reason: String,
+    },
+}
+
+impl GatewayLoopOutcome {
+    /// The [`GatewayEvent::Disconnected`] that reports this ending.
+    fn disconnected(&self) -> GatewayEvent {
+        let (kind, code, reason) = match self {
+            Self::Shutdown => (DisconnectKind::Shutdown, None, String::new()),
+            Self::Closed { code, reason } => (DisconnectKind::CloseFrame, *code, reason.clone()),
+            Self::Reconnect { kind, reason, .. } => (*kind, None, reason.clone()),
+        };
+        GatewayEvent::Disconnected { kind, code, reason }
+    }
 }
 
 /// Snapshot of the supervisor's state, read by the public getters.
@@ -227,6 +244,8 @@ enum GatewayLoopOutcome {
 struct Shared {
     stage: ConnectionStage,
     latency: Option<Duration>,
+    last_ack: Option<Instant>,
+    heartbeat_requests: u64,
     session: Option<SessionSnapshot>,
 }
 
@@ -304,9 +323,15 @@ async fn send_text(writer: &RwLock<Option<WsWriter>>, text: String) -> Result<()
 }
 
 /// Gateway connection manager
+///
+/// The gateway heartbeats on the interval HELLO gives. A heartbeat request
+/// (op 1) is answered at once, whatever the schedule, and that beat restarts
+/// the schedule: the next one is due a full interval later. No hook changes
+/// this. [`Self::latency`], [`Self::heartbeat_requests`] and
+/// [`Self::last_ack_age`] report on the heartbeat.
 pub struct Gateway {
     token: String,
-    custom_status: UserStatus,
+    custom_status: Option<UserStatus>,
     /// Gateway capabilities bitfield sent in a user-token IDENTIFY. Bot
     /// tokens send none.
     capabilities: u32,
@@ -345,10 +370,18 @@ pub struct Gateway {
 
 impl Gateway {
     /// Create a new gateway connection. The [`DispatchEvent`] broadcast
-    /// holds `event_buffer_size` events, at least 1.
+    /// holds `event_buffer_size` events, at least 1. A caller that reads only
+    /// [`Self::frames`] drops the receiver (`let (gateway, _) = ...`):
+    /// dispatches are then not broadcast while nothing subscribes.
+    ///
+    /// `custom_status` is the status IDENTIFY sets. With `None`, a user
+    /// token's IDENTIFY carries no presence, so the session takes the status
+    /// saved in the account's settings; a bot token IDENTIFYs as online. A
+    /// presence set with [`Self::update_presence`] replaces it in every later
+    /// IDENTIFY.
     pub fn new(
         token: String,
-        custom_status: UserStatus,
+        custom_status: Option<UserStatus>,
         event_buffer_size: usize,
     ) -> (Self, broadcast::Receiver<DispatchEvent>) {
         Self::new_with_capabilities(
@@ -367,7 +400,7 @@ impl Gateway {
     /// capabilities.
     pub fn new_with_capabilities(
         token: String,
-        custom_status: UserStatus,
+        custom_status: Option<UserStatus>,
         event_buffer_size: usize,
         capabilities: u32,
     ) -> (Self, broadcast::Receiver<DispatchEvent>) {
@@ -513,7 +546,8 @@ impl Gateway {
     /// The supervisor never waits on this stream. With
     /// [`FrameBuffer::Bounded`], events that do not fit are dropped and
     /// reported as [`GatewayEvent::Lagged`]. The [`DispatchEvent`] broadcast
-    /// returned by [`Self::new`] is unaffected.
+    /// returned by [`Self::new`] is unaffected; drop its receiver if only
+    /// this stream is read.
     pub fn frames(&self, buffer: FrameBuffer) -> Option<GatewayEvents> {
         let mut slot = self.events.lock().unwrap_or_else(|e| e.into_inner());
         if slot.taken {
@@ -645,6 +679,7 @@ impl Gateway {
             connect_timeout: self.connect_timeout,
             writer: Arc::clone(&self.writer),
             event_sender: self.event_sender.clone(),
+            warned_no_receivers: false,
             shared: Arc::clone(&self.shared),
             events: Arc::clone(&self.events),
             presence: Arc::clone(&self.presence),
@@ -957,6 +992,24 @@ impl Gateway {
         self.shared().latency
     }
 
+    /// How many heartbeat requests (op 1) Discord sent since
+    /// [`Self::connect`], over every connection. Each was answered at once.
+    /// In a recording, 28 of 34 closes with code 1000 came within 30 s of a
+    /// request, with the last ACK 55 s to 12 min old: requests together with
+    /// a [`Self::last_ack_age`] past the heartbeat interval warn of a
+    /// closing connection.
+    pub fn heartbeat_requests(&self) -> u64 {
+        self.shared().heartbeat_requests
+    }
+
+    /// How long ago Discord last acknowledged a heartbeat (op 11), on any
+    /// connection since [`Self::connect`]; `None` before the first ACK. It
+    /// stays under one heartbeat interval (about 41 s) on a healthy
+    /// connection.
+    pub fn last_ack_age(&self) -> Option<Duration> {
+        self.shared().last_ack.map(|at| at.elapsed())
+    }
+
     /// Return whether the next reconnection should attempt a RESUME or a full
     /// REIDENTIFY.  Mirrors serenity's `reconnection_type()`.
     ///
@@ -996,6 +1049,8 @@ struct Supervisor {
     connect_timeout: Duration,
     writer: Arc<RwLock<Option<WsWriter>>>,
     event_sender: broadcast::Sender<DispatchEvent>,
+    /// A dispatch already found no receiver, and said so.
+    warned_no_receivers: bool,
     shared: Arc<Mutex<Shared>>,
     events: Arc<Mutex<EventSlot>>,
     presence: Arc<Mutex<PresenceSlot>>,
@@ -1035,6 +1090,13 @@ impl Supervisor {
                             r
                         }
                         Err(e) => {
+                            // tokio-tungstenite's connect errors name no URL,
+                            // and a credential error names no token.
+                            self.emit(GatewayEvent::Disconnected {
+                                kind: DisconnectKind::ConnectFailed,
+                                code: None,
+                                reason: e.to_string(),
+                            });
                             let wait = self.reconnect_delay(ReconnectCause::Failure);
                             error!(error = %e, ?wait, "Gateway reconnect failed; waiting before retry");
                             tokio::select! {
@@ -1052,6 +1114,7 @@ impl Supervisor {
 
             // ── 2. Read until the connection ends ──
             let outcome = self.read_connection(&mut reader, &mut shutdown_rx).await;
+            self.emit(outcome.disconnected());
 
             // ── 3. Decide what to do next ──
             let cause = match outcome {
@@ -1078,7 +1141,7 @@ impl Supervisor {
                         }
                     }
                 }
-                GatewayLoopOutcome::Reconnect(cause) => cause,
+                GatewayLoopOutcome::Reconnect { cause, .. } => cause,
             };
             // Close the socket now, not when the backoff ends, so that
             // `is_connected()` turns false and senders fail instead of writing
@@ -1190,11 +1253,19 @@ impl Supervisor {
                     }
                     Some(Err(e)) => {
                         error!(error = %e, "WebSocket error");
-                        Some(GatewayLoopOutcome::Reconnect(ReconnectCause::Failure))
+                        Some(GatewayLoopOutcome::Reconnect {
+                            cause: ReconnectCause::Failure,
+                            kind: DisconnectKind::StreamError,
+                            reason: e.to_string(),
+                        })
                     }
                     None => {
                         info!("WebSocket stream ended");
-                        Some(GatewayLoopOutcome::Reconnect(ReconnectCause::Failure))
+                        Some(GatewayLoopOutcome::Reconnect {
+                            cause: ReconnectCause::Failure,
+                            kind: DisconnectKind::StreamEnded,
+                            reason: String::new(),
+                        })
                     }
                     _ => None,
                 },
@@ -1248,20 +1319,26 @@ impl Supervisor {
                     }
                 }
                 Action::Dispatch { event_type, data } => {
-                    if let Err(e) = self
-                        .event_sender
-                        .send(DispatchEvent::new(event_type.clone(), data))
-                    {
-                        warn!(
-                            "Failed to dispatch event '{}': no active receivers ({})",
-                            event_type, e
-                        );
+                    // A frames()-only caller drops the receiver: skip the
+                    // event, and say so once rather than per dispatch.
+                    if self.event_sender.receiver_count() == 0 {
+                        if !self.warned_no_receivers {
+                            self.warned_no_receivers = true;
+                            warn!("The DispatchEvent receiver was dropped; dispatches are not broadcast while none is subscribed");
+                        }
+                        continue;
                     }
+                    // A receiver dropped since the count was read just misses this one.
+                    let _ = self.event_sender.send(DispatchEvent::new(event_type, data));
                 }
-                Action::Reconnect { cause, reason } => {
-                    warn!(?cause, reason, "Ending gateway connection");
+                Action::Reconnect { cause, kind } => {
+                    warn!(?cause, ?kind, "Ending gateway connection");
                     self.publish();
-                    return Some(GatewayLoopOutcome::Reconnect(cause));
+                    return Some(GatewayLoopOutcome::Reconnect {
+                        cause,
+                        kind,
+                        reason: String::new(),
+                    });
                 }
             }
         }
@@ -1324,11 +1401,17 @@ impl Supervisor {
         with_sink(&self.events, |sink| sink.status(status, detail));
     }
 
+    fn emit(&self, event: GatewayEvent) {
+        with_sink(&self.events, |sink| sink.emit(event));
+    }
+
     /// Copy the core's state into the snapshot the public getters read.
     fn publish(&self) {
         let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         shared.stage = self.core.stage();
         shared.latency = self.core.latency();
+        shared.last_ack = self.core.last_ack();
+        shared.heartbeat_requests = self.core.heartbeat_requests();
         shared.session = self.core.session();
     }
 }
@@ -1406,7 +1489,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_zero_event_buffer_is_raised_to_one() {
-        let (gateway, mut events) = Gateway::new("tok".to_string(), UserStatus::Online, 0);
+        let (gateway, mut events) = Gateway::new("tok".to_string(), None, 0);
         gateway
             .event_sender()
             .send(DispatchEvent::new("READY".to_string(), Value::Null))

@@ -14,8 +14,8 @@ use std::{
 
 use discord_user::{
     gateway::{
-        default_close_verdict, CloseVerdict, FrameBuffer, Gateway, GatewayEvent, GatewayEvents,
-        GatewayHooks, GatewayStatus, IdentifyDefaults, ReconnectCause,
+        default_close_verdict, CloseVerdict, DisconnectKind, FrameBuffer, Gateway, GatewayEvent,
+        GatewayEvents, GatewayHooks, GatewayStatus, IdentifyDefaults, ReconnectCause,
     },
     ConnectionStage, DiscordError, DispatchEvent, ReconnectType, UserStatus,
 };
@@ -175,7 +175,7 @@ impl Conn {
 }
 
 fn gateway(url: &str) -> (Gateway, broadcast::Receiver<DispatchEvent>) {
-    let (gw, rx) = Gateway::new(TOKEN.to_string(), UserStatus::Online, 64);
+    let (gw, rx) = Gateway::new(TOKEN.to_string(), Some(UserStatus::Online), 64);
     (gw.with_url(url).with_client_build_number(1), rx)
 }
 
@@ -417,6 +417,15 @@ async fn heartbeat_request_is_answered_without_waiting_for_the_interval() {
         asked.elapsed()
     );
     assert_eq!(beat["d"], 9);
+    conn.send(json!({ "op": 11 })).await;
+    let deadline = Instant::now() + WAIT;
+    while gw.heartbeat_requests() != 1 || gw.last_ack_age().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the request and its ACK were never published"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     gw.disconnect().await;
 }
@@ -435,6 +444,16 @@ async fn next_status(events: &mut GatewayEvents) -> (GatewayStatus, Option<Strin
     loop {
         if let GatewayEvent::Status { status, detail } = next_gateway_event(events).await {
             return (status, detail);
+        }
+    }
+}
+
+/// The next `Disconnected` event, skipping everything else.
+async fn next_disconnect(events: &mut GatewayEvents) -> (DisconnectKind, Option<u16>, String) {
+    loop {
+        if let GatewayEvent::Disconnected { kind, code, reason } = next_gateway_event(events).await
+        {
+            return (kind, code, reason);
         }
     }
 }
@@ -509,6 +528,14 @@ async fn frames_stream_reports_every_frame_and_each_status_change() {
     );
 
     gw.disconnect().await;
+    assert_eq!(
+        next_gateway_event(&mut events).await,
+        GatewayEvent::Disconnected {
+            kind: DisconnectKind::Shutdown,
+            code: None,
+            reason: String::new()
+        }
+    );
     assert_eq!(
         next_gateway_event(&mut events).await,
         GatewayEvent::Status {
@@ -891,6 +918,50 @@ async fn delay_hook_paces_reconnects() {
 }
 
 #[tokio::test]
+async fn each_end_of_a_connection_is_reported_with_its_kind() {
+    let server = Server::bind().await;
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_hooks(Arc::new(QuickReconnect));
+    let mut events = gw.frames(FrameBuffer::Unbounded).unwrap();
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    conn.identify_and_ready("sess-1", &server.bare_url()).await;
+
+    conn.close(4000).await;
+    assert_eq!(
+        next_disconnect(&mut events).await,
+        (DisconnectKind::CloseFrame, Some(4000), "test".to_string())
+    );
+    let mut conn = server.accept().await;
+    conn.send(json!({ "op": 7, "d": null })).await;
+    assert_eq!(
+        next_disconnect(&mut events).await,
+        (DisconnectKind::ReconnectRequest, None, String::new())
+    );
+
+    // A socket dropped without a close frame, and then no server at all.
+    let conn = server.accept().await;
+    let address = server.bare_url();
+    drop(server);
+    drop(conn);
+    let (kind, code, _) = next_disconnect(&mut events).await;
+    assert!(
+        matches!(
+            kind,
+            DisconnectKind::StreamError | DisconnectKind::StreamEnded
+        ),
+        "{kind:?}"
+    );
+    assert_eq!(code, None);
+    let (kind, _, reason) = next_disconnect(&mut events).await;
+    assert_eq!(kind, DisconnectKind::ConnectFailed);
+    let port = address.rsplit(':').next().unwrap();
+    assert!(!reason.contains(port), "the reason names no URL: {reason}");
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
 async fn bounded_stream_counts_drops_and_never_stalls_the_reader() {
     let server = Server::bind().await;
     let (gw, _rx) = gateway(&server.url);
@@ -997,6 +1068,37 @@ async fn a_new_session_keeps_the_presence_set_on_the_old_one() {
     assert_eq!(
         identify["d"]["presence"]["status"], "idle",
         "the new session must not fall back to the configured status"
+    );
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn without_a_status_identify_keeps_the_saved_one_until_a_presence_is_set() {
+    let server = Server::bind().await;
+    let (gw, _rx) = Gateway::new(TOKEN.to_string(), None, 64);
+    let mut gw = gw
+        .with_url(&server.url)
+        .with_client_build_number(1)
+        .with_hooks(Arc::new(QuickReconnect));
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    let identify = conn.identify_and_ready("sess-1", "ws://127.0.0.1:9").await;
+    assert!(
+        identify["d"].get("presence").is_none(),
+        "a presence would replace the account's saved status: {identify}"
+    );
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    gw.update_presence(presence("dnd")).await.unwrap();
+    conn.recv_op(3).await;
+    conn.close(4009).await;
+    let mut conn = server.accept().await;
+    conn.hello(QUIET_INTERVAL_MS).await;
+    assert_eq!(
+        conn.recv_op(2).await["d"]["presence"]["status"],
+        "dnd",
+        "a presence set at runtime rides in every later IDENTIFY"
     );
 
     gw.disconnect().await;

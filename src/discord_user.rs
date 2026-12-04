@@ -59,8 +59,9 @@ pub struct DiscordUser {
     relationships: Arc<RwLock<Vec<Relationship>>>,
     /// Broadcast receiver for gateway events
     event_receiver: Option<broadcast::Receiver<DispatchEvent>>,
-    /// Custom status to set on connect
-    custom_status: UserStatus,
+    /// Status IDENTIFY sets; `None` keeps the account's saved status (user
+    /// tokens) or IDENTIFYs as online (bot tokens).
+    custom_status: Option<UserStatus>,
     /// Maximum number of reconnect attempts
     max_reconnect_attempts: u32,
     /// Size of the event buffer
@@ -114,7 +115,7 @@ impl DiscordUser {
             user: Arc::new(RwLock::new(None)),
             relationships: Arc::new(RwLock::new(Vec::new())),
             event_receiver: None,
-            custom_status: UserStatus::Online,
+            custom_status: None,
             max_reconnect_attempts: 5,
             event_buffer_size: 256,
             capabilities: 16381,
@@ -139,7 +140,7 @@ impl DiscordUser {
             user: Arc::new(RwLock::new(None)),
             relationships: Arc::new(RwLock::new(Vec::new())),
             event_receiver: None,
-            custom_status: UserStatus::Online,
+            custom_status: None,
             max_reconnect_attempts: 5,
             event_buffer_size: 256,
             capabilities: 16381,
@@ -149,9 +150,14 @@ impl DiscordUser {
         })
     }
 
-    /// Set custom status to use when connecting
+    /// Set the status IDENTIFY sets on every new session.
+    ///
+    /// Without it a user token's IDENTIFY carries no presence, so the session
+    /// takes the status saved in the account's settings; a bot token
+    /// IDENTIFYs as online. A status set at runtime (`set_status`,
+    /// `set_activity`) replaces it in every later IDENTIFY.
     pub fn with_status(mut self, status: UserStatus) -> Self {
-        self.custom_status = status;
+        self.custom_status = Some(status);
         self
     }
 
@@ -836,7 +842,7 @@ async fn handle_relationship_remove(
 /// Builder for creating a DiscordUser with validation
 pub struct DiscordUserBuilder {
     token: Option<String>,
-    custom_status: UserStatus,
+    custom_status: Option<UserStatus>,
     max_reconnect_attempts: u32,
     event_buffer_size: usize,
     ratelimit_callback: Option<std::sync::Arc<dyn Fn(crate::client::RatelimitInfo) + Send + Sync>>,
@@ -864,7 +870,7 @@ impl DiscordUserBuilder {
     pub fn new() -> Self {
         Self {
             token: None,
-            custom_status: UserStatus::Online,
+            custom_status: None,
             max_reconnect_attempts: 5,
             event_buffer_size: 256,
             ratelimit_callback: None,
@@ -905,9 +911,10 @@ impl DiscordUserBuilder {
         self
     }
 
-    /// Set the initial status
+    /// Set the status IDENTIFY sets. See [`DiscordUser::with_status`]; unset,
+    /// a user token keeps the account's saved status.
     pub fn status(mut self, status: UserStatus) -> Self {
-        self.custom_status = status;
+        self.custom_status = Some(status);
         self
     }
 

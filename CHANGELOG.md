@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-The REST client stops sending a request twice when the first attempt may
-already have been carried out, and its credential can be replaced while it is
-in use. Both were found auditing the crate as the transport of a dashboard
-that posts as a user account: a POST that timed out could become several
-messages, and a rotated token meant a new client and lost rate-limit state.
-
 ### Added — CLI
 
 - Linux `auth` / `auth --save` discovers the active Discord desktop token from
@@ -219,27 +213,8 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   quoted strings; quoting style and line breaks can differ from before.
   Building the CLI needs Rust 1.89 or newer.
 
-### Changed — library: when a REST request is sent again
-
-- **A POST or a PATCH is never sent again after a 5xx or a transport failure.**
-  It used to be re-sent up to five times on a 5xx, a timeout or a reset
-  connection. Discord may already have carried out the first attempt, and
-  `send_message` carries no nonce, so one call could post up to five
-  messages. GET, HEAD, OPTIONS, PUT and DELETE are still re-sent there.
-  A 429 is still waited out and re-sent for every method: Discord carried
-  nothing out.
-- **`post_multipart` is never re-sent after a transport failure**, for the
-  same reason. It is still re-sent after a 429.
-- The policy is `client::ResendPolicy`: `IdempotentOnly` (the default,
-  described above) or `Never`, which re-sends nothing and returns a 429 as
-  `DiscordError::RateLimited`, the bucket still recorded so the next request
-  waits for its reset. Set it with `DiscordHttpClient::with_resend_policy` or
-  `DiscordUserBuilder::resend_policy`.
-
 ### Changed — library: breaking
 
-- `DiscordHttpClient::token()` returns `String` instead of `&str`, because the
-  token can now be replaced while the client is shared.
 - `MessageType`, `ChannelType` and `RelationshipType` gain an `Unknown(u8)`
   variant holding a value the crate does not name, and convert with
   `From<u8>` both ways. One unknown value used to fail the whole payload: a
@@ -370,6 +345,21 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   the backoff ladder. A token hook that takes longer, such as a browser
   harvest, must raise the limit. The client build-number fetch keeps its own
   5 s limit and does not count.
+- **A user token IDENTIFYs with no presence unless a status was chosen**, so
+  the session takes the status saved in the account's settings. It always
+  sent one, `online` by default, which overrode the saved status on every new
+  session: in a recording, a client that sent none kept the account's saved
+  `idle` in all 235 session entries. `Gateway::new` and
+  `new_with_capabilities` take the status as `Option<UserStatus>`, as does
+  `IdentifyDefaults::custom_status`; `DiscordUser::new` and
+  `DiscordUserBuilder` default to `None`, and `with_status` / `status` set
+  one. A status set at runtime (`set_status`, `set_activity`) still rides in
+  every later IDENTIFY, and a bot token still IDENTIFYs as `online`. Pass
+  `Some(UserStatus::Online)` (or call `with_status`) to keep the old
+  behaviour.
+- `GatewayEvent` has the variant `Disconnected` (see "Added — library"); a
+  `match` on it without a wildcard arm needs it. The `frames()` stream now
+  carries one before `Stopped` when `disconnect()` closes a connection.
 
 ### Changed — library: bot tokens
 
@@ -432,14 +422,6 @@ expected the bot shapes.
 
 ### Fixed — library
 
-- A PUT, POST or PATCH answered 204 with an empty body no longer returns
-  `DiscordError::Json` through `put::<()>` and its siblings. Pinning a
-  message, adding a reaction and joining or adding to a thread all failed
-  this way after Discord had carried them out. An empty body now reads as
-  JSON `null`, which `()` and `Option<_>` accept.
-- A configured `content-type` header is no longer sent beside a multipart
-  request's own `multipart/form-data; boundary=…`, which made two.
-- A response body that fails to parse is logged by its length, not its text.
 - A request whose route path has a `.` or `..` segment is refused with
   `DiscordError::InvalidRequest` before anything is sent. Webhook and
   interaction tokens, invite codes and CLI arguments go into the path as
@@ -590,6 +572,15 @@ expected the bot shapes.
   longer claims that a session survives close codes 4000, 4001, 4002 and
   4005. It still RESUMEs after them, but the one RESUME recorded after a
   4002 was refused with op 9, after which the gateway IDENTIFYs.
+- A `Gateway` whose `DispatchEvent` receiver was dropped, as a caller that
+  reads only `frames()` does, logged a warning for every dispatch, thousands
+  a day, and still built each event. Dispatches are skipped while nothing
+  subscribes, with one warning per `connect()`. The `GatewayHooks` example
+  drops the receiver (`let (gateway, _) = ...`); it bound it to
+  `_dispatches`, which kept the newest events in memory, unread.
+- Docs: `Gateway` and `GatewayHooks` say that a heartbeat request (op 1) is
+  answered at once, with no hook to change it, and that the answer restarts
+  the heartbeat schedule.
 - A `GatewayEvent::Status` that does not fit a bounded `frames()` stream is
   sent again right after the `Lagged` report, or, when the report leaves no
   room for it, ahead of anything else as soon as there is. An unchanged
@@ -757,6 +748,21 @@ expected the bot shapes.
 
 ### Added — library
 
+- `GatewayEvent::Disconnected { kind, code, reason }` on the `frames()`
+  stream, sent when a connection ends, before the wait for the next connect,
+  and when a reconnect attempt fails. `DisconnectKind` says why:
+  `CloseFrame` (with its code and reason), `StreamError` (with the error),
+  `StreamEnded`, `ReconnectRequest` (op 7), `InvalidSession { resumable }`
+  (op 9), `Zombie` (a heartbeat not acknowledged), `ReadTimeout`,
+  `ConnectFailed` or `Shutdown`. A socket that failed or ended without a
+  close frame, a zombie and a read timeout used to look alike, as a
+  reconnect with `ReconnectCause::Failure` seen only in the log. The event
+  holds no URL and no token.
+- `Gateway::heartbeat_requests` counts the heartbeat requests (op 1)
+  Discord sent since `connect()`, and `Gateway::last_ack_age` is the time
+  since the last heartbeat ACK, beside `latency()`. In a recording, 28 of 34
+  closes with code 1000 came within 30 s of a heartbeat request, with the
+  last ACK 55 s to 12 min old.
 - `Gateway::session_snapshot` returns the session a RESUME would take over,
   as a `SessionSnapshot` (`session_id`, `seq`, `resume_url`), and
   `Gateway::with_session` gives one to the next `connect()`, which RESUMEs it
@@ -769,17 +775,6 @@ expected the bot shapes.
   user token. `DiscordHttpClient`'s setters for them take `&mut self`, which
   a `DiscordUser` never exposes, so they could not be set, while the docs
   said every request carried them.
-
-- `DiscordHttpClient::set_token` and `replace_headers` replace the credential
-  for every later request on the client and all its clones, keeping the
-  rate-limit buckets. `replace_headers` takes the token from the
-  `authorization` entry, as `with_headers` does, and refuses a map without
-  one.
-- `DiscordHttpClient::with_api_base` sends relative routes somewhere other
-  than `client::API_BASE` (now public): a stand-in server in a test, or a
-  recording proxy.
-- `tests/rest_loopback.rs` drives the client against a scripted HTTP server
-  on 127.0.0.1 and counts how many times each call was sent.
 - `Component::from` turns a `CreateButton` into a `Component::Button` and a
   `CreateSelectMenu` into a `Component::StringSelect`, for a `Section`
   accessory or a `Component::ActionRow`. `CreateSelectMenuOption` implements
@@ -799,6 +794,12 @@ core, caller hooks for policy, and an ordered stream of raw frames. Several
 reconnect defaults change with it; they are listed first because they alter
 observable timing for every current user. Plan and findings:
 `docs/plans/2026-10-06-gateway-transport.md`.
+
+The REST client stops sending a request twice when the first attempt may
+already have been carried out, and its credential can be replaced while it is
+in use. Both were found auditing the crate as the transport of a dashboard
+that posts as a user account: a POST that timed out could become several
+messages, and a rotated token meant a new client and lost rate-limit state.
 
 ### Changed — library: reconnect timing
 
@@ -823,6 +824,28 @@ observable timing for every current user. Plan and findings:
   is then closed keeps slowing down instead of re-IDENTIFYing every 500 ms.
   The pure planner is public as `gateway::plan_reconnect`.
 
+### Changed — library: when a REST request is sent again
+
+- **A POST or a PATCH is never sent again after a 5xx or a transport failure.**
+  It used to be re-sent up to five times on a 5xx, a timeout or a reset
+  connection. Discord may already have carried out the first attempt, and
+  `send_message` carries no nonce, so one call could post up to five
+  messages. GET, HEAD, OPTIONS, PUT and DELETE are still re-sent there.
+  A 429 is still waited out and re-sent for every method: Discord carried
+  nothing out.
+- **`post_multipart` is never re-sent after a transport failure**, for the
+  same reason. It is still re-sent after a 429.
+- The policy is `client::ResendPolicy`: `IdempotentOnly` (the default,
+  described above) or `Never`, which re-sends nothing and returns a 429 as
+  `DiscordError::RateLimited`, the bucket still recorded so the next request
+  waits for its reset. Set it with `DiscordHttpClient::with_resend_policy` or
+  `DiscordUserBuilder::resend_policy`.
+
+### Changed — library: breaking
+
+- `DiscordHttpClient::token()` returns `String` instead of `&str`, because the
+  token can now be replaced while the client is shared.
+
 ### Fixed — library
 
 - RESUME now targets READY's `resume_gateway_url` (with the base URL's query
@@ -843,6 +866,14 @@ observable timing for every current user. Plan and findings:
   `events.rs`. Named listener tasks (`tokio::task::Builder`) are now used
   only under `--cfg tokio_unstable`; without it, listeners are spawned with
   `tokio::spawn`. CI checks a dependent crate built outside the repository.
+- A PUT, POST or PATCH answered 204 with an empty body no longer returns
+  `DiscordError::Json` through `put::<()>` and its siblings. Pinning a
+  message, adding a reaction and joining or adding to a thread all failed
+  this way after Discord had carried them out. An empty body now reads as
+  JSON `null`, which `()` and `Option<_>` accept.
+- A configured `content-type` header is no longer sent beside a multipart
+  request's own `multipart/form-data; boundary=…`, which made two.
+- A response body that fails to parse is logged by its length, not its text.
 
 ### Added — library
 
@@ -860,6 +891,16 @@ observable timing for every current user. Plan and findings:
 - `Gateway::with_url` (base URL override, for tests and proxies),
   `Gateway::with_client_build_number` (pin the IDENTIFY build number instead
   of fetching it), `Gateway::identify_defaults`.
+- `DiscordHttpClient::set_token` and `replace_headers` replace the credential
+  for every later request on the client and all its clones, keeping the
+  rate-limit buckets. `replace_headers` takes the token from the
+  `authorization` entry, as `with_headers` does, and refuses a map without
+  one.
+- `DiscordHttpClient::with_api_base` sends relative routes somewhere other
+  than `client::API_BASE` (now public): a stand-in server in a test, or a
+  recording proxy.
+- `tests/rest_loopback.rs` drives the client against a scripted HTTP server
+  on 127.0.0.1 and counts how many times each call was sent.
 
 ### Known limitations
 
