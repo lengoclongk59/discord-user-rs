@@ -5,6 +5,7 @@
 //! never fetches it from discord.com.
 
 use std::{
+    collections::BTreeMap,
     io::Write,
     mem,
     sync::{
@@ -17,7 +18,8 @@ use std::{
 use discord_user::{
     gateway::{
         default_close_verdict, CloseVerdict, DisconnectKind, FrameBuffer, Gateway, GatewayEvent,
-        GatewayEvents, GatewayHooks, GatewayStatus, IdentifyDefaults, ReconnectCause,
+        GatewayEvents, GatewayHooks, GatewayStatus, GuildSubscription, IdentifyDefaults,
+        ReconnectCause,
     },
     ConnectionStage, DiscordError, DispatchEvent, ReconnectType, UserStatus,
 };
@@ -1439,6 +1441,85 @@ async fn a_session_snapshot_resumes_in_another_gateway() {
     let resume = conn.recv_op(6).await;
     assert_eq!(resume["d"]["session_id"], "sess-1");
     assert_eq!(resume["d"]["seq"], 2);
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn subscriptions_are_kept_sent_on_each_ready_and_a_4002_drops_the_last() {
+    let server = Server::bind().await;
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_hooks(Arc::new(QuickReconnect));
+    let mut events = gw.frames(FrameBuffer::Unbounded).unwrap();
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    let typing = GuildSubscription {
+        typing: true,
+        threads: true,
+        activities: true,
+        ..GuildSubscription::default()
+    };
+    let lists = GuildSubscription {
+        channels: BTreeMap::from([(9, vec![[0, 99]])]),
+        ..GuildSubscription::default()
+    };
+
+    conn.hello(QUIET_INTERVAL_MS).await;
+    conn.recv_op(2).await;
+    let early = gw.subscribe_guild(1, &typing).await;
+    assert!(
+        matches!(early, Err(DiscordError::GatewayConnection(_))),
+        "an op 37 before READY would get the connection closed: {early:?}"
+    );
+    conn.ready("sess-1", &server.bare_url()).await;
+    assert_eq!(
+        conn.recv_op(37).await["d"]["subscriptions"]["1"]["typing"],
+        true,
+        "kept, and sent once live"
+    );
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+    gw.request_lazy_guild(2, &lists).await.unwrap();
+    assert_eq!(conn.recv_op(14).await["d"]["guild_id"], "2");
+
+    conn.close(4002).await;
+    assert_eq!(next_disconnect(&mut events).await.1, Some(4002));
+    assert_eq!(
+        next_gateway_event(&mut events).await,
+        GatewayEvent::SubscriptionDropped {
+            guild_id: 2,
+            op: 14
+        },
+        "the subscription written last is blamed"
+    );
+
+    // A RESUME keeps the session, and what it was sent.
+    let mut conn = server.accept().await;
+    conn.hello(QUIET_INTERVAL_MS).await;
+    conn.recv_op(6).await;
+    conn.dispatch("RESUMED", 2, json!({})).await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+    gw.request_lazy_guild(3, &lists).await.unwrap();
+    assert_eq!(
+        conn.recv_op(14).await["d"]["guild_id"],
+        "3",
+        "guild 1's op 37 would come first had RESUMED sent it again"
+    );
+
+    // A new session gets every kept subscription, in key order.
+    conn.send(json!({ "op": 9, "d": false })).await;
+    let mut conn = server.accept().await;
+    conn.identify_and_ready("sess-2", &server.bare_url()).await;
+    assert_eq!(
+        conn.recv_op(37).await["d"]["subscriptions"]["1"]["typing"],
+        true
+    );
+    assert_eq!(
+        conn.recv_op(14).await["d"]["guild_id"],
+        "3",
+        "guild 2's dropped subscription is not sent again"
+    );
+    assert!(gw.remove_guild_subscription(3));
+    assert!(!gw.remove_guild_subscription(2));
 
     gw.disconnect().await;
 }

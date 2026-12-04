@@ -271,6 +271,9 @@ fn identify_payload(
 ///         GatewayEvent::Disconnected { kind, code, reason } => {
 ///             eprintln!("connection ended: {kind:?} {code:?} {reason}")
 ///         }
+///         GatewayEvent::SubscriptionDropped { guild_id, op } => {
+///             eprintln!("op {op} subscription of guild {guild_id} dropped after a 4002")
+///         }
 ///     }
 /// }
 /// # Ok(())

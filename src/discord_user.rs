@@ -438,6 +438,10 @@ impl DiscordUser {
         on_guild_member_remove => "GUILD_MEMBER_REMOVE", crate::typed_events::GuildMemberRemoveEvent;
         /// Register a handler for GUILD_MEMBER_UPDATE events with typed data
         on_guild_member_update => "GUILD_MEMBER_UPDATE", crate::typed_events::GuildMemberUpdateEvent;
+        /// Register a handler for GUILD_MEMBER_LIST_UPDATE events with typed
+        /// data. They arrive only for the channels a guild subscription
+        /// names; see [`Gateway::subscribe_guild`](crate::gateway::Gateway::subscribe_guild).
+        on_guild_member_list_update => "GUILD_MEMBER_LIST_UPDATE", crate::typed_events::GuildMemberListUpdateEvent;
 
         // ---- Channels ----
         /// Register a handler for CHANNEL_CREATE events with typed data
@@ -482,6 +486,10 @@ impl DiscordUser {
         on_thread_list_sync => "THREAD_LIST_SYNC", crate::typed_events::ThreadListSyncEvent;
         /// Register a handler for THREAD_MEMBER_UPDATE events with typed data
         on_thread_member_update => "THREAD_MEMBER_UPDATE", crate::typed_events::ThreadMemberUpdateEvent;
+        /// Register a handler for THREAD_MEMBER_LIST_UPDATE events with typed
+        /// data. They arrive only for the threads a guild subscription names
+        /// in `thread_member_lists`.
+        on_thread_member_list_update => "THREAD_MEMBER_LIST_UPDATE", crate::typed_events::ThreadMemberListUpdateEvent;
 
         // ---- Voice ----
         /// Register a handler for VOICE_STATE_UPDATE events with typed data

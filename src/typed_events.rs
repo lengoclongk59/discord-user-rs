@@ -887,6 +887,106 @@ pub struct ThreadMembersUpdateEvent {
     pub removed_member_ids: Option<Vec<String>>,
 }
 
+/// GUILD_MEMBER_LIST_UPDATE event data: a page of a guild's member list (the
+/// member sidebar). Sent only for the channels a subscription names, see
+/// [`Gateway::subscribe_guild`](crate::gateway::Gateway::subscribe_guild)
+/// and [`Gateway::request_lazy_guild`](crate::gateway::Gateway::request_lazy_guild).
+///
+/// `ops` edit the list by index, and a group heading takes an index like a
+/// member does.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GuildMemberListUpdateEvent {
+    pub guild_id: String,
+    /// The list: `everyone`, or a hash of the permission overwrites of the
+    /// channels that share it.
+    pub id: String,
+    #[serde(default)]
+    pub member_count: u64,
+    #[serde(default)]
+    pub online_count: u64,
+    /// The headings of the list, with their member counts.
+    #[serde(default)]
+    pub groups: Vec<MemberListGroup>,
+    #[serde(default)]
+    pub ops: Vec<MemberListOp>,
+}
+
+/// A heading of a member list: `online`, `offline` or a hoisted role's id.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MemberListGroup {
+    pub id: String,
+    #[serde(default)]
+    pub count: u64,
+}
+
+/// One edit of a member list, tagged by `op` on the wire.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "UPPERCASE")]
+pub enum MemberListOp {
+    /// The items of the index range `[start, end]`, replacing what was there.
+    Sync {
+        range: [u64; 2],
+        #[serde(default)]
+        items: Vec<MemberListItem>,
+    },
+    /// `item` goes in at `index`, moving what follows down.
+    Insert { index: u64, item: MemberListItem },
+    /// `item` replaces the one at `index`.
+    Update { index: u64, item: MemberListItem },
+    /// The item at `index` goes, moving what follows up.
+    Delete { index: u64 },
+    /// Discord no longer sends updates for `[start, end]`: the subscription
+    /// stopped covering it.
+    Invalidate { range: [u64; 2] },
+    /// An op the crate does not model, or one whose fields did not parse, as
+    /// received.
+    #[serde(untagged)]
+    Unknown(Value),
+}
+
+/// An entry of a member list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberListItem {
+    Group(MemberListGroup),
+    Member(Box<MemberListMember>),
+    /// An entry the crate does not model, or one that did not parse, as
+    /// received.
+    #[serde(untagged)]
+    Unknown(Value),
+}
+
+/// A member row of a member list.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MemberListMember {
+    #[serde(flatten)]
+    pub member: Member,
+    /// The member's status and activities. For most members of a guild, a
+    /// user session learns them only here.
+    #[serde(default)]
+    pub presence: Option<PresenceUpdateEvent>,
+}
+
+/// THREAD_MEMBER_LIST_UPDATE event data: the members of a thread, sent for a
+/// thread a subscription names in `thread_member_lists`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThreadMemberListUpdateEvent {
+    pub guild_id: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub members: Vec<ThreadMemberListMember>,
+}
+
+/// A member of a thread, as THREAD_MEMBER_LIST_UPDATE lists it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThreadMemberListMember {
+    pub user_id: String,
+    #[serde(default)]
+    pub member: Option<Member>,
+    #[serde(default)]
+    pub presence: Option<PresenceUpdateEvent>,
+}
+
 /// INVITE_CREATE event data
 #[derive(Debug, Clone, Deserialize)]
 pub struct InviteCreateEvent {
@@ -1561,6 +1661,10 @@ pub enum TypedEvent {
     SoundboardSounds(SoundboardSoundsEvent),
     /// Multiple thread members joined or left
     ThreadMembersUpdate(ThreadMembersUpdateEvent),
+    /// A page of a guild's member list, for a subscribed channel
+    GuildMemberListUpdate(GuildMemberListUpdateEvent),
+    /// The members of a subscribed thread
+    ThreadMemberListUpdate(ThreadMemberListUpdateEvent),
     /// Invite created
     InviteCreate(InviteCreateEvent),
     /// Invite deleted
@@ -1735,6 +1839,8 @@ impl TypedEvent {
             "GUILD_SOUNDBOARD_SOUNDS_UPDATE" => parse!(GuildSoundboardSoundsUpdate),
             "SOUNDBOARD_SOUNDS" => parse!(SoundboardSounds),
             "THREAD_MEMBERS_UPDATE" => parse!(ThreadMembersUpdate),
+            "GUILD_MEMBER_LIST_UPDATE" => parse!(GuildMemberListUpdate),
+            "THREAD_MEMBER_LIST_UPDATE" => parse!(ThreadMemberListUpdate),
             "INVITE_CREATE" => parse!(InviteCreate),
             "INVITE_DELETE" => parse!(InviteDelete),
             "APPLICATION_COMMAND_PERMISSIONS_UPDATE" => parse!(ApplicationCommandPermissionsUpdate),
@@ -1856,6 +1962,8 @@ impl TypedEvent {
             TypedEvent::GuildSoundboardSoundsUpdate(_) => "GUILD_SOUNDBOARD_SOUNDS_UPDATE",
             TypedEvent::SoundboardSounds(_) => "SOUNDBOARD_SOUNDS",
             TypedEvent::ThreadMembersUpdate(_) => "THREAD_MEMBERS_UPDATE",
+            TypedEvent::GuildMemberListUpdate(_) => "GUILD_MEMBER_LIST_UPDATE",
+            TypedEvent::ThreadMemberListUpdate(_) => "THREAD_MEMBER_LIST_UPDATE",
             TypedEvent::InviteCreate(_) => "INVITE_CREATE",
             TypedEvent::InviteDelete(_) => "INVITE_DELETE",
             TypedEvent::ApplicationCommandPermissionsUpdate(_) => {
@@ -2145,6 +2253,109 @@ mod tests {
             "a DM activity has no guild"
         );
         assert_eq!(activity.participants[0].user_id, "7");
+    }
+
+    #[test]
+    fn member_list_pages_parse_and_keep_what_they_do_not_model() {
+        let presence = json!({
+            "user": { "id": "7" }, "status": "idle", "processed_at_timestamp": 0,
+            "client_status": { "web": "idle" }, "activities": [], "game": null
+        });
+        let member = json!({
+            "user": { "id": "7", "username": "member7" }, "roles": ["3"], "nick": null,
+            "joined_at": "2026-01-01T00:00:00+00:00", "deaf": false, "mute": false,
+            "pending": false, "flags": 0, "presence": presence
+        });
+        let event = parse(
+            "GUILD_MEMBER_LIST_UPDATE",
+            json!({
+                "guild_id": "1", "id": "everyone", "member_count": 2, "online_count": 1,
+                "groups": [{ "id": "online", "count": 1 }, { "id": "offline", "count": 1 }],
+                "ops": [
+                    { "op": "SYNC", "range": [0, 99], "items": [
+                        { "group": { "id": "online", "count": 1 } }, { "member": member }
+                    ] },
+                    { "op": "DELETE", "index": 1 },
+                    { "op": "INSERT", "index": 1, "item": { "member": member } },
+                    { "op": "UPDATE", "index": 1, "item": { "divider": {} } },
+                    { "op": "INVALIDATE", "range": [0, 99] },
+                    { "op": "SHUFFLE", "index": 4 },
+                    { "op": "SYNC", "items": [] }
+                ]
+            }),
+        );
+        let TypedEvent::GuildMemberListUpdate(page) = event else {
+            unreachable!("parse checked the variant")
+        };
+        assert_eq!(
+            page.groups[1],
+            MemberListGroup {
+                id: "offline".to_string(),
+                count: 1
+            }
+        );
+        let ops = &page.ops;
+        assert_eq!(ops.len(), 7, "every op is kept: {ops:?}");
+        let MemberListOp::Sync {
+            range: [0, 99],
+            items,
+        } = &ops[0]
+        else {
+            panic!("expected SYNC 0-99, got {:?}", ops[0])
+        };
+        assert!(matches!(ops[1], MemberListOp::Delete { index: 1 }));
+        let MemberListOp::Insert {
+            index: 1,
+            item: MemberListItem::Member(inserted),
+        } = &ops[2]
+        else {
+            panic!("expected a member INSERT, got {:?}", ops[2])
+        };
+        let MemberListOp::Update {
+            item: MemberListItem::Unknown(divider),
+            ..
+        } = &ops[3]
+        else {
+            panic!("expected an UPDATE of an unknown item, got {:?}", ops[3])
+        };
+        assert!(matches!(
+            ops[4],
+            MemberListOp::Invalidate { range: [0, 99] }
+        ));
+        let (MemberListOp::Unknown(shuffle), MemberListOp::Unknown(no_range)) = (&ops[5], &ops[6])
+        else {
+            panic!("expected two unknown ops, got {:?}", &ops[5..])
+        };
+        assert!(matches!(&items[0], MemberListItem::Group(g) if g.id == "online"));
+        assert_eq!(inserted.member.roles, ["3"]);
+        assert_eq!(
+            inserted.presence.as_ref().map(|p| p.status.as_str()),
+            Some("idle")
+        );
+        assert_eq!(
+            *divider,
+            json!({ "divider": {} }),
+            "an unknown item is kept"
+        );
+        assert_eq!(shuffle["op"], "SHUFFLE", "an unknown op is kept");
+        assert_eq!(
+            no_range["op"], "SYNC",
+            "a known op that did not parse is kept"
+        );
+
+        let event = parse(
+            "THREAD_MEMBER_LIST_UPDATE",
+            json!({
+                "guild_id": "1", "thread_id": "5",
+                "members": [{ "user_id": "7", "member": member, "presence": presence }]
+            }),
+        );
+        let TypedEvent::ThreadMemberListUpdate(thread) = event else {
+            unreachable!("parse checked the variant")
+        };
+        assert_eq!(thread.thread_id, "5");
+        assert_eq!(thread.members[0].user_id, "7");
+        assert!(thread.members[0].member.is_some() && thread.members[0].presence.is_some());
     }
 
     #[test]

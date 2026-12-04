@@ -364,6 +364,13 @@
   crate has no zstd decoder, so a gateway built with it dropped every frame,
   HELLO included, and never IDENTIFYd. Use `CompressionKind::Zlib` (see
   "Added — library") or `None`.
+- `GatewayEvent` has the variant `SubscriptionDropped`, `TypedEvent` has
+  `GuildMemberListUpdate` and `ThreadMemberListUpdate`, and `Opcode` has
+  `LazyRequest` (14) and `GuildSubscriptionsBulk` (37) (see "Added —
+  library"); a `match` on any of them without a wildcard arm needs the new
+  arms. `Opcode::from` reads 14 and 37 as those, not as `Dispatch`, and the
+  two member-list dispatches no longer arrive as `TypedEvent::Unknown`.
+- The crate needs serde 1.0.181 or later.
 
 ### Changed — library: bot tokens
 
@@ -800,6 +807,39 @@ expected the bot shapes.
   The default stays `CompressionKind::None`. IDENTIFY still sends
   `"compress": false`, the separate per-payload flag. A stream that fails to
   inflate ends the connection with `DisconnectKind::StreamError`.
+- Guild subscriptions for user sessions: `Gateway::subscribe_guild` sends op
+  37 and `Gateway::request_lazy_guild` sends op 14, for one guild, as a
+  `GuildSubscription` (typing, threads, activities, `member_updates`,
+  member-list ranges per channel and thread member lists). The op-14 frame
+  and op 37's `typing`, `threads` and `activities` copy what Discord accepted
+  from a recorded client; op 37's other fields, sent only when set, use the
+  web client's names and were not seen live. Both refuse, with
+  `DiscordError::InvalidRequest`, what Discord answers by closing the
+  connection with 4002: more than 5 channels, or ranges that are not
+  ascending, not disjoint or wider than 100. A user session gets no guild
+  typing, member sidebar or thread member lists without them, and
+  `send_raw` was the only way to send them. The gateway keeps the latest
+  subscription per guild and opcode, sends it again after every READY (a
+  new session holds none) but not after RESUMED, and sends one asked for
+  while the connection was not live once it is; the call returns
+  `DiscordError::GatewayConnection` when the frame was not written to a
+  live connection. `Gateway::remove_guild_subscription` forgets a guild's.
+- When a connection closes with 4002 after a subscription was written on
+  it, the gateway drops the one written last and reports
+  `GatewayEvent::SubscriptionDropped { guild_id, op }` on the `frames()`
+  stream, right after the `Disconnected` event, so a rejected subscription
+  is not sent again after every READY into the same close. A 4002 names no
+  frame, so this blames the last one, as the recorded client does.
+- `GuildMemberListUpdateEvent` (GUILD_MEMBER_LIST_UPDATE, the member
+  sidebar: 17.8% of the dispatches in a recorded user session) and
+  `ThreadMemberListUpdateEvent` (THREAD_MEMBER_LIST_UPDATE), with
+  `DiscordUser::on_guild_member_list_update` and
+  `on_thread_member_list_update`. A page's `ops` are `MemberListOp`s
+  (`Sync`, `Insert`, `Update`, `Delete`, `Invalidate`) over
+  `MemberListItem`s (a `Group` heading or a `Member` with its presence); an
+  op or item the crate does not model, or one that does not parse, is kept
+  as `Unknown` with its JSON instead of failing the page. All 3,866 complete
+  pages and the 4 thread lists of the recording parse.
 
 ## 0.7.0
 

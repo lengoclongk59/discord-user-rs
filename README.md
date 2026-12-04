@@ -149,10 +149,12 @@ Events are dispatched from the gateway and consumed via typed handlers. Each `on
 | `on_channel_create/update/delete/pins_update` | `CHANNEL_*`, `CHANNEL_PINS_UPDATE` |
 | `on_guild_create/update/delete` | `GUILD_*` |
 | `on_guild_member_add/remove/update` | `GUILD_MEMBER_*` |
+| `on_guild_member_list_update` | `GUILD_MEMBER_LIST_UPDATE` (after `Gateway::subscribe_guild` or `request_lazy_guild`) |
 | `on_guild_role_create/update/delete` | `GUILD_ROLE_*` |
 | `on_guild_ban_add/remove` | `GUILD_BAN_*` |
 | `on_thread_create/update/delete/list_sync` | `THREAD_*`, `THREAD_LIST_SYNC` |
 | `on_thread_member_update` | `THREAD_MEMBER_UPDATE` |
+| `on_thread_member_list_update` | `THREAD_MEMBER_LIST_UPDATE` (for threads a subscription names) |
 | `on_user_update` | `USER_UPDATE` |
 | `on_interaction_create` | `INTERACTION_CREATE` |
 | `on_typed_event` | All events via `TypedEvent` enum |

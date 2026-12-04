@@ -42,6 +42,18 @@ pub enum GatewayEvent {
         /// connect attempt; empty otherwise.
         reason: String,
     },
+    /// The connection closed with 4002 (decode error) after a guild
+    /// subscription was written on it, and the gateway dropped the one
+    /// written last, so that no later session sends it again. A 4002 names
+    /// no frame, so this is the likeliest cause, not a certain one. Sent
+    /// right after that connection's [`GatewayEvent::Disconnected`]; send
+    /// the subscription again to keep it after all.
+    SubscriptionDropped {
+        guild_id: u64,
+        /// 37 for [`Gateway::subscribe_guild`](super::Gateway::subscribe_guild),
+        /// 14 for [`Gateway::request_lazy_guild`](super::Gateway::request_lazy_guild).
+        op: u8,
+    },
 }
 
 /// Why a connection ended, as [`GatewayEvent::Disconnected`] reports it.

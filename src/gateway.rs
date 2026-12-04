@@ -38,6 +38,8 @@ pub use self::machine::{
 use self::machine::{Action, GatewayCore};
 use self::stream::EventSink;
 pub use self::stream::{DisconnectKind, FrameBuffer, GatewayEvent, GatewayEvents, GatewayStatus};
+pub use self::subscriptions::GuildSubscription;
+use self::subscriptions::{SubscriptionKey, SubscriptionSlot};
 use crate::{
     error::{DiscordError, Result},
     events::DispatchEvent,
@@ -47,6 +49,7 @@ use crate::{
 mod hooks;
 mod machine;
 mod stream;
+mod subscriptions;
 
 /// Discord's gateway endpoint, with the web client's API version. The generic
 /// host lets Discord place each new session; a RESUME goes to READY's
@@ -170,6 +173,10 @@ pub enum Opcode {
     InvalidSession = 9,
     Hello = 10,
     HeartbeatAck = 11,
+    /// Subscribe one guild's member lists; see [`Gateway::request_lazy_guild`].
+    LazyRequest = 14,
+    /// Subscribe guilds; see [`Gateway::subscribe_guild`].
+    GuildSubscriptionsBulk = 37,
     RequestChannelInfo = 43,
 }
 
@@ -187,6 +194,8 @@ impl From<u8> for Opcode {
             9 => Opcode::InvalidSession,
             10 => Opcode::Hello,
             11 => Opcode::HeartbeatAck,
+            14 => Opcode::LazyRequest,
+            37 => Opcode::GuildSubscriptionsBulk,
             43 => Opcode::RequestChannelInfo,
             _ => Opcode::Dispatch,
         }
@@ -361,6 +370,7 @@ pub struct Gateway {
     shared: Arc<Mutex<Shared>>,
     events: Arc<Mutex<EventSlot>>,
     presence: Arc<Mutex<PresenceSlot>>,
+    subscriptions: Arc<Mutex<SubscriptionSlot>>,
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
 
@@ -423,6 +433,7 @@ impl Gateway {
                 shared: Arc::new(Mutex::new(Shared::default())),
                 events: Arc::new(Mutex::new(EventSlot::default())),
                 presence: Arc::new(Mutex::new(PresenceSlot::default())),
+                subscriptions: Arc::default(),
                 shutdown_tx: None,
             },
             event_receiver,
@@ -680,6 +691,7 @@ impl Gateway {
             shared: Arc::clone(&self.shared),
             events: Arc::clone(&self.events),
             presence: Arc::clone(&self.presence),
+            subscriptions: Arc::clone(&self.subscriptions),
         };
         tokio::spawn(supervisor.run(reader, shutdown_rx));
         // The supervisor holds the session now.
@@ -708,6 +720,8 @@ impl Gateway {
         self.shared = Arc::default();
         let taken = self.events.lock().unwrap_or_else(|e| e.into_inner()).taken;
         self.events = Arc::new(Mutex::new(EventSlot { sink: None, taken }));
+        let kept = subscriptions::lock(&self.subscriptions).carried_over();
+        self.subscriptions = Arc::new(Mutex::new(kept));
         // Closed here too: a supervisor busy in a slow `GatewayHooks::identify`
         // sees the shutdown only afterwards, and would IDENTIFY on it first.
         let open = writer.write().await.take();
@@ -960,7 +974,99 @@ impl Gateway {
         send_text(&self.writer, payload.to_string()).await
     }
 
-    /// Send raw JSON payload
+    /// Subscribe to `guild_id` with op 37 (guild subscriptions bulk), the
+    /// opcode the web client uses: typing, threads, activities, member-list
+    /// ranges and thread member lists, as `subscription` asks. See
+    /// [`GuildSubscription`] for what each field brings. `typing`, `threads`
+    /// and `activities` always go out, the shape Discord was seen to accept;
+    /// the other fields go out only when set, under the web client's names,
+    /// and were not seen live.
+    ///
+    /// The gateway keeps the subscription, replacing the guild's earlier op
+    /// 37 one, and sends it again after every READY, since a new session
+    /// holds none; a RESUME keeps what the session had. When the connection
+    /// closes with 4002 (decode error) and this was the last subscription
+    /// written on it, the gateway drops it and reports
+    /// [`GatewayEvent::SubscriptionDropped`], so it is not sent into the same
+    /// close again. [`Self::remove_guild_subscription`] forgets it.
+    ///
+    /// # Errors
+    /// [`DiscordError::InvalidRequest`] when `subscription` breaks a limit
+    /// Discord closes the connection over (see [`GuildSubscription`]); it is
+    /// not kept. [`DiscordError::GatewayConnection`] when the frame was not
+    /// written to a live connection (before READY or RESUMED, while
+    /// reconnecting, after `disconnect()`): it is kept, and goes out once
+    /// the connection is live. [`DiscordError::WebSocket`] when writing
+    /// fails; it is kept the same way.
+    pub async fn subscribe_guild(
+        &self,
+        guild_id: u64,
+        subscription: &GuildSubscription,
+    ) -> Result<()> {
+        subscription.validate()?;
+        let key = SubscriptionKey {
+            guild_id,
+            op: Opcode::GuildSubscriptionsBulk as u8,
+        };
+        self.subscribe(key, subscription.bulk_frame(guild_id)).await
+    }
+
+    /// Subscribe to `guild_id`'s member lists with op 14 (lazy guild
+    /// request): the channels' member-list ranges and the thread member
+    /// lists of `subscription`, with its typing, threads and activities
+    /// flags. The frame is the guild's whole member-list subscription: a
+    /// channel it leaves out stops getting updates (its list gets an
+    /// `INVALIDATE` op).
+    ///
+    /// Kept and sent again like [`Self::subscribe_guild`], as the guild's op
+    /// 14 subscription, beside its op 37 one.
+    ///
+    /// # Errors
+    /// As [`Self::subscribe_guild`], and
+    /// [`DiscordError::InvalidRequest`] when `member_updates` is set, which
+    /// op 14 does not carry.
+    pub async fn request_lazy_guild(
+        &self,
+        guild_id: u64,
+        subscription: &GuildSubscription,
+    ) -> Result<()> {
+        subscription.validate()?;
+        if subscription.member_updates {
+            return Err(DiscordError::InvalidRequest(
+                "op 14 has no member_updates; send it with subscribe_guild".to_string(),
+            ));
+        }
+        let key = SubscriptionKey {
+            guild_id,
+            op: Opcode::LazyRequest as u8,
+        };
+        self.subscribe(key, subscription.lazy_frame(guild_id)).await
+    }
+
+    /// Forget `guild_id`'s subscriptions, op 37 and op 14, so that no later
+    /// session sends them. Returns whether there was one. The current
+    /// session keeps what it was sent: to stop it now, first send a
+    /// [`GuildSubscription`] with nothing set.
+    pub fn remove_guild_subscription(&self, guild_id: u64) -> bool {
+        subscriptions::lock(&self.subscriptions).remove_guild(guild_id)
+    }
+
+    /// Keep `frame` as the subscription `key` and send it if the connection
+    /// is live.
+    async fn subscribe(&self, key: SubscriptionKey, frame: String) -> Result<()> {
+        subscriptions::lock(&self.subscriptions).insert(key, frame);
+        // Read after keeping it: the supervisor publishes the live stage
+        // before it flushes, so one of the two sends it.
+        if self.shared().stage != ConnectionStage::Connected {
+            return Err(DiscordError::GatewayConnection(
+                "the connection is not live; the subscription goes out once it is".to_string(),
+            ));
+        }
+        subscriptions::flush(&self.writer, &self.subscriptions).await
+    }
+
+    /// Send raw JSON payload. Nothing keeps it: a subscription sent this way
+    /// is gone with the session, unlike one from [`Self::subscribe_guild`].
     pub async fn send_raw(&self, payload: Value) -> Result<()> {
         send_text(&self.writer, payload.to_string()).await
     }
@@ -1051,6 +1157,7 @@ struct Supervisor {
     shared: Arc<Mutex<Shared>>,
     events: Arc<Mutex<EventSlot>>,
     presence: Arc<Mutex<PresenceSlot>>,
+    subscriptions: Arc<Mutex<SubscriptionSlot>>,
 }
 
 impl Supervisor {
@@ -1120,6 +1227,9 @@ impl Supervisor {
                     break 'supervisor;
                 }
                 GatewayLoopOutcome::Closed { code, reason } => {
+                    if code == Some(4002) {
+                        self.drop_rejected_subscription();
+                    }
                     if code == Some(4004) {
                         self.hooks.invalidate();
                         self.status(
@@ -1159,6 +1269,10 @@ impl Supervisor {
                 let mut slot = lock_presence(&self.presence);
                 slot.unsent = slot.presence.is_some();
             }
+            // shortcut: a subscription written just before the socket died
+            // may not have arrived, and a RESUME does not send it again; mark
+            // it unsent here if that shows up.
+            subscriptions::lock(&self.subscriptions).connection_ended();
             self.core.connection_lost(cause == ReconnectCause::Identify);
             self.publish();
 
@@ -1334,6 +1448,9 @@ impl Supervisor {
                     }
                 }
                 Action::Dispatch { event_type, data } => {
+                    if event_type == "READY" {
+                        subscriptions::lock(&self.subscriptions).session_started();
+                    }
                     // A frames()-only caller drops the receiver: skip the
                     // event, and say so once rather than per dispatch.
                     if self.event_sender.receiver_count() == 0 {
@@ -1359,6 +1476,7 @@ impl Supervisor {
         }
         self.publish();
         self.flush_presence().await;
+        self.flush_subscriptions().await;
         None
     }
 
@@ -1401,6 +1519,37 @@ impl Supervisor {
             error!(error = %e, "Failed to send the presence update");
             lock_presence(&self.presence).unsent = true;
         }
+    }
+
+    /// Send the subscriptions this session has not been sent, once the
+    /// connection is live: all of them after READY, and the ones asked for
+    /// while it was not live.
+    async fn flush_subscriptions(&self) {
+        if self.core.stage() != ConnectionStage::Connected
+            || !subscriptions::lock(&self.subscriptions).has_unsent()
+        {
+            return;
+        }
+        if let Err(e) = subscriptions::flush(&self.writer, &self.subscriptions).await {
+            error!(error = %e, "Failed to send a guild subscription");
+        }
+    }
+
+    /// After a close with 4002, drop the subscription written last on the
+    /// connection, if any, and report it.
+    fn drop_rejected_subscription(&self) {
+        let Some(key) = subscriptions::lock(&self.subscriptions).drop_rejected() else {
+            return;
+        };
+        warn!(
+            guild_id = key.guild_id,
+            op = key.op,
+            "Close 4002 after a guild subscription; dropped it so it is not sent again"
+        );
+        self.emit(GatewayEvent::SubscriptionDropped {
+            guild_id: key.guild_id,
+            op: key.op,
+        });
     }
 
     /// The wait before the next connect, from the caller's pacing hook.
