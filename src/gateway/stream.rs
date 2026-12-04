@@ -50,8 +50,8 @@ pub enum DisconnectKind {
     /// Discord, or something on the way, sent a close frame.
     CloseFrame,
     /// The socket failed (a reset, a TLS or protocol error) without a close
-    /// frame. Browser and Node clients report this and
-    /// [`Self::StreamEnded`] as close code 1006.
+    /// frame, or its `zlib-stream` could not be inflated. Browser and Node
+    /// clients report this and [`Self::StreamEnded`] as close code 1006.
     StreamError,
     /// The socket ended without a close frame.
     StreamEnded,

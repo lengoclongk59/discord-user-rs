@@ -5,6 +5,8 @@
 //! never fetches it from discord.com.
 
 use std::{
+    io::Write,
+    mem,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -19,6 +21,8 @@ use discord_user::{
     },
     ConnectionStage, DiscordError, DispatchEvent, ReconnectType, UserStatus,
 };
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use futures::{future::BoxFuture, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::{
@@ -82,7 +86,11 @@ impl Server {
         .await
         .unwrap();
         let uri = seen.lock().unwrap().clone();
-        Some(Conn { ws, uri })
+        // Like Discord, compress what the client asked to have compressed.
+        let zlib = uri
+            .contains("compress=zlib-stream")
+            .then(|| ZlibEncoder::new(Vec::new(), Compression::default()));
+        Some(Conn { ws, uri, zlib })
     }
 }
 
@@ -105,14 +113,27 @@ struct Conn {
     ws: WebSocketStream<TcpStream>,
     /// Path and query the client asked for.
     uri: String,
+    /// The connection's `zlib-stream`, when the client asked for one.
+    zlib: Option<ZlibEncoder<Vec<u8>>>,
 }
 
 impl Conn {
     async fn send(&mut self, frame: Value) {
-        self.ws
-            .send(Message::Text(frame.to_string().into()))
-            .await
-            .unwrap();
+        let message = self.encode(&frame);
+        self.ws.send(message).await.unwrap();
+    }
+
+    /// `frame` as Discord sends it on this connection: as text, or as the
+    /// next message of the `zlib-stream`.
+    fn encode(&mut self, frame: &Value) -> Message {
+        let text = frame.to_string();
+        let Some(zlib) = &mut self.zlib else {
+            return Message::Text(text.into());
+        };
+        zlib.write_all(text.as_bytes()).unwrap();
+        // A sync flush, which ends the message with 00 00 ff ff.
+        zlib.flush().unwrap();
+        Message::Binary(mem::take(zlib.get_mut()).into())
     }
 
     async fn hello(&mut self, interval_ms: u64) {
@@ -273,6 +294,56 @@ async fn op_7_reconnects_and_resumes() {
     assert_eq!(resume["d"]["session_id"], "sess-1");
     assert_eq!(resume["d"]["seq"], 5);
     assert_eq!(resume["d"]["token"], TOKEN);
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn zlib_stream_is_inflated_with_a_fresh_context_on_each_connection() {
+    let server = Server::bind().await;
+    let resume_server = Server::bind().await;
+    let (mut gw, mut rx) = gateway(&format!("{}&compress=zlib-stream", server.url));
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+
+    // HELLO arrives in two binary frames; only the second completes it.
+    let hello = json!({ "op": 10, "d": { "heartbeat_interval": QUIET_INTERVAL_MS } });
+    let Message::Binary(hello) = conn.encode(&hello) else {
+        panic!("the server compresses what the client asked it to");
+    };
+    let (head, tail) = hello.split_at(hello.len() / 2);
+    for half in [head, tail] {
+        conn.ws
+            .send(Message::Binary(half.to_vec().into()))
+            .await
+            .unwrap();
+    }
+    let identify = conn.recv_op(2).await;
+    assert_eq!(
+        identify["d"]["compress"], false,
+        "transport compression is not per-payload compression"
+    );
+    conn.ready("sess-1", &resume_server.bare_url()).await;
+    conn.dispatch("MESSAGE_CREATE", 5, json!({ "id": "10" }))
+        .await;
+    let order: Vec<String> = [
+        next_event(&mut rx).await,
+        next_event(&mut rx).await,
+        next_event(&mut rx).await,
+    ]
+    .into_iter()
+    .map(|e| e.event_type)
+    .collect();
+    assert_eq!(order, ["READY", "CACHE_READY", "MESSAGE_CREATE"]);
+
+    conn.send(json!({ "op": 7, "d": null })).await;
+
+    // The RESUME host starts a new stream, which the old context cannot read.
+    let mut conn = resume_server.accept().await;
+    assert_eq!(conn.uri, "/?encoding=json&v=9&compress=zlib-stream");
+    conn.hello(QUIET_INTERVAL_MS).await;
+    let resume = conn.recv_op(6).await;
+    assert_eq!(resume["d"]["seq"], 5);
 
     gw.disconnect().await;
 }

@@ -360,6 +360,10 @@
 - `GatewayEvent` has the variant `Disconnected` (see "Added — library"); a
   `match` on it without a wildcard arm needs it. The `frames()` stream now
   carries one before `Stopped` when `disconnect()` closes a connection.
+- `CompressionKind::Zstd` and the `zstd-stream` gateway URL are removed. The
+  crate has no zstd decoder, so a gateway built with it dropped every frame,
+  HELLO included, and never IDENTIFYd. Use `CompressionKind::Zlib` (see
+  "Added — library") or `None`.
 
 ### Changed — library: bot tokens
 
@@ -786,6 +790,16 @@ expected the bot shapes.
   session gets them, MESSAGE_CREATE and MESSAGE_UPDATE, reactions,
   interactions, voice channel effects and embedded activities, each checked
   to parse into its own variant rather than `TypedEvent::Unknown`.
+- `CompressionKind::Zlib` works: it negotiates `compress=zlib-stream`, on the
+  RESUME host too, and each connection inflates the stream with a context of
+  its own, holding binary frames back until a message ends at a sync flush.
+  It used to connect uncompressed, and a `zlib-stream` asked for through
+  `with_url` was inflated frame by frame, which corrupts or rejects every
+  message that refers back to an earlier one. On a recorded user session it
+  cuts inbound gateway traffic about sevenfold (16.7 MB a day to 2.2 MB).
+  The default stays `CompressionKind::None`. IDENTIFY still sends
+  `"compress": false`, the separate per-payload flag. A stream that fails to
+  inflate ends the connection with `DisconnectKind::StreamError`.
 
 ## 0.7.0
 

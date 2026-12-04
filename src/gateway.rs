@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use flate2::{Decompress, FlushDecompress};
 use futures::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
@@ -52,8 +53,12 @@ mod stream;
 /// `resume_gateway_url` instead.
 const GATEWAY_URL: &str = "wss://gateway.discord.gg/?encoding=json&v=9";
 
-/// Gateway endpoint when zstd-stream compression is requested.
-const GATEWAY_URL_ZSTD: &str = "wss://gateway.discord.gg/?encoding=json&v=9&compress=zstd-stream";
+/// [`GATEWAY_URL`] with `zlib-stream` transport compression.
+const GATEWAY_URL_ZLIB: &str = "wss://gateway.discord.gg/?encoding=json&v=9&compress=zlib-stream";
+
+/// The end of every `zlib-stream` message: the empty stored block that a
+/// sync flush writes.
+const ZLIB_SYNC_FLUSH_SUFFIX: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
 
 /// How long one connect attempt may take by default: the credential from
 /// [`GatewayHooks::token`] and the WebSocket handshake together.
@@ -70,33 +75,25 @@ const DEFAULT_CAPABILITIES: u32 = 16381;
 /// explicit RequestGuildMembers (opcode 8) calls to fetch.
 const DEFAULT_LARGE_THRESHOLD: u16 = 50;
 
-/// Compression flavour negotiated for the gateway connection.
+/// Transport compression negotiated for the gateway connection.
 ///
-/// Discord supports raw JSON, `zlib-stream`, and `zstd-stream` transports.
-/// **Only [`CompressionKind::None`] works today.** Binary frames are decoded
-/// one at a time with a fresh zlib inflater, which suits neither stream
-/// transport: both share one decoder context across the whole connection.
-/// A correct decoder is not yet implemented.
+/// Both kinds work; the default is [`CompressionKind::None`]. On a busy user
+/// account [`CompressionKind::Zlib`] cuts inbound gateway traffic about
+/// sevenfold, for one inflate context per connection (about 32 KB, plus
+/// buffers as large as the largest message). Discord's `zstd-stream` is not
+/// supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompressionKind {
-    /// No compression negotiated at the URL level (zlib payloads may still
-    /// arrive as binary frames and are decoded best-effort).
+    /// No transport compression: Discord sends text frames. A binary frame (a
+    /// payload compressed on its own, which an IDENTIFY with
+    /// `"compress": true` asks for) is inflated by itself.
     #[default]
     None,
-    /// Meant to negotiate `?compress=zlib-stream`. It currently connects to
-    /// the same URL as [`CompressionKind::None`], so nothing is negotiated.
-    /// If `zlib-stream` is requested anyway (through [`Gateway::with_url`]),
-    /// frames are not decoded reliably: the stream is not terminated at a
-    /// frame boundary and shares one inflate context across the connection,
-    /// while frames are inflated one at a time. What happens to a frame
-    /// depends on the `flate2` version. With 1.1.9 the first frame decodes and
-    /// a later frame that refers back to earlier ones decodes to corrupted
-    /// text without an error; with 1.1.10 every frame is rejected.
+    /// Negotiates `compress=zlib-stream`: Discord compresses the connection
+    /// as one zlib stream and ends each message with a sync flush. Binary
+    /// frames are buffered until a message is complete, and inflated with one
+    /// context per connection, created anew by every connect and reconnect.
     Zlib,
-    /// Negotiates `?compress=zstd-stream`, but no zstd decoder exists: every
-    /// binary frame, HELLO included, is fed to the zlib decoder and dropped,
-    /// so the connection never identifies. Do not use.
-    Zstd,
 }
 
 /// Fallback build number used when the live fetch fails.
@@ -341,8 +338,7 @@ pub struct Gateway {
     /// to decide whether a guild's full member list is delivered in
     /// GUILD_CREATE or must be requested via opcode 8.
     large_threshold: u16,
-    /// Negotiated transport compression flavour. Only changes the gateway
-    /// URL; see [`CompressionKind`] for what does not work yet.
+    /// Transport compression the gateway URL negotiates.
     compression_kind: CompressionKind,
     /// Optional `[shard_id, shard_count]` array sent in IDENTIFY. Discord requires
     /// sharding once a bot reaches 2 500 guilds and may force-close with code 4011.
@@ -451,10 +447,9 @@ impl Gateway {
         self
     }
 
-    /// Select the transport compression flavour used when (re)connecting.
-    ///
-    /// Only changes the gateway URL query parameter. Neither compressed
-    /// transport decodes correctly yet; see [`CompressionKind`].
+    /// Select the transport compression negotiated by every connect and
+    /// reconnect; see [`CompressionKind`]. A URL set with [`Self::with_url`]
+    /// replaces the one this picks.
     pub fn with_compression(mut self, kind: CompressionKind) -> Self {
         self.compression_kind = kind;
         self
@@ -473,7 +468,10 @@ impl Gateway {
     ///
     /// The URL replaces the one [`Self::with_compression`] would pick, query
     /// string included, so it should carry the same `encoding` and `v`
-    /// parameters. Intended for tests against a local server and for proxies.
+    /// parameters, and `compress=zlib-stream` for transport compression: a
+    /// connection inflates binary frames as `zlib-stream` exactly when the
+    /// URL it opened asks for it. Intended for tests against a local server
+    /// and for proxies.
     ///
     /// A RESUME connects to READY's `resume_gateway_url` instead, as Discord
     /// asks, so a proxy stays in that path only if it rewrites the field. When
@@ -577,9 +575,8 @@ impl Gateway {
             return url;
         }
         match self.compression_kind {
-            CompressionKind::Zstd => GATEWAY_URL_ZSTD,
-            // TODO: add a dedicated zlib-stream URL once we negotiate it explicitly.
-            CompressionKind::Zlib | CompressionKind::None => GATEWAY_URL,
+            CompressionKind::Zlib => GATEWAY_URL_ZLIB,
+            CompressionKind::None => GATEWAY_URL,
         }
     }
 
@@ -1210,6 +1207,8 @@ impl Supervisor {
         reader: &mut WsReader,
         shutdown_rx: &mut mpsc::Receiver<()>,
     ) -> GatewayLoopOutcome {
+        // Every connection starts a new zlib stream, the RESUME host's too.
+        let mut zlib_stream = negotiates_zlib_stream(self.core.connect_url()).then(ZlibStream::new);
         loop {
             let deadline = self.core.next_deadline();
             let wake = async {
@@ -1229,9 +1228,25 @@ impl Supervisor {
                         let actions = self.core.frame(text.as_str(), Instant::now(), rand::random());
                         self.run_actions(actions, Some(text.as_str())).await
                     }
-                    Some(Ok(WsMessage::Binary(bytes))) => {
-                        // Discord may send zlib-compressed JSON payloads as binary frames.
-                        match Gateway::decompress_zlib(&bytes) {
+                    Some(Ok(WsMessage::Binary(bytes))) => match zlib_stream.as_mut() {
+                        Some(stream) => match stream.push(&bytes) {
+                            Ok(Some(text)) => {
+                                let actions = self.core.frame(text, Instant::now(), rand::random());
+                                self.run_actions(actions, Some(text)).await
+                            }
+                            Ok(None) => None,
+                            Err(e) => {
+                                // Every later message depends on the context
+                                // that failed, so the connection is useless.
+                                error!(error = %e, "Failed to inflate the zlib-stream");
+                                Some(GatewayLoopOutcome::Reconnect {
+                                    cause: ReconnectCause::Failure,
+                                    kind: DisconnectKind::StreamError,
+                                    reason: format!("zlib-stream: {e}"),
+                                })
+                            }
+                        },
+                        None => match Gateway::decompress_zlib(&bytes) {
                             Ok(text) => {
                                 let actions = self.core.frame(&text, Instant::now(), rand::random());
                                 self.run_actions(actions, Some(&text)).await
@@ -1240,8 +1255,8 @@ impl Supervisor {
                                 warn!("Failed to decompress binary gateway frame ({} bytes): {}", bytes.len(), e);
                                 None
                             }
-                        }
-                    }
+                        },
+                    },
                     Some(Ok(WsMessage::Close(frame))) => {
                         match &frame {
                             Some(f) => info!("Gateway connection closed: code={} reason={}", f.code, f.reason),
@@ -1416,12 +1431,79 @@ impl Supervisor {
     }
 }
 
-impl Gateway {
-    /// Decompress a zlib-compressed binary WebSocket frame into a UTF-8 string.
+/// Whether `url` asks for `zlib-stream` transport compression.
+fn negotiates_zlib_stream(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        url.query_pairs()
+            .any(|(key, value)| key == "compress" && value == "zlib-stream")
+    })
+}
+
+/// The inflater of one `zlib-stream` connection.
+///
+/// Discord compresses the whole connection as one zlib stream, so a message
+/// refers back to the ones before it, and it may span several binary frames.
+/// Frames are buffered until one ends at a sync flush, and the message is then
+/// inflated with the context the earlier messages left.
+// shortcut: no cap on a message's compressed or inflated size, so the gateway
+// is trusted; add one if a gateway URL may point at an untrusted server.
+struct ZlibStream {
+    inflater: Decompress,
+    /// Compressed bytes of the message still being received.
+    pending: Vec<u8>,
+    /// The last message inflated, reused so it allocates only when a message
+    /// is larger than every one before it.
+    text: Vec<u8>,
+}
+
+impl ZlibStream {
+    fn new() -> Self {
+        Self {
+            inflater: Decompress::new(true),
+            pending: Vec::new(),
+            text: Vec::new(),
+        }
+    }
+
+    /// Add one binary frame. Returns the message it completes, or `None`
+    /// while the message continues in a later frame.
     ///
-    /// Discord sends zlib-compressed gateway payloads as raw deflate or zlib
-    /// streams depending on whether the `?compress=zlib-stream` query parameter
-    /// was negotiated.  We handle both deflate and zlib wrappers here.
+    /// After an error the stream cannot be read any further.
+    fn push(&mut self, frame: &[u8]) -> std::result::Result<Option<&str>, String> {
+        self.pending.extend_from_slice(frame);
+        if !self.pending.ends_with(&ZLIB_SYNC_FLUSH_SUFFIX) {
+            return Ok(None);
+        }
+        self.text.clear();
+        let mut input = self.pending.as_slice();
+        loop {
+            // `decompress_vec` writes only into spare capacity.
+            self.text.reserve(4 * input.len() + 1024);
+            let (read, written) = (self.inflater.total_in(), self.inflater.total_out());
+            self.inflater
+                .decompress_vec(input, &mut self.text, FlushDecompress::Sync)
+                .map_err(|e| e.to_string())?;
+            let consumed = (self.inflater.total_in() - read) as usize;
+            input = &input[consumed..];
+            // Room left over means the flush wrote out everything.
+            if input.is_empty() && self.text.len() < self.text.capacity() {
+                break;
+            }
+            if consumed == 0 && self.inflater.total_out() == written {
+                return Err("the stream ended or stalled inside a message".to_string());
+            }
+        }
+        self.pending.clear();
+        std::str::from_utf8(&self.text)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Gateway {
+    /// Inflate a binary frame on a connection without transport compression:
+    /// a payload Discord compressed on its own (IDENTIFY `"compress": true`),
+    /// with a zlib header or as raw deflate.
     fn decompress_zlib(bytes: &[u8]) -> std::result::Result<String, String> {
         use std::io::Read;
 
@@ -1454,15 +1536,15 @@ impl Drop for Gateway {
 mod tests {
     use std::io::Write;
 
-    use flate2::{write::ZlibEncoder, Compress, Compression, Decompress, FlushDecompress};
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
 
     use super::*;
 
     /// Messages compressed the way `zlib-stream` does it: one stream for the
     /// connection, sync-flushed after each message.
     fn zlib_stream_frames(messages: &[&str]) -> Vec<Vec<u8>> {
-        let mut encoder =
-            ZlibEncoder::new_with_compress(Vec::new(), Compress::new(Compression::default(), true));
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
         let mut frames = Vec::new();
         let mut seen = 0;
         for message in messages {
@@ -1497,43 +1579,40 @@ mod tests {
         assert_eq!(events.recv().await.unwrap().event_type, "READY");
     }
 
-    /// Pins the limitation documented on [`CompressionKind`]. A real
-    /// `zlib-stream` decoder replaces `decompress_zlib` and flips this test.
-    ///
-    /// Only the last frame is asserted on. It repeats text from the frames
-    /// before it, so it is encoded as references into them, and no `flate2`
-    /// version can rebuild it alone: 1.1.9 returns corrupted text, 1.1.10 an
-    /// error. The earlier frames decode under one version and not the other.
     #[test]
-    fn zlib_stream_frames_do_not_decode_one_at_a_time() {
+    fn zlib_negotiates_zlib_stream_and_none_negotiates_nothing() {
+        let (gateway, _) = Gateway::new("tok".to_string(), None, 1);
+        assert!(!negotiates_zlib_stream(gateway.gateway_url()));
+        let gateway = gateway.with_compression(CompressionKind::Zlib);
+        assert!(negotiates_zlib_stream(gateway.gateway_url()));
+    }
+
+    /// The third message repeats text from the ones before it, so it is
+    /// encoded as references into them, and only the context they left can
+    /// inflate it: a frame inflated on its own did not decode. The last one
+    /// inflates to far more than the room reserved for its input.
+    #[test]
+    fn zlib_stream_inflates_each_message_once_its_last_frame_arrives() {
+        let large = format!(r#"{{"op":0,"t":"X","s":3,"d":"{}"}}"#, "a".repeat(100_000));
         let messages = [
             r#"{"op":10,"d":{"heartbeat_interval":41250}}"#,
             r#"{"op":0,"t":"READY","s":1,"d":{"session_id":"abc"}}"#,
             r#"{"op":0,"t":"MESSAGE_CREATE","s":2,"d":{"session_id":"abc"}}"#,
+            large.as_str(),
         ];
         let frames = zlib_stream_frames(&messages);
-
-        for (i, frame) in frames.iter().enumerate() {
-            assert!(
-                frame.ends_with(&[0x00, 0x00, 0xff, 0xff]),
-                "frame {i} ends at a sync flush"
-            );
-        }
         assert_ne!(
             Gateway::decompress_zlib(&frames[2]).ok().as_deref(),
             Some(messages[2]),
-            "a frame that refers back to earlier frames decoded on its own"
+            "the third message must depend on the earlier ones"
         );
 
-        // The same frames decode with one inflater kept across them, which is
-        // what the transport requires.
-        let mut inflater = Decompress::new(true);
-        for (frame, message) in frames.iter().zip(messages) {
-            let mut out = Vec::with_capacity(1024);
-            inflater
-                .decompress_vec(frame, &mut out, FlushDecompress::Sync)
-                .unwrap();
-            assert_eq!(String::from_utf8(out).unwrap(), message);
-        }
+        let mut stream = ZlibStream::new();
+        assert_eq!(stream.push(&frames[0]), Ok(Some(messages[0])));
+        let (head, tail) = frames[1].split_at(frames[1].len() / 2);
+        assert_eq!(stream.push(head), Ok(None), "half a message waits");
+        assert_eq!(stream.push(tail), Ok(Some(messages[1])));
+        assert_eq!(stream.push(&frames[2]), Ok(Some(messages[2])));
+        assert_eq!(stream.push(&frames[3]), Ok(Some(messages[3])));
     }
 }

@@ -213,6 +213,6 @@ The archive path is `--db`, then `$DISCORD_DB`, then `~/.discord/discord.db` (`%
 
 ## Notes
 
-- **Gateway:** Discord API v9, gateway `wss://gateway.discord.gg` (a RESUME goes to the `resume_gateway_url` READY names). The client build number is fetched from Discord's login page at connect time and falls back to a built-in value if that fails. Compressed transports (`zlib-stream`, `zstd-stream`) are not supported: the gateway runs uncompressed.
+- **Gateway:** Discord API v9, gateway `wss://gateway.discord.gg` (a RESUME goes to the `resume_gateway_url` READY names). The client build number is fetched from Discord's login page at connect time and falls back to a built-in value if that fails. The gateway runs uncompressed by default; `Gateway::with_compression(CompressionKind::Zlib)` negotiates `zlib-stream` transport compression. `zstd-stream` is not supported.
 - **HTTP:** Parses `X-RateLimit-*` headers and makes at most 5 attempts per request. A 429 is waited out and re-sent; after a 5xx or transport failure only idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE) are re-sent, so a POST or PATCH is never sent twice (`ResendPolicy`). User-Agent mimics Chrome.
 - **Logging:** Uses the `tracing` crate. Initialize a subscriber (e.g. `tracing-subscriber`) to see logs.
