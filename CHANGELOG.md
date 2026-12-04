@@ -371,6 +371,14 @@
   arms. `Opcode::from` reads 14 and 37 as those, not as `Dispatch`, and the
   two member-list dispatches no longer arrive as `TypedEvent::Unknown`.
 - The crate needs serde 1.0.181 or later.
+- `TypedEvent` has the variant `UserGuildSettingsUpdate`; a `match` on it
+  without a wildcard arm needs it. `ReadyEvent` has `presences`,
+  `user_guild_settings` and `read_state`, `MessageUpdateEvent` has `message`,
+  and `Message` has `channel_type` (see "Added — library"), so a struct
+  literal of any of them must set them. `MessageUpdateEvent::deserialize`
+  called as an inherent function reads the update's own fields and leaves
+  `message` `None`; parse the event through `Deserialize`
+  (`serde_json::from_value`, `TypedEvent::from_raw`) to get it.
 
 ### Changed — library: bot tokens
 
@@ -430,6 +438,11 @@ expected the bot shapes.
   `nonce`, and `application_id` and `interaction_type` are empty and 0 when
   absent. The event was always `TypedEvent::Unknown`, and
   `on_interaction_create` logged a deserialize warning instead of firing.
+- GENERIC_PUSH_NOTIFICATION_SENT parses. Its payload sends every scalar as
+  a string, `channel_type` `"1"` among them, and the message type under
+  `message_type_`, so the event was always `TypedEvent::Unknown` (with a
+  warning). `channel_type` and `message_type` read a string or an integer,
+  and `message_type` reads either key.
 
 ### Fixed — library
 
@@ -840,6 +853,50 @@ expected the bot shapes.
   op or item the crate does not model, or one that does not parse, is kept
   as `Unknown` with its JSON instead of failing the page. All 3,866 complete
   pages and the 4 thread lists of the recording parse.
+- `MessageUpdateEvent::message` holds the whole edited message. All 8,419
+  MESSAGE_UPDATEs of a recorded user session were whole messages, of which
+  the typed event kept eight fields and dropped the type, flags, components,
+  thread, reference, mentions and member. An update that is not a whole
+  message, such as an embed added to a link, still parses, with `message`
+  `None`. The cache now parses each MESSAGE_CREATE and MESSAGE_UPDATE once,
+  taking the author from the message instead of parsing it again.
+- `ReadyEvent::presences` holds the friends' statuses READY carries (11 to
+  17 per READY in a recorded session; in 18 of its 29 sessions the guildless
+  PRESENCE_UPDATEs that followed never covered half of them), as
+  `PresenceUpdateEvent`s without `guild_id`. A READY carries them for
+  IDENTIFY capabilities 0; the default capabilities move them to
+  READY_SUPPLEMENTAL's `merged_presences`. `ReadyEvent::user_guild_settings`
+  holds the per-guild notification settings as received, and
+  `TypedEvent::UserGuildSettingsUpdate` carries their changes as received;
+  that event used to be `TypedEvent::Unknown`. `ReadyEvent::read_state` is a
+  `ReadState` (`version`, `partial`, and `ReadStateEntry`s with `id`,
+  `read_state_type`, `last_message_id` and `mention_count`), read from the
+  versioned object the default capabilities ask for or from the plain array
+  sent without them. A `read_state` that does not parse is logged and left
+  `None` instead of failing READY.
+- `Message::channel_type` (gateway messages carry it; in the recording 69% of
+  created and 86% of updated messages were in threads) and
+  `Message::thread_id()`, the thread a message announces or starts: a type 18
+  notice's `message_reference.channel_id` (its own id is not always the
+  thread's), a type 21 starter's `channel_id`, or the `thread` of the message
+  a thread was started from. `is_reply()` still goes by the type, since
+  thread notices, pins, crossposts and forwards carry `message_reference`
+  too; its docs point to `message_reference` for a reply's target.
+- `DiscordUser::on_typed_event_ordered` registers a typed handler that runs
+  inside the dispatch, in gateway order, as the collectors' listeners do.
+  The `on_*` handlers each run on their own task, so two events on one
+  message that arrive milliseconds apart (in a recording, 44 create-then-edit
+  and 273 edit-then-edit pairs within 5 ms) could reach them in either order.
+  An ordered handler holds up later events while it runs, so it must return
+  at once.
+- `SlashCommandOps::invoke_application_command` runs a slash command as the
+  user, as the Discord client does: `POST /interactions` with a type 2 body
+  carrying the application, guild, channel, the gateway session's id
+  (`Gateway::session_snapshot`), the caller's `data` and a fresh snowflake
+  nonce. It resolves to the INTERACTION_SUCCESS (`Ok`) or INTERACTION_FAILURE
+  (`Err`, with its `reason_code`) carrying that nonce, whether that arrives
+  before or after INTERACTION_CREATE or the POST's answer, and fails with
+  `DiscordError::Timeout` when neither arrives in time.
 
 ## 0.7.0
 

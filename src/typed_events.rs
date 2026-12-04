@@ -38,6 +38,108 @@ pub struct ReadyEvent {
     /// Partial application object with id and flags (present for bot accounts)
     #[serde(default)]
     pub application: Option<PartialApplication>,
+    /// The statuses of the user's friends, without `guild_id`, when READY
+    /// carries them, as it does for IDENTIFY capabilities 0. With the default
+    /// capabilities they come in READY_SUPPLEMENTAL's `merged_presences`
+    /// instead. Later, only guildless PRESENCE_UPDATEs change them, and those
+    /// cover few friends for a long time.
+    #[serde(default)]
+    pub presences: Vec<PresenceUpdateEvent>,
+    /// The user's per-guild notification settings (mutes, opt-ins), as
+    /// received. USER_GUILD_SETTINGS_UPDATE carries later changes.
+    #[serde(default)]
+    pub user_guild_settings: Option<Value>,
+    /// Where the user has read up to in each channel (user sessions). `None`
+    /// when READY has none, or when it does not parse, which is logged rather
+    /// than failing READY.
+    #[serde(default, deserialize_with = "read_state_or_none")]
+    pub read_state: Option<ReadState>,
+}
+
+/// READY's `read_state`: where the user has read up to, per channel.
+///
+/// With the default capabilities (bit 2, VERSIONED_READ_STATES) Discord sends
+/// `{ version, partial, entries }`. Without it, it sends the entries alone,
+/// which read here as `version` `None` and `partial` false.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(from = "ReadStateWire")]
+pub struct ReadState {
+    /// The read-state version, as MESSAGE_ACK's `version` counts it.
+    pub version: Option<u64>,
+    /// Whether `entries` holds only some of the read states.
+    pub partial: bool,
+    pub entries: Vec<ReadStateEntry>,
+}
+
+/// The two wire shapes of [`ReadState`].
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReadStateWire {
+    Entries(Vec<ReadStateEntry>),
+    Versioned {
+        #[serde(default)]
+        version: Option<u64>,
+        #[serde(default)]
+        partial: bool,
+        #[serde(default)]
+        entries: Vec<ReadStateEntry>,
+    },
+}
+
+impl From<ReadStateWire> for ReadState {
+    fn from(wire: ReadStateWire) -> Self {
+        match wire {
+            ReadStateWire::Entries(entries) => Self {
+                version: None,
+                partial: false,
+                entries,
+            },
+            ReadStateWire::Versioned {
+                version,
+                partial,
+                entries,
+            } => Self {
+                version,
+                partial,
+                entries,
+            },
+        }
+    }
+}
+
+/// One entry of [`ReadState`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReadStateEntry {
+    /// The channel's id; for a `read_state_type` other than 0, the id of what
+    /// that read state tracks.
+    pub id: String,
+    /// 0 for a channel. Versioned read states also track other things, such
+    /// as guild events, under other values.
+    #[serde(default)]
+    pub read_state_type: u8,
+    /// The last message read in the channel; `None` when none was.
+    #[serde(default)]
+    pub last_message_id: Option<String>,
+    /// Unread mentions in the channel; for a DM, unread messages.
+    #[serde(default)]
+    pub mention_count: u32,
+}
+
+/// Reads READY's `read_state`, or `None` with a warning when it does not
+/// parse: an unexpected read-state shape must not cost the whole READY.
+fn read_state_or_none<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ReadState>, D::Error> {
+    let Some(value) = Option::<Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match serde_json::from_value(value) {
+        Ok(read_state) => Ok(Some(read_state)),
+        Err(error) => {
+            tracing::warn!(error = %error, "READY read_state did not parse; left out");
+            Ok(None)
+        }
+    }
 }
 
 /// RESUMED event data — sent after a successful session resume.
@@ -54,8 +156,18 @@ pub struct MessageCreateEvent {
     pub message: Message,
 }
 
-/// MESSAGE_UPDATE event data
+/// MESSAGE_UPDATE event data.
+///
+/// Discord sends the whole edited message, which `message` holds with every
+/// field a [`Message`] has (type, flags, components, thread, reference, ...).
+/// An update without the fields a whole message requires, such as an embed
+/// added to a link, still parses: then `message` is `None` and only the
+/// fields below say what changed. Parse it through [`Deserialize`]; the
+/// inherent `MessageUpdateEvent::deserialize` reads the fields below only.
 #[derive(Debug, Clone, Deserialize)]
+// Derives the field parse as an inherent `deserialize`, which the
+// `Deserialize` impl below runs beside the whole-message parse.
+#[serde(remote = "Self")]
 pub struct MessageUpdateEvent {
     pub id: String,
     pub channel_id: String,
@@ -78,6 +190,19 @@ pub struct MessageUpdateEvent {
     /// A forward's copy of its source message.
     #[serde(default)]
     pub message_snapshots: Option<Vec<MessageSnapshot>>,
+    /// The whole message, when the update carries one.
+    #[serde(skip)]
+    pub message: Option<Box<Message>>,
+}
+
+impl<'de> Deserialize<'de> for MessageUpdateEvent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let mut event =
+            MessageUpdateEvent::deserialize(&value).map_err(serde::de::Error::custom)?;
+        event.message = Message::deserialize(&value).ok().map(Box::new);
+        Ok(event)
+    }
 }
 
 /// MESSAGE_DELETE event data
@@ -1217,13 +1342,20 @@ pub struct GenericPushNotificationSentEvent {
     pub icon: Option<String>,
     #[serde(default)]
     pub channel_id: Option<String>,
-    #[serde(default)]
+    /// Sent as a string, `"1"`; an integer is read too.
+    #[serde(default, deserialize_with = "integer_or_string")]
     pub channel_type: Option<u8>,
     #[serde(default)]
     pub guild_id: Option<String>,
     #[serde(default)]
     pub message_id: Option<String>,
-    #[serde(default)]
+    /// Sent as a string under `message_type_`; an integer, and the key
+    /// `message_type`, are read too.
+    #[serde(
+        default,
+        alias = "message_type_",
+        deserialize_with = "integer_or_string"
+    )]
     pub message_type: Option<u8>,
     #[serde(default)]
     pub notif_type_id: Option<String>,
@@ -1233,6 +1365,24 @@ pub struct GenericPushNotificationSentEvent {
     pub user_discriminator: Option<u16>,
     #[serde(default)]
     pub user_avatar: Option<String>,
+}
+
+/// Reads an integer sent as a number or, as the push-notification payloads
+/// send every scalar, as a decimal string.
+fn integer_or_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum IntegerOrString {
+        Integer(u8),
+        String(String),
+    }
+    match Option::<IntegerOrString>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(IntegerOrString::Integer(value)) => Ok(Some(value)),
+        Some(IntegerOrString::String(text)) => {
+            text.parse().map(Some).map_err(serde::de::Error::custom)
+        }
+    }
 }
 
 /// USER_APPLICATION_IDENTITY_UPDATE event — user-installed app identity
@@ -1699,6 +1849,8 @@ pub enum TypedEvent {
     ReadySupplemental(Box<ReadySupplementalEvent>),
     /// User's protobuf-encoded settings were updated
     UserSettingsProtoUpdate(UserSettingsProtoUpdateEvent),
+    /// The user's notification settings for a guild changed, as received
+    UserGuildSettingsUpdate(Value),
     /// Auto-generated conversation summaries were updated for a channel
     ConversationSummaryUpdate(ConversationSummaryUpdateEvent),
     /// Embedded voice-channel activity instance state changed (v2 schema)
@@ -1857,6 +2009,7 @@ impl TypedEvent {
                 .map(|e| TypedEvent::ReadySupplemental(Box::new(e)))
                 .unwrap_or_else(|e| unparsed(event_type, data, e)),
             "USER_SETTINGS_PROTO_UPDATE" => parse!(UserSettingsProtoUpdate),
+            "USER_GUILD_SETTINGS_UPDATE" => TypedEvent::UserGuildSettingsUpdate(data),
             "CONVERSATION_SUMMARY_UPDATE" => parse!(ConversationSummaryUpdate),
             "EMBEDDED_ACTIVITY_UPDATE_V2" => parse!(EmbeddedActivityUpdateV2),
             "CALL_CREATE" => parse!(CallCreate),
@@ -1983,6 +2136,7 @@ impl TypedEvent {
             TypedEvent::ContentInventoryInboxStale(_) => "CONTENT_INVENTORY_INBOX_STALE",
             TypedEvent::ReadySupplemental(_) => "READY_SUPPLEMENTAL",
             TypedEvent::UserSettingsProtoUpdate(_) => "USER_SETTINGS_PROTO_UPDATE",
+            TypedEvent::UserGuildSettingsUpdate(_) => "USER_GUILD_SETTINGS_UPDATE",
             TypedEvent::ConversationSummaryUpdate(_) => "CONVERSATION_SUMMARY_UPDATE",
             TypedEvent::EmbeddedActivityUpdateV2(_) => "EMBEDDED_ACTIVITY_UPDATE_V2",
             TypedEvent::CallCreate(_) => "CALL_CREATE",
@@ -2139,6 +2293,146 @@ mod tests {
                 .and_then(|s| s[0].message.content.as_deref()),
             Some("original")
         );
+    }
+
+    #[test]
+    fn ready_carries_presences_guild_settings_and_either_read_state_shape() {
+        let ready = |read_state: Value| {
+            let event = parse(
+                "READY",
+                json!({
+                    "v": 9, "user": { "id": "7", "username": "me" }, "session_id": "s",
+                    "presences": [{
+                        "user": { "id": "8", "username": "friend" }, "status": "idle",
+                        "client_status": { "desktop": "idle" }, "processed_at_timestamp": 0,
+                        "hidden_activities": [], "restricted_application": null,
+                        "activities": [{ "type": 4, "name": "Custom Status", "state": "away" }]
+                    }],
+                    "user_guild_settings": { "version": 3, "partial": false, "entries": [] },
+                    "read_state": read_state
+                }),
+            );
+            let TypedEvent::Ready(ready) = event else {
+                unreachable!("parse checked the variant")
+            };
+            ready
+        };
+        let entries = json!([
+            { "id": "20", "last_message_id": "21", "mention_count": 2 },
+            { "id": "1", "read_state_type": 1 }
+        ]);
+
+        let versioned = ready(json!({ "version": 5, "partial": false, "entries": entries }));
+        assert_eq!(versioned.presences[0].user.id, "8");
+        assert_eq!(
+            versioned.presences[0].activities[0].state.as_deref(),
+            Some("away")
+        );
+        assert!(versioned.presences[0].guild_id.is_none());
+        assert_eq!(
+            versioned
+                .user_guild_settings
+                .as_ref()
+                .map(|s| &s["version"]),
+            Some(&json!(3))
+        );
+        let read_state = versioned.read_state.expect("a versioned read_state parses");
+        assert_eq!((read_state.version, read_state.partial), (Some(5), false));
+        let channel = &read_state.entries[0];
+        assert_eq!(
+            (
+                channel.last_message_id.as_deref(),
+                channel.mention_count,
+                channel.read_state_type
+            ),
+            (Some("21"), 2, 0)
+        );
+        assert_eq!(read_state.entries[1].read_state_type, 1);
+
+        let plain = ready(entries)
+            .read_state
+            .expect("a plain read_state array parses");
+        assert_eq!((plain.version, plain.entries.len()), (None, 2));
+        assert!(
+            ready(json!({ "entries": "unexpected" }))
+                .read_state
+                .is_none(),
+            "a read_state that does not parse is left out, and READY still parses"
+        );
+
+        let event = parse(
+            "USER_GUILD_SETTINGS_UPDATE",
+            json!({ "guild_id": "1", "muted": true }),
+        );
+        assert!(matches!(event, TypedEvent::UserGuildSettingsUpdate(v) if v["muted"] == true));
+    }
+
+    #[test]
+    fn message_update_carries_the_whole_message_and_a_partial_still_parses() {
+        let event = parse(
+            "MESSAGE_UPDATE",
+            json!({
+                "id": "1", "channel_id": "9", "channel_type": 11, "guild_id": "2",
+                "type": 18, "flags": 32, "content": "topic", "tts": false, "pinned": false,
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "edited_timestamp": null, "mention_everyone": false, "mentions": [],
+                "mention_roles": [], "attachments": [], "embeds": [], "components": [],
+                "author": { "id": "7", "username": "a" },
+                "message_reference": { "type": 0, "channel_id": "30", "guild_id": "2" }
+            }),
+        );
+        let TypedEvent::MessageUpdate(update) = event else {
+            unreachable!("parse checked the variant")
+        };
+        assert_eq!(update.content.as_deref(), Some("topic"));
+        let message = update.message.expect("a whole message is kept whole");
+        assert_eq!(message.message_type, MessageType::ThreadCreated);
+        assert_eq!(message.thread_id(), Some("30"));
+
+        let unfurl = parse(
+            "MESSAGE_UPDATE",
+            json!({ "id": "1", "channel_id": "9", "guild_id": "2", "embeds": [{ "type": "link" }] }),
+        );
+        let TypedEvent::MessageUpdate(unfurl) = unfurl else {
+            unreachable!("parse checked the variant")
+        };
+        assert!(
+            unfurl.message.is_none(),
+            "an embed-only update is no whole message"
+        );
+        assert_eq!(unfurl.embeds.len(), 1);
+    }
+
+    #[test]
+    fn a_push_notification_with_string_scalars_parses() {
+        // The key set of a recorded GENERIC_PUSH_NOTIFICATION_SENT, with
+        // made-up values: every scalar is a string, and the message type is
+        // under `message_type_`.
+        let mut data = json!({
+            "type": "message", "tracking_type": "t", "notification_type": "n",
+            "title": "title", "body": "body", "subtitle": "sub", "route": "r",
+            "deeplink": "https://example.invalid/x", "icon": "https://example.invalid/i",
+            "channel_id": "10", "channel_type": "1", "guild_id": null, "message_id": "11",
+            "message_type_": "0", "notif_type_id": "23", "notif_instance_id": "i",
+            "expand_subtitle": "true", "scheduled_at": "2026-01-01T00:00:00Z",
+            "user_id": "12", "user_username": "someone", "user_discriminator": null,
+            "user_avatar": "a"
+        });
+        let read = |data: &Value| {
+            let TypedEvent::GenericPushNotificationSent(push) =
+                parse("GENERIC_PUSH_NOTIFICATION_SENT", data.clone())
+            else {
+                unreachable!("parse checked the variant")
+            };
+            (push.channel_type, push.message_type)
+        };
+        assert_eq!(read(&data), (Some(1), Some(0)));
+        data["channel_type"] = json!(3);
+        data["message_type"] = json!(19);
+        data.as_object_mut()
+            .expect("the fixture is an object")
+            .remove("message_type_");
+        assert_eq!(read(&data), (Some(3), Some(19)), "integers are read too");
     }
 
     #[test]

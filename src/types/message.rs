@@ -2,13 +2,19 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{ChannelId, GuildId, Member, MessageFlags, MessageId, MessageType, User, UserId};
+use super::{
+    ChannelId, ChannelType, GuildId, Member, MessageFlags, MessageId, MessageType, User, UserId,
+};
 
 /// Discord message
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
     pub channel_id: String,
+    /// The type of the channel the message is in, so a thread's message is
+    /// known as one. Gateway messages carry it; REST responses do not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_type: Option<ChannelType>,
     #[serde(default)]
     pub guild_id: Option<String>,
     pub author: User,
@@ -192,10 +198,35 @@ impl Message {
 
     /// Whether this message is a reply to another message.
     ///
-    /// Decided by the type alone: a thread starter message also carries
-    /// `referenced_message`, and a reply to a deleted message has none.
+    /// Decided by the type alone: a thread starter, a thread-created notice,
+    /// a pin notice, a crosspost and a forward carry `message_reference` too,
+    /// and a reply to a deleted message has no `referenced_message`. A
+    /// reply's `message_reference` names the replied-to message even then.
     pub fn is_reply(&self) -> bool {
         matches!(self.message_type, MessageType::Reply)
+    }
+
+    /// The thread this message announces or starts, if any.
+    ///
+    /// - A thread-created notice (type 18) sits in the parent channel and
+    ///   names the thread in `message_reference.channel_id`. Its own id is
+    ///   usually the thread's, but not always.
+    /// - A thread starter message (type 21) is the first message of the
+    ///   thread, its `channel_id`; its `message_reference` is the message in
+    ///   the parent that the thread was started from.
+    /// - Any other message that a thread was started from carries the
+    ///   `thread`, whose id is the message's own.
+    pub fn thread_id(&self) -> Option<&str> {
+        let started = || self.thread.as_ref()?.get("id")?.as_str();
+        match self.message_type {
+            MessageType::ThreadCreated => self
+                .message_reference
+                .as_ref()
+                .and_then(|reference| reference.channel_id.as_deref())
+                .or_else(started),
+            MessageType::ThreadStarterMessage => Some(&self.channel_id),
+            _ => started(),
+        }
     }
 
     /// Whether the message has been crossposted to follower channels.
@@ -657,6 +688,34 @@ mod tests {
             "type 21 starts a thread, it replies to nothing"
         );
         assert!(message(json!({ "type": 19, "referenced_message": null })).is_reply());
+    }
+
+    #[test]
+    fn thread_id_follows_the_message_type() {
+        let notice = message(json!({
+            "type": 18, "channel_type": 0,
+            "message_reference": { "type": 0, "channel_id": "30", "guild_id": "1" }
+        }));
+        assert_eq!(
+            notice.thread_id(),
+            Some("30"),
+            "a type 18 notice names the thread in its reference, not its own id"
+        );
+        let starter = message(json!({
+            "type": 21, "channel_id": "40", "channel_type": 11,
+            "message_reference": { "type": 0, "message_id": "40", "channel_id": "9" }
+        }));
+        assert_eq!(starter.thread_id(), Some("40"));
+        assert_eq!(starter.channel_type, Some(ChannelType::PublicThread));
+        let source =
+            message(json!({ "id": "50", "flags": 32, "thread": { "id": "50", "type": 11 } }));
+        assert_eq!(source.thread_id(), Some("50"));
+        let plain = message(json!({}));
+        assert_eq!(plain.thread_id(), None);
+        assert_eq!(
+            plain.channel_type, None,
+            "REST messages carry no channel_type"
+        );
     }
 
     #[test]

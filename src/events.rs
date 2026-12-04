@@ -190,7 +190,6 @@ impl EventEmitter {
     /// `dispatch` rather than on its own task, so it sees events in the order
     /// they are dispatched. It must return at once: it holds up every later
     /// event.
-    #[cfg(any(feature = "collector", feature = "cli"))]
     pub(crate) fn on_event_inline<F>(&self, event_name: &str, callback: F) -> EventSubscription
     where
         F: Fn(DispatchEvent) + Send + Sync + 'static,

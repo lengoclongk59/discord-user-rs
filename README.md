@@ -158,6 +158,7 @@ Events are dispatched from the gateway and consumed via typed handlers. Each `on
 | `on_user_update` | `USER_UPDATE` |
 | `on_interaction_create` | `INTERACTION_CREATE` |
 | `on_typed_event` | All events via `TypedEvent` enum |
+| `on_typed_event_ordered` | One event type, typed, run inside the dispatch in gateway order (must return at once) |
 
 For events without a typed handler, use the raw emitter: `client.events().on_event("NAME", ...)` or `client.events().on_any_event(...)` (`DiscordContext::events`).
 
