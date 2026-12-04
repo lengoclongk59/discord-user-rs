@@ -44,7 +44,10 @@ pub fn default_close_verdict(code: Option<u16>) -> CloseVerdict {
     let stop = |reason: &str| CloseVerdict::Stop(reason.to_string());
     match code {
         // 4000 Unknown error, 4001 Unknown opcode, 4002 Decode error,
-        // 4005 Already authenticated — the session survives; RESUME.
+        // 4005 Already authenticated — try a RESUME. Discord does not say
+        // whether the session survives these: the one RESUME recorded after
+        // a 4002 got op 9 (not resumable). An op 9 falls back to IDENTIFY,
+        // so a lost session costs one extra connect.
         Some(4000 | 4001 | 4002 | 4005) => CloseVerdict::Resume,
         // 4003 Not authenticated — we sent a payload before IDENTIFY; the
         // session is gone.
@@ -214,7 +217,8 @@ fn identify_payload(
 /// does not see a shutdown request. A hook slower than the heartbeat
 /// interval HELLO gives (about 41 s) can get the connection dropped for a
 /// missed heartbeat, so do slow work, such as fetching a credential, in
-/// [`Self::token`], which runs before the socket opens.
+/// [`Self::token`], which runs before the socket opens, within the connect
+/// timeout.
 ///
 /// ```no_run
 /// use std::sync::Arc;
@@ -259,10 +263,17 @@ pub trait GatewayHooks: Send + Sync + 'static {
     /// connect. `configured` is the token the gateway was built with.
     ///
     /// `None` means "no credential right now": the supervisor waits the
-    /// backoff ladder and asks again; it does not stop. When the answer
+    /// backoff ladder and asks again; it does not stop. The first connect
+    /// has no supervisor yet, so there `None` fails
+    /// [`Gateway::connect`](super::Gateway::connect). When the answer
     /// differs from the token of a held session, the session is dropped and
     /// the next connection IDENTIFYs, since a RESUME with another token would
     /// only earn an op 9.
+    ///
+    /// The answer and the WebSocket handshake after it share one connect
+    /// timeout ([`Gateway::with_connect_timeout`](super::Gateway::with_connect_timeout),
+    /// 15 s by default). An answer that takes longer counts as a failed
+    /// connect, the same as `None`.
     fn token<'a>(&'a self, configured: &'a str) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move { Some(configured.to_string()) })
     }

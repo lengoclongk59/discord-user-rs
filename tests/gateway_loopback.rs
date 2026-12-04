@@ -1155,3 +1155,117 @@ async fn an_unreachable_resume_host_falls_back_to_the_base_url() {
 
     gw.disconnect().await;
 }
+
+const SHORT_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[tokio::test]
+async fn a_hung_handshake_fails_connect_at_the_connect_timeout() {
+    // Takes connections into its backlog and never answers the upgrade.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (gw, _rx) = gateway(&format!("ws://{}", silent.local_addr().unwrap()));
+    let mut gw = gw.with_connect_timeout(SHORT_CONNECT_TIMEOUT);
+
+    let connected = timeout(WAIT, gw.connect())
+        .await
+        .expect("connect() outlived its connect timeout");
+
+    assert!(
+        matches!(connected, Err(DiscordError::GatewayConnection(_))),
+        "{connected:?}"
+    );
+    assert_eq!(gw.stage().await, ConnectionStage::Disconnected);
+}
+
+/// Never answers the second request for a credential.
+#[derive(Default)]
+struct SecondTokenHangs {
+    calls: AtomicUsize,
+}
+
+impl GatewayHooks for SecondTokenHangs {
+    fn token<'a>(&'a self, configured: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                std::future::pending::<()>().await;
+            }
+            Some(configured.to_string())
+        })
+    }
+
+    fn delay(
+        &self,
+        _cause: ReconnectCause,
+        backoff: Duration,
+        _held: bool,
+        _rand: f64,
+    ) -> (Duration, Duration) {
+        quick_delay(backoff)
+    }
+}
+
+#[tokio::test]
+async fn a_hung_credential_on_reconnect_counts_as_a_failed_connect() {
+    let server = Server::bind().await;
+    let hooks = Arc::new(SecondTokenHangs::default());
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw
+        .with_hooks(hooks.clone())
+        .with_connect_timeout(SHORT_CONNECT_TIMEOUT);
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    conn.identify_and_ready("sess-1", &server.bare_url()).await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    conn.send(json!({ "op": 7, "d": null })).await;
+
+    let mut conn = server.accept().await;
+    assert_eq!(
+        hooks.calls.load(Ordering::SeqCst),
+        3,
+        "the attempt whose credential never came was given up and retried"
+    );
+    conn.hello(QUIET_INTERVAL_MS).await;
+    assert_eq!(conn.recv_op(6).await["d"]["session_id"], "sess-1");
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_session_snapshot_resumes_in_another_gateway() {
+    let server = Server::bind().await;
+    let resume_server = Server::bind().await;
+    let (mut old, _rx, mut conn) = start(&server).await;
+    assert!(old.session_snapshot().is_none(), "no session before READY");
+    conn.identify_and_ready("sess-1", &resume_server.bare_url())
+        .await;
+    conn.dispatch("MESSAGE_CREATE", 2, json!({})).await;
+    let deadline = Instant::now() + WAIT;
+    let snapshot = loop {
+        match old.session_snapshot() {
+            Some(snapshot) if snapshot.seq == 2 => break snapshot,
+            _ => assert!(Instant::now() < deadline, "seq 2 was never published"),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    old.disconnect().await;
+    assert!(
+        old.session_snapshot().is_none(),
+        "disconnect() forgets the session"
+    );
+
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_session(snapshot);
+    let (connected, mut conn) = tokio::join!(gw.connect(), resume_server.accept());
+    connected.unwrap();
+    assert_eq!(
+        gw.session_snapshot().map(|s| s.seq),
+        Some(2),
+        "a seeded session can be stored again before the RESUME is answered"
+    );
+    conn.hello(QUIET_INTERVAL_MS).await;
+    let resume = conn.recv_op(6).await;
+    assert_eq!(resume["d"]["session_id"], "sess-1");
+    assert_eq!(resume["d"]["seq"], 2);
+
+    gw.disconnect().await;
+}

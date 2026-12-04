@@ -31,8 +31,8 @@ pub use self::hooks::{
 };
 pub(crate) use self::machine::is_bot_token;
 pub use self::machine::{
-    plan_reconnect, ReconnectCause, BACKOFF_MAX, BACKOFF_MIN, FAST_RECONNECT, INVALID_SESSION_MAX,
-    INVALID_SESSION_MIN,
+    plan_reconnect, ReconnectCause, SessionSnapshot, BACKOFF_MAX, BACKOFF_MIN, FAST_RECONNECT,
+    INVALID_SESSION_MAX, INVALID_SESSION_MIN,
 };
 use self::machine::{Action, GatewayCore};
 use self::stream::EventSink;
@@ -47,12 +47,17 @@ mod hooks;
 mod machine;
 mod stream;
 
-/// Hardcoded gateway endpoint (mimics Chrome browser session)
-const GATEWAY_URL: &str = "wss://gateway-us-east1-c.discord.gg/?encoding=json&v=9";
+/// Discord's gateway endpoint, with the web client's API version. The generic
+/// host lets Discord place each new session; a RESUME goes to READY's
+/// `resume_gateway_url` instead.
+const GATEWAY_URL: &str = "wss://gateway.discord.gg/?encoding=json&v=9";
 
 /// Gateway endpoint when zstd-stream compression is requested.
-const GATEWAY_URL_ZSTD: &str =
-    "wss://gateway-us-east1-c.discord.gg/?encoding=json&v=9&compress=zstd-stream";
+const GATEWAY_URL_ZSTD: &str = "wss://gateway.discord.gg/?encoding=json&v=9&compress=zstd-stream";
+
+/// How long one connect attempt may take by default: the credential from
+/// [`GatewayHooks::token`] and the WebSocket handshake together.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Gateway capabilities bitfield sent in a user-token IDENTIFY; unrelated to
 /// gateway intents. 16381 is the value the official Discord web client has
@@ -222,7 +227,7 @@ enum GatewayLoopOutcome {
 struct Shared {
     stage: ConnectionStage,
     latency: Option<Duration>,
-    has_session: bool,
+    session: Option<SessionSnapshot>,
 }
 
 /// Where the supervisor finds the [`Gateway::frames`] sink, if one was asked
@@ -265,6 +270,30 @@ fn lock_presence(slot: &Mutex<PresenceSlot>) -> std::sync::MutexGuard<'_, Presen
     slot.lock().expect("the presence lock is never poisoned")
 }
 
+/// Ask `hooks` for the next connection's credential, giving up at `deadline`.
+async fn credential(
+    hooks: &dyn GatewayHooks,
+    configured: &str,
+    deadline: tokio::time::Instant,
+) -> Result<String> {
+    let failed = |why: &str| Err(DiscordError::GatewayConnection(why.to_string()));
+    match tokio::time::timeout_at(deadline, hooks.token(configured)).await {
+        Ok(Some(token)) => Ok(token),
+        Ok(None) => failed("no gateway credential available"),
+        Err(_) => failed("no gateway credential within the connect timeout"),
+    }
+}
+
+/// Open a WebSocket at `url`, giving up at `deadline`.
+async fn dial(url: &str, deadline: tokio::time::Instant) -> Result<WsStream> {
+    match tokio::time::timeout_at(deadline, connect_async(url)).await {
+        Ok(connected) => Ok(connected?.0),
+        Err(_) => Err(DiscordError::GatewayConnection(
+            "the gateway handshake did not finish within the connect timeout".to_string(),
+        )),
+    }
+}
+
 /// Write `text` to the socket, or fail with
 /// [`DiscordError::GatewayConnection`] when none is open.
 async fn send_text(writer: &RwLock<Option<WsWriter>>, text: String) -> Result<()> {
@@ -301,6 +330,10 @@ pub struct Gateway {
     /// Client for that fetch (a REST client's, so its proxy applies); `None`
     /// uses a plain one.
     build_number_http: Option<reqwest::Client>,
+    /// Limit on one connect attempt. See [`Gateway::with_connect_timeout`].
+    connect_timeout: Duration,
+    /// The session the next connect RESUMEs. See [`Gateway::with_session`].
+    session: Option<SessionSnapshot>,
     hooks: Arc<dyn GatewayHooks>,
     writer: Arc<RwLock<Option<WsWriter>>>,
     event_sender: broadcast::Sender<DispatchEvent>,
@@ -353,6 +386,8 @@ impl Gateway {
                 url: None,
                 client_build_number: None,
                 build_number_http: None,
+                connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+                session: None,
                 hooks: Arc::new(DefaultHooks),
                 writer: Arc::new(RwLock::new(None)),
                 event_sender,
@@ -441,6 +476,32 @@ impl Gateway {
         self
     }
 
+    /// Limit each connect attempt to `timeout` (15 s by default): asking
+    /// [`GatewayHooks::token`] for the credential and the WebSocket handshake
+    /// together. An attempt that runs out of time fails like any other
+    /// connect: [`Self::connect`] returns the error, and a reconnect waits
+    /// the backoff ladder and tries again. The client build-number fetch of
+    /// [`Self::connect`] has its own 5 s limit and does not count.
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// RESUME `session` instead of IDENTIFYing on the next
+    /// [`Self::connect`], which connects to its resume URL. A process that
+    /// stored [`Self::session_snapshot`] before it stopped keeps its session
+    /// this way, while Discord still holds it.
+    ///
+    /// Discord answers a session it no longer holds, or one opened with
+    /// another token, with op 9, and the gateway IDENTIFYs as after any
+    /// failed RESUME. The snapshot is used until a connect succeeds, and a
+    /// connect that fails to open its resume URL makes the next attempt
+    /// RESUME through the gateway URL.
+    pub fn with_session(mut self, session: SessionSnapshot) -> Self {
+        self.session = Some(session);
+        self
+    }
+
     /// Open the ordered event stream: every inbound frame, as received, and
     /// every status change.
     ///
@@ -505,12 +566,22 @@ impl Gateway {
     /// only on [`Self::disconnect`] or when the close policy says stop (by
     /// default 4004 auth failure, 4014 disallowed intents, etc.).
     ///
-    /// A supervisor already running is stopped first. On failure the stage
-    /// is [`ConnectionStage::Disconnected`] and the [`Self::frames`] stream
-    /// ends.
+    /// A supervisor already running is stopped first.
     ///
-    /// Fails with [`DiscordError::GatewayConnection`](crate::DiscordError::GatewayConnection)
-    /// when [`GatewayHooks::token`] has no credential.
+    /// # Errors
+    ///
+    /// The attempt is made once. The supervisor, which retries failed
+    /// connects, starts only once the socket is open, so on failure none
+    /// runs: the stage is [`ConnectionStage::Disconnected`], the
+    /// [`Self::frames`] stream ends, and retrying is up to the caller, for
+    /// instance through [`Self::connect_with_auto_reconnect`]. Fails with:
+    ///
+    /// - [`DiscordError::GatewayConnection`] when [`GatewayHooks::token`] has
+    ///   no credential, or when the credential and the WebSocket handshake
+    ///   together take longer than the connect timeout
+    ///   ([`Self::with_connect_timeout`], 15 s by default);
+    /// - [`DiscordError::WebSocket`] when the connection or the WebSocket
+    ///   handshake fails.
     pub async fn connect(&mut self) -> Result<()> {
         let opened = self.open().await;
         if let Err(e) = &opened {
@@ -525,21 +596,40 @@ impl Gateway {
         with_sink(&self.events, |sink| {
             sink.status(GatewayStatus::Connecting, None)
         });
-        let token = self.hooks.token(&self.token).await.ok_or_else(|| {
-            DiscordError::GatewayConnection("no gateway credential available".to_string())
-        })?;
+        let deadline = tokio::time::Instant::now() + self.connect_timeout;
+        let token = credential(self.hooks.as_ref(), &self.token, deadline).await?;
         let mut identify = self.identify_defaults();
         // Fetched now: at IDENTIFY the supervisor would stop reading frames,
         // heartbeating and watching for shutdown while it waits.
+        let fetch_started = tokio::time::Instant::now();
         if identify.client_build_number.is_none() && !is_bot_token(&token) {
             let http = self.build_number_http.as_ref();
             identify.client_build_number = Some(client_build_number(http).await);
         }
+        // The fetch has a limit of its own and leaves the connect budget alone.
+        let deadline = deadline + fetch_started.elapsed();
         let mut core = GatewayCore::new(self.gateway_url().to_string(), token);
+        if let Some(session) = self.session.clone() {
+            core.seed(session);
+        }
         core.connecting();
-        self.shared().stage = core.stage();
+        {
+            let mut shared = self.shared();
+            shared.stage = core.stage();
+            shared.session = core.session();
+        }
 
-        let (ws_stream, _) = connect_async(core.connect_url()).await?;
+        let ws_stream = match dial(core.connect_url(), deadline).await {
+            Ok(ws_stream) => ws_stream,
+            Err(e) => {
+                // As on a reconnect, the next attempt RESUMEs through the
+                // gateway URL.
+                if let Some(session) = &mut self.session {
+                    session.resume_url = None;
+                }
+                return Err(e);
+            }
+        };
         let (writer, reader) = ws_stream.split();
         *self.writer.write().await = Some(writer);
         core.opened(Instant::now());
@@ -552,6 +642,7 @@ impl Gateway {
             configured_token: self.token.clone(),
             hooks: Arc::clone(&self.hooks),
             identify,
+            connect_timeout: self.connect_timeout,
             writer: Arc::clone(&self.writer),
             event_sender: self.event_sender.clone(),
             shared: Arc::clone(&self.shared),
@@ -559,6 +650,8 @@ impl Gateway {
             presence: Arc::clone(&self.presence),
         };
         tokio::spawn(supervisor.run(reader, shutdown_rx));
+        // The supervisor holds the session now.
+        self.session = None;
 
         Ok(())
     }
@@ -593,6 +686,9 @@ impl Gateway {
 
     /// Connect to the gateway with automatic reconnection and exponential
     /// backoff
+    ///
+    /// Repeats [`Self::connect`] until it succeeds, each attempt within the
+    /// connect timeout.
     ///
     /// # Arguments
     /// * `max_retries` - Maximum number of connection attempts before giving up
@@ -867,11 +963,23 @@ impl Gateway {
     /// Returns `Resume` when a `session_id` is cached from the last READY
     /// event, `Reidentify` otherwise.
     pub async fn reconnection_type(&self) -> ReconnectType {
-        if self.shared().has_session {
+        if self.shared().session.is_some() {
             ReconnectType::Resume
         } else {
             ReconnectType::Reidentify
         }
+    }
+
+    /// The session the running supervisor would RESUME, with the last
+    /// sequence received, for [`Self::with_session`] in a later process.
+    ///
+    /// `None` until READY opens a session (or [`Self::with_session`] gives
+    /// one to `connect()`), once Discord ends it, and after
+    /// [`Self::disconnect`] or another [`Self::connect`], which forget it, so
+    /// read it before those. A RESUME replays what followed `seq`, so the
+    /// later it is read, the less is replayed.
+    pub fn session_snapshot(&self) -> Option<SessionSnapshot> {
+        self.shared().session.clone()
     }
 }
 
@@ -885,6 +993,7 @@ struct Supervisor {
     configured_token: String,
     hooks: Arc<dyn GatewayHooks>,
     identify: IdentifyDefaults,
+    connect_timeout: Duration,
     writer: Arc<RwLock<Option<WsWriter>>>,
     event_sender: broadcast::Sender<DispatchEvent>,
     shared: Arc<Mutex<Shared>>,
@@ -1019,21 +1128,17 @@ impl Supervisor {
         info!("Gateway supervisor task exiting");
     }
 
-    /// Ask for the credential and open the next connection's socket.
-    async fn open_socket(&mut self) -> std::result::Result<WsStream, String> {
-        let token = self
-            .hooks
-            .token(&self.configured_token)
-            .await
-            .ok_or_else(|| "no gateway credential available".to_string())?;
+    /// Ask for the credential and open the next connection's socket, within
+    /// the connect timeout.
+    async fn open_socket(&mut self) -> Result<WsStream> {
+        let deadline = tokio::time::Instant::now() + self.connect_timeout;
+        let token = credential(self.hooks.as_ref(), &self.configured_token, deadline).await?;
         self.core.set_token(token);
-        match connect_async(self.core.connect_url()).await {
-            Ok((ws_stream, _)) => Ok(ws_stream),
-            Err(e) => {
-                self.core.connect_failed();
-                Err(e.to_string())
-            }
+        let opened = dial(self.core.connect_url(), deadline).await;
+        if opened.is_err() {
+            self.core.connect_failed();
         }
+        opened
     }
 
     /// Read one connection until it ends, running the core's actions.
@@ -1224,7 +1329,7 @@ impl Supervisor {
         let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         shared.stage = self.core.stage();
         shared.latency = self.core.latency();
-        shared.has_session = self.core.session_id().is_some();
+        shared.session = self.core.session();
     }
 }
 

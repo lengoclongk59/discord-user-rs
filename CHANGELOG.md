@@ -360,6 +360,16 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   `message_snapshots`, and `InteractionCreateEvent` has `nonce` (see "Fixed —
   library: user-account sessions"), so a struct literal of either must set
   them.
+- A gateway connect attempt, the `GatewayHooks::token` answer and the
+  WebSocket handshake together, gives up after 15 s;
+  `Gateway::with_connect_timeout` sets the limit. Neither had one, so a hung
+  handshake or credential source left the gateway in `Connecting` for good,
+  with nothing to retry it. A `connect()` that runs out of time fails with
+  `DiscordError::GatewayConnection` (and `connect_with_auto_reconnect`
+  retries it); a reconnect counts it as a failed connect and tries again on
+  the backoff ladder. A token hook that takes longer, such as a browser
+  harvest, must raise the limit. The client build-number fetch keeps its own
+  5 s limit and does not count.
 
 ### Changed — library: bot tokens
 
@@ -564,6 +574,22 @@ expected the bot shapes.
   also kept a `with_url` proxy out of the path whenever direct access was
   blocked. `with_url`'s docs say that a RESUME goes to the resume host, so a
   proxy has to rewrite that field to stay in the path.
+- Every IDENTIFY connects to `wss://gateway.discord.gg` and lets Discord
+  place the session. The default URL was `gateway-us-east1-c.discord.gg`, one
+  zone's resume host, so every new session landed on that zone. A RESUME
+  still goes to READY's `resume_gateway_url`.
+- A heartbeat not yet acknowledged when READY or RESUMED has not arrived no
+  longer ends the connection. The first heartbeat is jittered, so it can go
+  out right after HELLO, and a READY that took longer than one heartbeat
+  interval to arrive (one recorded READY took 53 s) was cut off as a zombie
+  at the next beat, wasting the IDENTIFY. Until READY or RESUMED, only the
+  read timeout (two intervals without a frame) ends a connection.
+- Docs: `GatewayHooks::token` says that `None` fails the first `connect()`,
+  which `connect()` now documents with the rest of its errors; the hook said
+  the supervisor would wait and ask again. The default close policy no
+  longer claims that a session survives close codes 4000, 4001, 4002 and
+  4005. It still RESUMEs after them, but the one RESUME recorded after a
+  4002 was refused with op 9, after which the gateway IDENTIFYs.
 - A `GatewayEvent::Status` that does not fit a bounded `frames()` stream is
   sent again right after the `Lagged` report, or, when the report leaves no
   room for it, ahead of anything else as soon as there is. An unchanged
@@ -731,6 +757,13 @@ expected the bot shapes.
 
 ### Added — library
 
+- `Gateway::session_snapshot` returns the session a RESUME would take over,
+  as a `SessionSnapshot` (`session_id`, `seq`, `resume_url`), and
+  `Gateway::with_session` gives one to the next `connect()`, which RESUMEs it
+  instead of IDENTIFYing. A process that stores the snapshot before it stops
+  keeps its session across a restart while Discord still holds it; a refused
+  RESUME falls back to IDENTIFY. `SessionSnapshot`'s `Debug` prints the
+  session id as `<redacted>`.
 - `DiscordUserBuilder::super_properties` and `timezone` send
   `X-Super-Properties` and `X-Discord-Timezone` with every REST request of a
   user token. `DiscordHttpClient`'s setters for them take `&mut self`, which
