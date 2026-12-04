@@ -7,6 +7,19 @@
 //! - [`Cache::guild`] / [`Cache::guilds`] — keyed by guild ID string
 //! - [`Cache::user`]  / [`Cache::users`]  — keyed by user ID string
 //! - [`Cache::message`] / [`Cache::channel_messages`] — per-channel LRU ring
+//! - [`Cache::channel`] / [`Cache::role`] — guild channels, threads and DMs;
+//!   guild roles
+//! - [`Cache::read_state`] — where the user has read up to, per channel
+//! - [`Cache::presence`] — the last presence received, per user
+//!
+//! # Sessions
+//! A RESUME continues the gateway session: Discord replays the events missed
+//! while the connection was down, so the cache stays whole. A READY follows
+//! an IDENTIFY, which starts a new session, and nothing that happened in
+//! between is replayed. The cache then reseeds what READY carries (guilds
+//! with their channels, threads and roles, read states, presences), drops
+//! every cached message, and bumps [`Cache::epoch`]. A consumer that keeps
+//! message history of its own should refetch it when the epoch changes.
 //!
 //! # Usage
 //! ```no_run
@@ -22,16 +35,24 @@
 //! ```
 
 use std::{
-    collections::{HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    collections::{HashMap, HashSet, VecDeque},
+    mem,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
 use dashmap::DashMap;
+use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
-use crate::types::{Channel, Guild, Message, Role, User};
+use crate::typed_events::{MessageAckEvent, PresenceUpdateEvent, ReadState, ReadStateEntry};
+use crate::types::{
+    Channel, Emoji, Guild, Message, Reaction, ReactionCountDetails, Role, ThreadMember, User,
+};
 
 /// Default maximum number of messages kept per channel.
 pub const DEFAULT_MAX_MESSAGES: usize = 100;
@@ -61,10 +82,12 @@ pub struct CacheSettings {
     /// Cache users from message authors and guild members. Users are never
     /// tied to a guild, so without `time_to_live` every user seen stays.
     pub cache_users: bool,
-    /// Cache messages per-channel with LRU eviction. A channel's messages
-    /// are dropped with the channel (CHANNEL_DELETE, THREAD_DELETE, leaving
-    /// its guild). A thread that is archived, or that a THREAD_LIST_SYNC no
-    /// longer lists, keeps its messages until then: every thread the
+    /// Cache messages per-channel with LRU eviction. MESSAGE_CREATE adds a
+    /// message; MESSAGE_UPDATE replaces only one already cached. A channel's
+    /// messages are dropped with the channel (CHANNEL_DELETE, THREAD_DELETE,
+    /// a guild payload or THREAD_LIST_SYNC that no longer lists it, leaving
+    /// its guild), and every channel's on a READY (see [`Cache::epoch`]). An
+    /// archived thread keeps its messages until then: every thread the
     /// session saw a message in holds up to `max_messages`.
     pub cache_messages: bool,
     /// Maximum messages stored per channel.  0 disables message caching
@@ -104,6 +127,8 @@ impl MessageRing {
         }
     }
 
+    /// Add a created message as the newest, or replace it when it is
+    /// already held.
     fn push(&mut self, msg: Message) {
         // Update existing message (edit) if ID already present
         if let Some(pos) = self.messages.iter().position(|m| m.id == msg.id) {
@@ -128,6 +153,10 @@ impl MessageRing {
 
     fn get(&self, message_id: &str) -> Option<&Message> {
         self.messages.iter().find(|m| m.id == message_id)
+    }
+
+    fn get_mut(&mut self, message_id: &str) -> Option<&mut Message> {
+        self.messages.iter_mut().find(|m| m.id == message_id)
     }
 
     fn all(&self) -> Vec<Message> {
@@ -156,6 +185,15 @@ impl<T> Timed<T> {
 struct GuildRole {
     guild_id: String,
     role: Role,
+}
+
+/// A channel's read state, with the version of the MESSAGE_ACK that last
+/// moved it.
+struct ChannelReadState {
+    entry: ReadStateEntry,
+    /// `None` until an ack: READY's read-state version is not compared with
+    /// an ack's, so the first ack of a session always applies.
+    ack_version: Option<u64>,
 }
 
 /// Shared, thread-safe in-memory cache.
@@ -187,6 +225,14 @@ pub struct Cache {
     /// Populated on READY and GUILD_CREATE (from guild roles),
     /// GUILD_ROLE_CREATE/UPDATE/DELETE.
     roles: Arc<DashMap<String, GuildRole>>,
+    /// The number of READYs applied; see [`Cache::epoch`].
+    epoch: Arc<AtomicU64>,
+    /// The current user's id, from the last READY.
+    current_user_id: Arc<Mutex<Option<String>>>,
+    /// Read states keyed by channel ID string, from READY and MESSAGE_ACK.
+    read_states: Arc<DashMap<String, ChannelReadState>>,
+    /// Presences keyed by user ID string, from READY and PRESENCE_UPDATE.
+    presences: Arc<DashMap<String, PresenceUpdateEvent>>,
 }
 
 impl Default for Cache {
@@ -211,6 +257,10 @@ impl Cache {
             messages: Arc::new(DashMap::new()),
             channels: Arc::new(DashMap::new()),
             roles: Arc::new(DashMap::new()),
+            epoch: Arc::new(AtomicU64::new(0)),
+            current_user_id: Arc::new(Mutex::new(None)),
+            read_states: Arc::new(DashMap::new()),
+            presences: Arc::new(DashMap::new()),
         }
     }
 
@@ -330,6 +380,41 @@ impl Cache {
         self.roles.len()
     }
 
+    // ── Session ─────────────────────────────────────────────────────────────
+
+    /// The session epoch: how many READYs the cache has applied, 0 before
+    /// the first.
+    ///
+    /// A READY follows an IDENTIFY, which starts a new session, and the
+    /// events missed since the last one are not replayed: the cache drops its
+    /// messages then, and a consumer that keeps message history of its own
+    /// should refetch it when the epoch changes. A RESUME replays what was
+    /// missed and keeps the epoch.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Where the user has read up to in `channel_id`: the last message read
+    /// and the unread mentions (for a DM, unread messages).
+    ///
+    /// Seeded from READY's `read_state`, which each READY replaces, and moved
+    /// by MESSAGE_ACK, a read in any of the user's clients. `None` for a
+    /// channel neither named, and for a bot, which has no read state.
+    pub fn read_state(&self, channel_id: &str) -> Option<ReadStateEntry> {
+        self.read_states.get(channel_id).map(|s| s.entry.clone())
+    }
+
+    /// The last presence received for `user_id`, from READY's `presences` or
+    /// a PRESENCE_UPDATE, guild or friend, whichever came last.
+    ///
+    /// READY carries the friends' presences only for IDENTIFY capabilities 0;
+    /// with the default ones they come in READY_SUPPLEMENTAL, which is not
+    /// read, so a friend's presence is known from its next update. Each READY
+    /// replaces them all. Kept only when `cache_users` is set.
+    pub fn presence(&self, user_id: &str) -> Option<PresenceUpdateEvent> {
+        self.presences.get(user_id).map(|p| p.clone())
+    }
+
     // ── Internal mutators (called by event processing) ───────────────────────
 
     /// Insert or replace a guild in the cache.  No-op if `cache_guilds` is
@@ -345,7 +430,8 @@ impl Cache {
     /// cache.  Returns the removed guild if present.
     pub(crate) fn remove_guild(&self, guild_id: &str) -> Option<Guild> {
         self.remove_guild_channels(guild_id, |_| false);
-        // Threads are not cached as channels; their messages name the guild.
+        // A thread the cache never listed still holds messages, which name
+        // the guild.
         self.messages.retain(|_, ring| {
             ring.messages
                 .front()
@@ -377,9 +463,68 @@ impl Cache {
             .push(msg);
     }
 
+    /// Replace a cached message with its MESSAGE_UPDATE, and return the
+    /// version it replaced.
+    ///
+    /// The edit of a message the channel's ring does not hold is not cached:
+    /// the ring is in creation order, and an old message would go in as the
+    /// newest. `keep_reactions` keeps the cached reactions, for an update
+    /// that carries none.
+    pub(crate) fn update_message(&self, mut msg: Message, keep_reactions: bool) -> Option<Message> {
+        let mut ring = self.messages.get_mut(&msg.channel_id)?;
+        let cached = ring.get_mut(&msg.id)?;
+        if keep_reactions {
+            msg.reactions = cached.reactions.clone();
+        }
+        Some(mem::replace(cached, msg))
+    }
+
     /// Remove a message from its channel ring.
     pub(crate) fn remove_message(&self, channel_id: &str, message_id: &str) -> Option<Message> {
         self.messages.get_mut(channel_id)?.remove(message_id)
+    }
+
+    /// Apply a MESSAGE_REACTION_ADD, _ADD_MANY, _REMOVE, _REMOVE_ALL or
+    /// _REMOVE_EMOJI to the reactions of the cached message it names.
+    pub(crate) fn update_reactions(&self, event_type: &str, payload: &Value) {
+        let (Some(channel_id), Some(message_id)) = (
+            payload["channel_id"].as_str(),
+            payload["message_id"].as_str(),
+        ) else {
+            return;
+        };
+        let me = self.current_user_id();
+        let own = |user_id: &Value| me.is_some() && user_id.as_str() == me.as_deref();
+        let Some(mut ring) = self.messages.get_mut(channel_id) else {
+            return;
+        };
+        let Some(message) = ring.get_mut(message_id) else {
+            return;
+        };
+        let reactions = &mut message.reactions;
+        let emoji = Emoji::deserialize(&payload["emoji"]).unwrap_or_default();
+        let burst = payload["burst"] == true;
+        match event_type {
+            "MESSAGE_REACTION_ADD" => {
+                add_reaction(reactions, &emoji, burst, own(&payload["user_id"]))
+            }
+            "MESSAGE_REACTION_ADD_MANY" => {
+                let batches = payload["reactions"].as_array().into_iter().flatten();
+                for batch in batches {
+                    let emoji = Emoji::deserialize(&batch["emoji"]).unwrap_or_default();
+                    let users = batch["users"].as_array().into_iter().flatten();
+                    for user_id in users {
+                        add_reaction(reactions, &emoji, false, own(user_id));
+                    }
+                }
+            }
+            "MESSAGE_REACTION_REMOVE" => {
+                remove_reaction(reactions, &emoji, burst, own(&payload["user_id"]));
+            }
+            "MESSAGE_REACTION_REMOVE_ALL" => reactions.clear(),
+            "MESSAGE_REACTION_REMOVE_EMOJI" => reactions.retain(|r| !same_emoji(&r.emoji, &emoji)),
+            _ => {}
+        }
     }
 
     /// Insert or replace a channel in the cache.  A guild channel is skipped
@@ -412,14 +557,22 @@ impl Cache {
 
     // ── Gateway event updates (payloads already normalized) ─────────────────
 
-    /// Cache what a READY payload carries: a user session's guilds and the
-    /// deduplicated `users` (DEDUPE_USER_OBJECTS capability).
+    /// Start a new session epoch from a READY payload and cache what it
+    /// carries: a user session's guilds, the deduplicated `users`
+    /// (DEDUPE_USER_OBJECTS capability), read states and presences.
     ///
     /// A bot's READY lists only unavailable guild stubs, which are skipped;
     /// its guilds arrive later through GUILD_CREATE. READY starts a new
     /// session and lists all of its guilds, so cached guilds it does not
     /// list are gone.
     pub(crate) fn update_from_ready(&self, ready: &Value) {
+        // Nothing missed since the last session is replayed: see the module
+        // docs.
+        self.messages.clear();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut me) = self.current_user_id.lock() {
+            *me = ready["user"]["id"].as_str().map(str::to_owned);
+        }
         if let Some(guilds) = ready["guilds"].as_array() {
             let listed: HashSet<&str> = guilds.iter().filter_map(|g| g["id"].as_str()).collect();
             let mut gone: HashSet<String> = self.guilds.iter().map(|g| g.key().clone()).collect();
@@ -435,18 +588,83 @@ impl Cache {
         }
         if let Some(users) = ready["users"].as_array() {
             for user in users {
-                if let Ok(user) = serde_json::from_value::<User>(user.clone()) {
+                if let Ok(user) = User::deserialize(user) {
                     self.upsert_user(user);
                 }
             }
         }
+
+        let read_state = ReadState::deserialize(&ready["read_state"]).ok();
+        // A partial read state lists only what changed.
+        if !read_state.as_ref().is_some_and(|r| r.partial) {
+            self.read_states.clear();
+        }
+        let channels = read_state
+            .into_iter()
+            .flat_map(|r| r.entries)
+            .filter(|e| e.read_state_type == 0);
+        for entry in channels {
+            let state = ChannelReadState {
+                entry,
+                ack_version: None,
+            };
+            self.read_states.insert(state.entry.id.clone(), state);
+        }
+
+        self.presences.clear();
+        if let Some(presences) = ready["presences"].as_array() {
+            for presence in presences {
+                self.update_presence(presence);
+            }
+        }
     }
 
-    /// Cache a gateway guild (from READY or GUILD_CREATE) with its channels
-    /// and roles. An unavailable guild carries nothing to cache.
+    /// Cache a gateway guild (from READY or GUILD_CREATE) with its channels,
+    /// threads and roles. An unavailable guild carries nothing to cache.
     pub(crate) fn upsert_gateway_guild(&self, payload: &Value) {
         if payload["unavailable"] != true {
-            self.store_guild(payload.clone(), payload);
+            self.store_guild(payload, payload);
+        }
+    }
+
+    /// Apply a MESSAGE_ACK unless the channel's read state took a newer ack,
+    /// as a RESUME may replay an older one. The version, not the message id,
+    /// decides: marking a channel unread acks an older message.
+    pub(crate) fn apply_message_ack(&self, payload: &Value) {
+        let Ok(ack) = MessageAckEvent::deserialize(payload) else {
+            return;
+        };
+        let mut state = self
+            .read_states
+            .entry(ack.channel_id.clone())
+            .or_insert_with(|| ChannelReadState {
+                entry: ReadStateEntry {
+                    id: ack.channel_id,
+                    read_state_type: 0,
+                    last_message_id: None,
+                    mention_count: 0,
+                },
+                ack_version: None,
+            });
+        if state
+            .ack_version
+            .is_some_and(|version| version > ack.version)
+        {
+            return;
+        }
+        state.entry.last_message_id = Some(ack.message_id);
+        state.entry.mention_count = ack.mention_count.unwrap_or(0);
+        state.ack_version = Some(ack.version);
+    }
+
+    /// Cache the presence a PRESENCE_UPDATE or a READY `presences` entry
+    /// carries.  No-op if `cache_users` is false.
+    pub(crate) fn update_presence(&self, payload: &Value) {
+        if !self.settings.cache_users {
+            return;
+        }
+        if let Ok(presence) = PresenceUpdateEvent::deserialize(payload) {
+            self.presences.insert(presence.user.id.clone(), presence);
         }
     }
 
@@ -474,10 +692,10 @@ impl Cache {
         match (cached, payload.as_object()) {
             (Some(Value::Object(mut fields)), Some(update)) => {
                 fields.extend(update.clone());
-                self.store_guild(Value::Object(fields), payload);
+                self.store_guild(&Value::Object(fields), payload);
             }
             _ => {
-                let roles = serde_json::from_value::<Vec<Role>>(payload["roles"].clone());
+                let roles = Vec::<Role>::deserialize(&payload["roles"]);
                 if let (Some(id), Ok(roles)) = (payload["id"].as_str(), roles) {
                     self.replace_guild_roles(id, &roles);
                 }
@@ -485,12 +703,17 @@ impl Cache {
         }
     }
 
-    /// Cache a channel from CHANNEL_CREATE or CHANNEL_UPDATE, also in its
-    /// cached guild's `channels` list.
+    /// Cache a channel from CHANNEL_CREATE or CHANNEL_UPDATE, or a thread,
+    /// also in its cached guild's `channels` or `threads` list.
     pub(crate) fn update_channel(&self, channel: Channel) {
         let guild_id = channel.guild_id.as_deref();
         if let Some(mut guild) = guild_id.and_then(|id| self.guilds.get_mut(id)) {
-            let channels = &mut guild.value.channels;
+            let guild = &mut guild.value;
+            let channels = if channel.is_thread() {
+                &mut guild.threads
+            } else {
+                &mut guild.channels
+            };
             match channels.iter_mut().find(|c| c.id == channel.id) {
                 Some(slot) => *slot = channel.clone(),
                 None => channels.push(channel.clone()),
@@ -499,11 +722,113 @@ impl Cache {
         self.upsert_channel(channel);
     }
 
+    /// Cache a thread from THREAD_CREATE or THREAD_UPDATE. THREAD_UPDATE
+    /// carries no `member`, so the user's cached membership is kept.
+    pub(crate) fn update_thread(&self, mut thread: Channel) {
+        if thread.member.is_none() {
+            thread.member = self
+                .channels
+                .get(&thread.id)
+                .and_then(|cached| cached.member.clone());
+        }
+        self.update_channel(thread);
+    }
+
+    /// Apply a THREAD_LIST_SYNC: the active threads of the parent channels in
+    /// `channel_ids`, or of the whole guild when it has none, become the ones
+    /// it lists. A cached thread it omits is dropped with its messages,
+    /// unless it is archived, since the sync lists only active threads.
+    pub(crate) fn sync_threads(&self, payload: &Value) {
+        let Some(guild_id) = payload["guild_id"].as_str() else {
+            return;
+        };
+        let parents: Option<HashSet<&str>> = payload["channel_ids"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_str).collect());
+        // The user's memberships of the synced threads, by thread id.
+        let joined: HashMap<&str, &Value> = payload["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| Some((m["id"].as_str()?, m)))
+            .collect();
+        let mut threads: Vec<Channel> = Vec::new();
+        for raw in payload["threads"].as_array().into_iter().flatten() {
+            let Ok(mut thread) = Channel::deserialize(raw) else {
+                continue;
+            };
+            thread.guild_id.get_or_insert_with(|| guild_id.to_owned());
+            if thread.member.is_none() {
+                thread.member = joined
+                    .get(thread.id.as_str())
+                    .and_then(|m| ThreadMember::deserialize(*m).ok());
+            }
+            threads.push(thread);
+        }
+
+        let listed: HashSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+        let stale = |c: &Channel| {
+            c.is_thread()
+                && !listed.contains(c.id.as_str())
+                && c.thread_metadata.as_ref().is_none_or(|m| !m.archived)
+                && parents.as_ref().is_none_or(|parents| {
+                    c.parent_id
+                        .as_deref()
+                        .is_some_and(|id| parents.contains(id))
+                })
+        };
+        self.remove_guild_channels(guild_id, |c| !stale(c));
+        if let Some(mut guild) = self.guilds.get_mut(guild_id) {
+            guild.value.threads.retain(|t| !stale(t));
+        }
+        for thread in threads {
+            self.update_channel(thread);
+        }
+    }
+
+    /// Apply a THREAD_MEMBER_UPDATE, the user's own membership of a cached
+    /// thread.
+    pub(crate) fn update_thread_member(&self, payload: &Value) {
+        let Some(mut thread) = payload["id"].as_str().and_then(|id| self.channel(id)) else {
+            return;
+        };
+        if let Ok(member) = ThreadMember::deserialize(payload) {
+            thread.member = Some(member);
+            self.update_channel(thread);
+        }
+    }
+
+    /// Apply a THREAD_MEMBERS_UPDATE to a cached thread: its member count,
+    /// and the user's membership when the user joined or left.
+    pub(crate) fn update_thread_members(&self, payload: &Value) {
+        let Some(mut thread) = payload["id"].as_str().and_then(|id| self.channel(id)) else {
+            return;
+        };
+        let count = payload["member_count"].as_u64();
+        if let Some(count) = count.and_then(|c| u32::try_from(c).ok()) {
+            thread.member_count = Some(count);
+        }
+        if let Some(me) = self.current_user_id() {
+            let is_me = |id: &Value| id.as_str() == Some(me.as_str());
+            let added = payload["added_members"].as_array();
+            if let Some(member) = added.and_then(|a| a.iter().find(|m| is_me(&m["user_id"]))) {
+                thread.member = ThreadMember::deserialize(member).ok();
+            }
+            let removed = payload["removed_member_ids"].as_array();
+            if removed.is_some_and(|ids| ids.iter().any(is_me)) {
+                thread.member = None;
+            }
+        }
+        self.update_channel(thread);
+    }
+
     /// Remove a channel or thread on CHANNEL_DELETE or THREAD_DELETE, with
-    /// its messages, also from its cached guild's `channels` list.
+    /// its messages, also from its cached guild's `channels` or `threads`
+    /// list.
     pub(crate) fn delete_channel(&self, guild_id: Option<&str>, channel_id: &str) {
         if let Some(mut guild) = guild_id.and_then(|id| self.guilds.get_mut(id)) {
             guild.value.channels.retain(|c| c.id != channel_id);
+            guild.value.threads.retain(|c| c.id != channel_id);
         }
         self.remove_channel(channel_id);
         self.messages.remove(channel_id);
@@ -535,26 +860,27 @@ impl Cache {
         self.remove_role(role_id);
     }
 
-    /// Cache `guild`, and the channels and roles `payload` itself carries.
+    /// Cache `guild`, and the channels, threads and roles `payload` itself
+    /// carries.
     ///
     /// Lists `guild` keeps from the cached guild are already in the per-id
     /// channel and role caches, which may hold newer entries.
-    fn store_guild(&self, guild: Value, payload: &Value) {
-        let guild: Guild = match serde_json::from_value(guild) {
+    fn store_guild(&self, guild: &Value, payload: &Value) {
+        let guild = match Guild::deserialize(guild) {
             Ok(guild) => guild,
             Err(e) => {
                 warn!(guild_id = ?payload["id"].as_str(), error = %e, "Failed to cache guild");
                 return;
             }
         };
-        // A payload's channel or role list is the guild's whole list, so a
-        // cached entry it lacks was deleted, e.g. while the session was down.
+        // A payload's channel, thread or role list is the guild's whole list,
+        // so a cached entry it lacks was deleted, e.g. while the session was
+        // down. A user session's READY lists only the threads the user joined.
         if payload.get("channels").is_some() {
-            let listed: HashSet<&str> = guild.channels.iter().map(|c| c.id.as_str()).collect();
-            self.remove_guild_channels(&guild.id, |id| listed.contains(id));
-            for channel in &guild.channels {
-                self.upsert_channel(channel.clone());
-            }
+            self.replace_guild_channels(&guild.id, &guild.channels, |c| !c.is_thread());
+        }
+        if payload.get("threads").is_some() {
+            self.replace_guild_channels(&guild.id, &guild.threads, Channel::is_thread);
         }
         if payload.get("roles").is_some() {
             self.replace_guild_roles(&guild.id, &guild.roles);
@@ -573,11 +899,26 @@ impl Cache {
         }
     }
 
+    /// Cache `channels` as all the channels of `guild_id` that `in_list`
+    /// selects, dropping its cached ones that `channels` lacks.
+    fn replace_guild_channels(
+        &self,
+        guild_id: &str,
+        channels: &[Channel],
+        in_list: impl Fn(&Channel) -> bool,
+    ) {
+        let listed: HashSet<&str> = channels.iter().map(|c| c.id.as_str()).collect();
+        self.remove_guild_channels(guild_id, |c| !in_list(c) || listed.contains(c.id.as_str()));
+        for channel in channels {
+            self.upsert_channel(channel.clone());
+        }
+    }
+
     /// Remove the cached channels of `guild_id` for which `keep` is false,
     /// with their messages.
-    fn remove_guild_channels(&self, guild_id: &str, keep: impl Fn(&str) -> bool) {
+    fn remove_guild_channels(&self, guild_id: &str, keep: impl Fn(&Channel) -> bool) {
         self.channels.retain(|id, channel| {
-            let drop = channel.guild_id.as_deref() == Some(guild_id) && !keep(id);
+            let drop = channel.guild_id.as_deref() == Some(guild_id) && !keep(channel);
             if drop {
                 self.messages.remove(id);
             }
@@ -625,6 +966,86 @@ impl Cache {
         self.evict_expired(&self.guilds);
         self.evict_expired(&self.users);
     }
+
+    /// The current user's id, from the last READY.
+    fn current_user_id(&self) -> Option<String> {
+        self.current_user_id.lock().ok()?.clone()
+    }
+}
+
+/// Whether two reaction emojis are the same: custom ones by id, others by
+/// name.
+fn same_emoji(a: &Emoji, b: &Emoji) -> bool {
+    match (&a.id, &b.id) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => a.name == b.name,
+        _ => false,
+    }
+}
+
+/// Count a reaction with `emoji` into `reactions`; `own` when the current
+/// user added it.
+fn add_reaction(reactions: &mut Vec<Reaction>, emoji: &Emoji, burst: bool, own: bool) {
+    let Some(reaction) = reactions.iter_mut().find(|r| same_emoji(&r.emoji, emoji)) else {
+        reactions.push(Reaction {
+            count: 1,
+            me: own && !burst,
+            emoji: emoji.clone(),
+            count_details: Some(ReactionCountDetails {
+                burst: u64::from(burst),
+                normal: u64::from(!burst),
+            }),
+            me_burst: Some(own && burst),
+            burst_colors: None,
+        });
+        return;
+    };
+    let mine = if burst {
+        reaction.me_burst.get_or_insert(false)
+    } else {
+        &mut reaction.me
+    };
+    // The user reacts once per emoji and kind, so this is a replay, as a
+    // RESUME sends.
+    if own && *mine {
+        return;
+    }
+    *mine |= own;
+    reaction.count += 1;
+    if let Some(details) = &mut reaction.count_details {
+        if burst {
+            details.burst += 1;
+        } else {
+            details.normal += 1;
+        }
+    }
+}
+
+/// Take a reaction with `emoji` out of `reactions`, dropping it at a count
+/// of 0; `own` when the current user removed it.
+fn remove_reaction(reactions: &mut Vec<Reaction>, emoji: &Emoji, burst: bool, own: bool) {
+    let Some(reaction) = reactions.iter_mut().find(|r| same_emoji(&r.emoji, emoji)) else {
+        return;
+    };
+    let mine = if burst {
+        reaction.me_burst.get_or_insert(false)
+    } else {
+        &mut reaction.me
+    };
+    // The user has no such reaction to remove: a replay.
+    if own && !*mine {
+        return;
+    }
+    *mine &= !own;
+    reaction.count = reaction.count.saturating_sub(1);
+    if let Some(details) = &mut reaction.count_details {
+        if burst {
+            details.burst = details.burst.saturating_sub(1);
+        } else {
+            details.normal = details.normal.saturating_sub(1);
+        }
+    }
+    reactions.retain(|r| r.count > 0);
 }
 
 #[cfg(test)]
@@ -1112,7 +1533,7 @@ mod tests {
             ]
         }));
         cache.upsert_gateway_guild(&gateway_guild("g2"));
-        // t1 is a thread of g1: threads are not cached as channels.
+        // t1 is a thread of g1 that the cache never listed.
         for (channel, guild) in [("c1", "g1"), ("c2", "g1"), ("t1", "g1"), ("c-g2", "g2")] {
             let mut msg = make_msg(channel, "m1", "hi");
             msg.guild_id = Some(guild.to_string());
@@ -1139,6 +1560,298 @@ mod tests {
             "other guilds are untouched"
         );
         assert_eq!(cache.message_count(), 1);
+    }
+
+    /// A public thread `id` of g1 under `parent`.
+    fn thread(id: &str, parent: &str, archived: bool) -> Value {
+        serde_json::json!({
+            "id": id, "type": 11, "guild_id": "g1", "parent_id": parent,
+            "thread_metadata": {
+                "archived": archived, "auto_archive_duration": 1440,
+                "archive_timestamp": "2026-01-01T00:00:00+00:00", "locked": false
+            }
+        })
+    }
+
+    /// The membership of user `user_id` in thread `id`.
+    fn thread_member(id: &str, user_id: &str) -> Value {
+        serde_json::json!({
+            "id": id, "user_id": user_id, "join_timestamp": "2026-01-01T00:00:00+00:00", "flags": 1
+        })
+    }
+
+    #[test]
+    fn threads_are_cached_from_guild_payloads_and_thread_events() {
+        let cache = Cache::new();
+        let mut joined = thread("t1", "c1", false);
+        joined["member"] = thread_member("t1", "u1");
+        cache.update_from_ready(&serde_json::json!({
+            "user": { "id": "u1", "username": "me" },
+            "guilds": [{
+                "id": "g1",
+                "channels": [{ "id": "c1", "type": 0, "guild_id": "g1" }],
+                "threads": [joined, thread("t2", "c1", false)]
+            }]
+        }));
+        assert_eq!(cache.guild("g1").expect("READY caches g1").threads.len(), 2);
+        assert!(cache.channel("t1").and_then(|t| t.member).is_some());
+
+        let mut renamed = thread("t1", "c1", false);
+        renamed["name"] = "renamed".into();
+        cache.update_thread(Channel::deserialize(&renamed).expect("thread parses"));
+        let t1 = cache.channel("t1").expect("t1 stays cached");
+        assert_eq!(t1.name.as_deref(), Some("renamed"));
+        assert!(t1.member.is_some(), "THREAD_UPDATE carries no membership");
+
+        cache.update_thread_members(&serde_json::json!({
+            "id": "t1", "guild_id": "g1", "member_count": 4, "removed_member_ids": ["u1"]
+        }));
+        let t1 = cache.channel("t1").expect("t1 stays cached");
+        assert_eq!(t1.member_count, Some(4));
+        assert!(t1.member.is_none(), "the user left t1");
+        cache.update_thread_member(&thread_member("t2", "u1"));
+        assert!(cache.channel("t2").and_then(|t| t.member).is_some());
+
+        cache.delete_channel(Some("g1"), "t2");
+        assert!(cache.channel("t2").is_none());
+        let guild = cache.guild("g1").expect("g1 stays cached");
+        let threads: Vec<(String, Option<String>)> =
+            guild.threads.into_iter().map(|t| (t.id, t.name)).collect();
+        assert_eq!(threads, [("t1".to_string(), Some("renamed".to_string()))]);
+        assert_eq!(guild.channels.len(), 1, "threads stay out of `channels`");
+    }
+
+    #[test]
+    fn thread_list_sync_replaces_the_active_threads_of_its_parents() {
+        let cache = Cache::new();
+        cache.upsert_gateway_guild(&serde_json::json!({
+            "id": "g1",
+            "threads": [
+                thread("t1", "c1", false),
+                thread("t2", "c1", true),
+                thread("t3", "c2", false)
+            ]
+        }));
+        let mut msg = make_msg("t1", "m1", "hi");
+        msg.guild_id = Some("g1".to_string());
+        cache.upsert_message(msg);
+
+        cache.sync_threads(&serde_json::json!({
+            "guild_id": "g1",
+            "channel_ids": ["c1"],
+            "threads": [thread("t4", "c1", false)],
+            "members": [thread_member("t4", "u1")]
+        }));
+        assert!(
+            cache.channel("t1").is_none(),
+            "c1's sync no longer lists t1"
+        );
+        assert!(
+            cache.message("t1", "m1").is_none(),
+            "t1's messages go with it"
+        );
+        assert!(
+            cache.channel("t2").is_some(),
+            "a sync lists only active threads"
+        );
+        assert!(cache.channel("t3").is_some(), "c2 was not synced");
+        assert!(cache.channel("t4").and_then(|t| t.member).is_some());
+        let threads: Vec<String> = cache
+            .guild("g1")
+            .expect("g1 stays cached")
+            .threads
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(threads, ["t2", "t3", "t4"]);
+
+        // Without `channel_ids` a sync covers the whole guild.
+        cache.sync_threads(&serde_json::json!({
+            "guild_id": "g1", "threads": [thread("t4", "c1", false)]
+        }));
+        assert!(cache.channel("t3").is_none());
+        assert!(cache.channel("t4").is_some());
+    }
+
+    #[test]
+    fn an_update_replaces_only_a_cached_message_and_returns_the_old_one() {
+        let cache = Cache::new();
+        for id in ["10", "20", "30"] {
+            cache.upsert_message(make_msg("ch1", id, "v1"));
+        }
+        // An edit of an old message the ring does not hold.
+        assert!(cache
+            .update_message(make_msg("ch1", "5", "edited"), false)
+            .is_none());
+        let ids: Vec<String> = cache
+            .channel_messages("ch1")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["10", "20", "30"],
+            "channel_messages stays oldest first"
+        );
+
+        let old = cache
+            .update_message(make_msg("ch1", "20", "v2"), false)
+            .expect("20 is cached");
+        assert_eq!(old.content, "v1", "listeners get the replaced version");
+        assert_eq!(
+            cache.message("ch1", "20").map(|m| m.content).as_deref(),
+            Some("v2")
+        );
+    }
+
+    #[test]
+    fn reaction_events_update_the_cached_message() {
+        let cache = Cache::new();
+        cache.update_from_ready(&serde_json::json!({ "user": { "id": "me", "username": "me" } }));
+        cache.upsert_message(make_msg("ch1", "m1", "hi"));
+        let reaction = |user_id: &str| {
+            serde_json::json!({
+                "channel_id": "ch1", "message_id": "m1", "user_id": user_id, "burst": false,
+                "emoji": { "id": null, "name": "a" }
+            })
+        };
+        let reactions = || -> Vec<(String, u32, bool, u64)> {
+            let message = cache.message("ch1", "m1").expect("m1 stays cached");
+            let reactions = message.reactions.into_iter();
+            reactions
+                .map(|r| {
+                    let normal = r.count_details.map_or(0, |d| d.normal);
+                    (r.emoji.name.unwrap_or_default(), r.count, r.me, normal)
+                })
+                .collect()
+        };
+
+        cache.update_reactions("MESSAGE_REACTION_ADD", &reaction("u2"));
+        cache.update_reactions("MESSAGE_REACTION_ADD", &reaction("me"));
+        cache.update_reactions("MESSAGE_REACTION_ADD", &reaction("me"));
+        cache.update_reactions(
+            "MESSAGE_REACTION_ADD_MANY",
+            &serde_json::json!({
+                "channel_id": "ch1", "message_id": "m1",
+                "reactions": [{ "emoji": { "id": "e1", "name": "b" }, "users": ["u2", "u3"] }]
+            }),
+        );
+        assert_eq!(
+            reactions(),
+            [
+                ("a".to_string(), 2, true, 2),
+                ("b".to_string(), 2, false, 2)
+            ],
+            "the user's own reaction counts once, as a RESUME may replay it"
+        );
+
+        cache.update_message(make_msg("ch1", "m1", "edited"), true);
+        cache.update_reactions("MESSAGE_REACTION_REMOVE", &reaction("me"));
+        assert_eq!(
+            reactions(),
+            [
+                ("a".to_string(), 1, false, 1),
+                ("b".to_string(), 2, false, 2)
+            ],
+            "an edit without `reactions` keeps them"
+        );
+
+        cache.update_reactions(
+            "MESSAGE_REACTION_REMOVE_EMOJI",
+            &serde_json::json!({
+                "channel_id": "ch1", "message_id": "m1", "emoji": { "id": "e1", "name": "b" }
+            }),
+        );
+        cache.update_reactions("MESSAGE_REACTION_REMOVE", &reaction("u2"));
+        assert!(reactions().is_empty(), "a reaction goes at a count of 0");
+        cache.update_reactions("MESSAGE_REACTION_ADD", &reaction("u2"));
+        cache.update_reactions(
+            "MESSAGE_REACTION_REMOVE_ALL",
+            &serde_json::json!({ "channel_id": "ch1", "message_id": "m1" }),
+        );
+        assert!(reactions().is_empty());
+    }
+
+    #[test]
+    fn a_ready_starts_a_new_epoch_without_the_old_messages() {
+        let cache = Cache::new();
+        assert_eq!(cache.epoch(), 0);
+        cache.update_from_ready(&serde_json::json!({ "guilds": [gateway_guild("g1")] }));
+        cache.upsert_message(make_msg("c-g1", "m1", "before the gap"));
+        // A new session: nothing missed since the last one is replayed.
+        cache.update_from_ready(&serde_json::json!({ "guilds": [gateway_guild("g1")] }));
+        assert_eq!(cache.epoch(), 2);
+        assert_eq!(cache.message_count(), 0);
+        assert!(cache.channel("c-g1").is_some());
+    }
+
+    #[test]
+    fn read_states_are_reseeded_by_ready_and_moved_by_newer_acks() {
+        let cache = Cache::new();
+        cache.update_from_ready(&serde_json::json!({
+            "read_state": {
+                "version": 5,
+                "partial": false,
+                "entries": [
+                    { "id": "c1", "last_message_id": "10", "mention_count": 2 },
+                    { "id": "c2", "last_message_id": "20" },
+                    { "id": "e1", "read_state_type": 1 }
+                ]
+            }
+        }));
+        let read = |channel_id: &str| {
+            cache
+                .read_state(channel_id)
+                .map(|s| (s.last_message_id.unwrap_or_default(), s.mention_count))
+        };
+        assert_eq!(read("c1"), Some(("10".to_string(), 2)));
+        assert!(read("e1").is_none(), "only channel read states are kept");
+
+        let ack = |message_id: &str, version: u64| {
+            serde_json::json!({
+                "channel_id": "c1", "message_id": message_id, "version": version,
+                "flags": 0, "last_viewed": null
+            })
+        };
+        cache.apply_message_ack(&ack("12", 100));
+        cache.apply_message_ack(&ack("11", 99));
+        assert_eq!(
+            read("c1"),
+            Some(("12".to_string(), 0)),
+            "an older ack, as a RESUME replays, does not move it back"
+        );
+        cache.apply_message_ack(&ack("9", 101));
+        assert_eq!(
+            read("c1"),
+            Some(("9".to_string(), 0)),
+            "marking unread acks an older message with a newer version"
+        );
+
+        cache.update_from_ready(&serde_json::json!({
+            "read_state": [{ "id": "c2", "last_message_id": "21" }]
+        }));
+        assert!(read("c1").is_none(), "a READY replaces the read states");
+        assert_eq!(read("c2"), Some(("21".to_string(), 0)));
+    }
+
+    #[test]
+    fn presences_come_from_ready_and_presence_updates() {
+        let cache = Cache::new();
+        let presence = |user_id: &str, status: &str| serde_json::json!({ "user": { "id": user_id }, "status": status, "activities": [] });
+        cache.update_from_ready(&serde_json::json!({
+            "presences": [presence("u1", "idle"), presence("u2", "online")]
+        }));
+        cache.update_presence(&presence("u1", "dnd"));
+        assert_eq!(
+            cache.presence("u1").map(|p| p.status).as_deref(),
+            Some("dnd")
+        );
+        assert!(cache.presence("u2").is_some());
+        cache.update_from_ready(&serde_json::json!({ "presences": [] }));
+        assert!(
+            cache.presence("u2").is_none(),
+            "a READY replaces the presences"
+        );
     }
 
     #[test]

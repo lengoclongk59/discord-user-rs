@@ -1,7 +1,8 @@
 //! Main DiscordUser client combining HTTP, WebSocket, and event handling
 
-use std::{collections::HashMap, sync::Arc};
+use std::{any::Any, collections::HashMap, sync::Arc};
 
+use serde::Deserialize;
 use tokio::sync::{broadcast, RwLock};
 use tracing::{debug, info, warn};
 
@@ -258,31 +259,43 @@ impl DiscordUser {
                                 "GUILD_DELETE" => cache.delete_gateway_guild(&event.data),
                                 // Cache the message and its author. Both events
                                 // carry the whole message, so it is parsed once.
+                                // Listeners get the version an update replaced.
                                 #[cfg(feature = "cache")]
                                 "MESSAGE_CREATE" | "MESSAGE_UPDATE" => {
-                                    match serde_json::from_value::<Message>(event.data.clone()) {
-                                        Ok(msg) => {
+                                    match Message::deserialize(&event.data) {
+                                        Ok(msg) if event.event_type == "MESSAGE_CREATE" => {
                                             cache.upsert_user(msg.author.clone());
                                             cache.upsert_message(msg);
+                                        }
+                                        Ok(msg) => {
+                                            cache.upsert_user(msg.author.clone());
+                                            let keep_reactions =
+                                                event.data.get("reactions").is_none();
+                                            event.cached_message = cache
+                                                .update_message(msg, keep_reactions)
+                                                .map(Arc::new);
                                         }
                                         // A partial update, such as a link's embed,
                                         // may still name its author.
                                         Err(_) => {
-                                            if let Ok(author) = serde_json::from_value::<User>(
-                                                event.data["author"].clone(),
-                                            ) {
+                                            if let Ok(author) =
+                                                User::deserialize(&event.data["author"])
+                                            {
                                                 cache.upsert_user(author);
                                             }
                                         }
                                     }
                                 }
+                                // Listeners get the deleted message.
                                 #[cfg(feature = "cache")]
                                 "MESSAGE_DELETE" => {
-                                    let channel_id =
-                                        event.data["channel_id"].as_str().unwrap_or("");
-                                    let message_id = event.data["id"].as_str().unwrap_or("");
-                                    if !channel_id.is_empty() && !message_id.is_empty() {
-                                        cache.remove_message(channel_id, message_id);
+                                    if let (Some(channel_id), Some(message_id)) = (
+                                        event.data["channel_id"].as_str(),
+                                        event.data["id"].as_str(),
+                                    ) {
+                                        event.cached_message = cache
+                                            .remove_message(channel_id, message_id)
+                                            .map(Arc::new);
                                     }
                                 }
                                 #[cfg(feature = "cache")]
@@ -299,9 +312,20 @@ impl DiscordUser {
                                 }
                                 // Cache guild members' user objects
                                 #[cfg(feature = "cache")]
+                                "MESSAGE_REACTION_ADD"
+                                | "MESSAGE_REACTION_ADD_MANY"
+                                | "MESSAGE_REACTION_REMOVE"
+                                | "MESSAGE_REACTION_REMOVE_ALL"
+                                | "MESSAGE_REACTION_REMOVE_EMOJI" => {
+                                    cache.update_reactions(&event.event_type, &event.data);
+                                }
+                                #[cfg(feature = "cache")]
+                                "MESSAGE_ACK" => cache.apply_message_ack(&event.data),
+                                #[cfg(feature = "cache")]
+                                "PRESENCE_UPDATE" => cache.update_presence(&event.data),
+                                #[cfg(feature = "cache")]
                                 "GUILD_MEMBER_ADD" | "GUILD_MEMBER_UPDATE" => {
-                                    if let Ok(member_user) =
-                                        serde_json::from_value::<User>(event.data["user"].clone())
+                                    if let Ok(member_user) = User::deserialize(&event.data["user"])
                                     {
                                         cache.upsert_user(member_user);
                                     }
@@ -309,20 +333,28 @@ impl DiscordUser {
                                 // Keep current user up to date
                                 #[cfg(feature = "cache")]
                                 "USER_UPDATE" => {
-                                    if let Ok(updated_user) =
-                                        serde_json::from_value::<User>(event.data.clone())
-                                    {
+                                    if let Ok(updated_user) = User::deserialize(&event.data) {
                                         cache.upsert_user(updated_user);
                                     }
                                 }
                                 #[cfg(feature = "cache")]
                                 "CHANNEL_CREATE" | "CHANNEL_UPDATE" => {
-                                    if let Ok(channel) =
-                                        serde_json::from_value::<Channel>(event.data.clone())
-                                    {
+                                    if let Ok(channel) = Channel::deserialize(&event.data) {
                                         cache.update_channel(channel);
                                     }
                                 }
+                                #[cfg(feature = "cache")]
+                                "THREAD_CREATE" | "THREAD_UPDATE" => {
+                                    if let Ok(thread) = Channel::deserialize(&event.data) {
+                                        cache.update_thread(thread);
+                                    }
+                                }
+                                #[cfg(feature = "cache")]
+                                "THREAD_LIST_SYNC" => cache.sync_threads(&event.data),
+                                #[cfg(feature = "cache")]
+                                "THREAD_MEMBER_UPDATE" => cache.update_thread_member(&event.data),
+                                #[cfg(feature = "cache")]
+                                "THREAD_MEMBERS_UPDATE" => cache.update_thread_members(&event.data),
                                 #[cfg(feature = "cache")]
                                 "CHANNEL_DELETE" | "THREAD_DELETE" => {
                                     if let Some(id) = event.data["id"].as_str() {
@@ -331,9 +363,7 @@ impl DiscordUser {
                                 }
                                 #[cfg(feature = "cache")]
                                 "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
-                                    if let Ok(role) =
-                                        serde_json::from_value::<Role>(event.data["role"].clone())
-                                    {
+                                    if let Ok(role) = Role::deserialize(&event.data["role"]) {
                                         cache.update_guild_role(
                                             event.data["guild_id"].as_str(),
                                             role,
@@ -413,7 +443,8 @@ impl DiscordUser {
         /// in either order. See [`Self::on_typed_event_ordered`] for gateway
         /// order.
         on_message_update => "MESSAGE_UPDATE", crate::typed_events::MessageUpdateEvent;
-        /// Register a handler for MESSAGE_DELETE events with typed data
+        /// Register a handler for MESSAGE_DELETE events with typed data. The
+        /// event's `message` holds the deleted message when the cache had it.
         on_message_delete => "MESSAGE_DELETE", crate::typed_events::MessageDeleteEvent;
         /// Register a handler for MESSAGE_DELETE_BULK events with typed data
         on_message_delete_bulk => "MESSAGE_DELETE_BULK", crate::typed_events::MessageDeleteBulkEvent;
@@ -574,10 +605,16 @@ impl DiscordUser {
     where
         F: Fn(crate::typed_events::TypedEvent) + Send + Sync + 'static,
     {
+        use crate::typed_events::TypedEvent;
+
         self.events
             .on_any_event(move |event| {
-                let typed =
-                    crate::typed_events::TypedEvent::from_raw(&event.event_type, event.data);
+                let mut typed = TypedEvent::from_raw(&event.event_type, event.data);
+                match &mut typed {
+                    TypedEvent::MessageUpdate(update) => update.old_message = event.cached_message,
+                    TypedEvent::MessageDelete(delete) => delete.message = event.cached_message,
+                    _ => {}
+                }
                 callback(typed);
             })
             .await
@@ -755,13 +792,28 @@ where
     T: serde::de::DeserializeOwned + 'static,
     F: Fn(T) + Send + Sync + 'static,
 {
-    move |event| match serde_json::from_value(event.data) {
-        Ok(typed) => callback(typed),
+    move |event| match serde_json::from_value::<T>(event.data) {
+        Ok(mut typed) => {
+            attach_cached_message(&mut typed, event.cached_message);
+            callback(typed)
+        }
         Err(e) => warn!(
             event_type = event_type,
             error = %e,
             "Failed to deserialize typed event"
         ),
+    }
+}
+
+/// Hand the message the cache replaced or removed
+/// ([`DispatchEvent::cached_message`]) to the typed events that carry it.
+fn attach_cached_message(typed: &mut dyn Any, cached: Option<Arc<Message>>) {
+    use crate::typed_events::{MessageDeleteEvent, MessageUpdateEvent};
+
+    if let Some(update) = typed.downcast_mut::<MessageUpdateEvent>() {
+        update.old_message = cached;
+    } else if let Some(delete) = typed.downcast_mut::<MessageDeleteEvent>() {
+        delete.message = cached;
     }
 }
 
@@ -793,8 +845,9 @@ fn normalize_dispatch(event_type: &str, data: &mut serde_json::Value) {
 ///
 /// A user session (CLIENT_STATE_V2 capability) nests the guild's own fields,
 /// such as `name` and `owner_id`, under `properties`; they are copied to the
-/// top level, where keys already present win. Channels nested in a guild
-/// payload carry no `guild_id`, so it is filled in from the guild's id.
+/// top level, where keys already present win. Channels, and threads, nested
+/// in a guild payload carry no `guild_id`, so it is filled in from the
+/// guild's id.
 fn normalize_gateway_guild(guild: &mut serde_json::Value) {
     let Some(fields) = guild.as_object_mut() else {
         return;
@@ -807,12 +860,14 @@ fn normalize_gateway_guild(guild: &mut serde_json::Value) {
     let Some(guild_id) = fields.get("id").cloned() else {
         return;
     };
-    let Some(channels) = fields.get_mut("channels").and_then(|c| c.as_array_mut()) else {
-        return;
-    };
-    for channel in channels.iter_mut().filter_map(|c| c.as_object_mut()) {
-        if channel.get("guild_id").is_none_or(|id| id.is_null()) {
-            channel.insert("guild_id".to_owned(), guild_id.clone());
+    for key in ["channels", "threads"] {
+        let Some(channels) = fields.get_mut(key).and_then(|c| c.as_array_mut()) else {
+            continue;
+        };
+        for channel in channels.iter_mut().filter_map(|c| c.as_object_mut()) {
+            if channel.get("guild_id").is_none_or(|id| id.is_null()) {
+                channel.insert("guild_id".to_owned(), guild_id.clone());
+            }
         }
     }
 }
@@ -853,7 +908,7 @@ async fn handle_ready_event(
 ) {
     // Parse and store user data
     if let Some(user_data) = data.get("user") {
-        if let Ok(ready_user) = serde_json::from_value::<ReadyEventUser>(user_data.clone()) {
+        if let Ok(ready_user) = ReadyEventUser::deserialize(user_data) {
             *user.write().await = Some(ready_user.into());
         }
     }
@@ -861,7 +916,7 @@ async fn handle_ready_event(
     // Parse and store relationships. A bot's READY has none, which leaves the
     // list as it is.
     if let Some(rels_data) = data.get("relationships") {
-        if let Ok(mut rels) = serde_json::from_value::<Vec<Relationship>>(rels_data.clone()) {
+        if let Ok(mut rels) = Vec::<Relationship>::deserialize(rels_data) {
             let mut current = relationships.write().await;
             // READY may still lack a user the REST fetch in init() returned.
             let mut known_users: HashMap<String, User> = current
@@ -881,7 +936,7 @@ async fn handle_relationship_add(
     data: &serde_json::Value,
     relationships: &Arc<RwLock<Vec<Relationship>>>,
 ) {
-    if let Ok(rel) = serde_json::from_value::<Relationship>(data.clone()) {
+    if let Ok(rel) = Relationship::deserialize(data) {
         let mut rels = relationships.write().await;
         // Update existing relationship or add new one
         if let Some(pos) = rels.iter().position(|r| r.id == rel.id) {
@@ -1112,6 +1167,7 @@ mod tests {
             "member_count": 3,
             "properties": { "id": "g1", "name": "Guild", "owner_id": "7", "member_count": 99 },
             "channels": [{ "id": "c1", "type": 0 }],
+            "threads": [{ "id": "t1", "type": 11, "parent_id": "c1" }],
             "roles": [{ "id": "g1", "name": "@everyone", "permissions": "1024" }]
         })
     }
@@ -1179,6 +1235,11 @@ mod tests {
             "the @everyone overwrite lookup needs the channel's guild id"
         );
         assert!(cache.role("g1").is_some());
+        assert_eq!(
+            cache.channel("t1").and_then(|t| t.guild_id).as_deref(),
+            Some("g1"),
+            "a nested thread gets its guild id too"
+        );
         assert!(
             cache.guild("g2").is_none(),
             "an unavailable guild is not cached"
@@ -1296,5 +1357,47 @@ mod tests {
             ("update", "v3".to_string()),
         ];
         assert_eq!(seen, expected);
+    }
+
+    #[tokio::test]
+    async fn typed_handlers_get_the_message_the_cache_replaced_or_removed() {
+        use crate::typed_events::{MessageDeleteEvent, MessageUpdateEvent};
+
+        let client = DiscordUser::new("token");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let updated = Arc::clone(&seen);
+        let _update = client
+            .on_typed_event_ordered("MESSAGE_UPDATE", move |e: MessageUpdateEvent| {
+                let old = e.old_message.map(|m| m.content.clone());
+                updated.lock().expect("test lock").push(old);
+            })
+            .await;
+        let deleted = Arc::clone(&seen);
+        let _delete = client
+            .on_typed_event_ordered("MESSAGE_DELETE", move |e: MessageDeleteEvent| {
+                let gone = e.message.map(|m| m.content.clone());
+                deleted.lock().expect("test lock").push(gone);
+            })
+            .await;
+        let message = |content: &str| {
+            json!({
+                "id": "1", "channel_id": "9", "content": content, "type": 0,
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "author": { "id": "7", "username": "a" }
+            })
+        };
+        let cached = |content: &str| Message::deserialize(&message(content)).map(Arc::new).ok();
+        let mut update = DispatchEvent::new("MESSAGE_UPDATE".to_string(), message("v2"));
+        update.cached_message = cached("v1");
+        client.events.dispatch(update).await;
+        let mut delete = DispatchEvent::new(
+            "MESSAGE_DELETE".to_string(),
+            json!({ "id": "1", "channel_id": "9" }),
+        );
+        delete.cached_message = cached("v2");
+        client.events.dispatch(delete).await;
+
+        let seen: Vec<Option<String>> = seen.lock().expect("test lock").clone();
+        assert_eq!(seen, [Some("v1".to_string()), Some("v2".to_string())]);
     }
 }

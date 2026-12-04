@@ -100,6 +100,11 @@ pub struct Guild {
     pub roles: Vec<Role>,
     #[serde(default)]
     pub channels: Vec<Channel>,
+    /// Active threads. READY and GUILD_CREATE list them, a user session's
+    /// READY only those the user has joined; in a cached guild, thread events
+    /// keep the list current.
+    #[serde(default)]
+    pub threads: Vec<Channel>,
     #[serde(default)]
     pub emojis: Vec<GuildEmoji>,
     #[serde(default)]
@@ -398,6 +403,17 @@ impl Channel {
     /// Mirrors serenity's `Channel::mention()` / `GuildChannel::mention()`.
     pub fn mention(&self) -> String {
         format!("<#{}>", self.id)
+    }
+
+    /// Whether this channel is a thread: an announcement, public or private
+    /// one.
+    pub fn is_thread(&self) -> bool {
+        matches!(
+            self.channel_type,
+            ChannelType::AnnouncementThread
+                | ChannelType::PublicThread
+                | ChannelType::PrivateThread
+        )
     }
 }
 

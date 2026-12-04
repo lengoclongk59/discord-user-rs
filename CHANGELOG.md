@@ -379,6 +379,17 @@
   called as an inherent function reads the update's own fields and leaves
   `message` `None`; parse the event through `Deserialize`
   (`serde_json::from_value`, `TypedEvent::from_raw`) to get it.
+- `Guild` has `threads`, `DispatchEvent` has `cached_message`,
+  `MessageUpdateEvent` has `old_message` and `MessageDeleteEvent` has
+  `message` (see "Added — library"), so a struct literal of any of them must
+  set them; build a `DispatchEvent` with `DispatchEvent::new`.
+- A READY drops every cached message and bumps the new `Cache::epoch`: a
+  READY follows a new IDENTIFY, after which Discord replays nothing that
+  happened while the session was down, so the cached messages could be
+  stale or missing. A RESUME keeps them. READY also replaces the cached read
+  states and presences.
+- MESSAGE_UPDATE replaces a message the cache holds and no longer adds one
+  it does not (see "Fixed — library").
 
 ### Changed — library: bot tokens
 
@@ -769,6 +780,31 @@ expected the bot shapes.
   says an archived thread keeps its messages; the `modal` module explains
   Label-based modals instead of calling them pending.
 - `Cargo.toml` drops `homepage`, which repeated `repository`.
+- The cache keeps threads, as channels: those READY and GUILD_CREATE list
+  per guild (in the new `Guild::threads`), THREAD_CREATE and THREAD_UPDATE,
+  THREAD_LIST_SYNC, which replaces the active threads of its parent channels
+  (of the whole guild without `channel_ids`) and drops the ones it no longer
+  lists with their messages, THREAD_MEMBER_UPDATE and THREAD_MEMBERS_UPDATE
+  (the user's `member` entry and `member_count`). Threads were never cached,
+  though in a recorded user session 69% of created and 86% of updated
+  messages were in threads. Threads nested in a guild payload get the
+  guild's id, as channels do.
+- A MESSAGE_UPDATE for a message the cache does not hold no longer goes in
+  as the channel's newest message. In a recorded session, 157 updates of
+  uncached messages, some days old, left 24 of 84 rings out of order, so
+  `channel_messages` was no longer oldest first, and 5 of the 22 evictions
+  they caused removed a newer message.
+- Cached messages follow MESSAGE_REACTION_ADD, _ADD_MANY, _REMOVE,
+  _REMOVE_ALL and _REMOVE_EMOJI: `count`, `count_details`, and `me` /
+  `me_burst` for the user's own reactions, counted once when a RESUME
+  replays one. They stayed at the reactions the message was cached with,
+  which a gateway message never carries, though 98% of 2,232 recorded
+  reaction events were for a cached message. A MESSAGE_UPDATE without
+  `reactions` keeps the cached ones.
+- Dispatching builds a listener's task name only under
+  `--cfg tokio_unstable`, where tokio-console shows it, instead of once per
+  listener and event. The cache and the READY handling parse payloads in
+  place (`T::deserialize(&value)`) instead of cloning each one first.
 
 ### Added — library
 
@@ -897,6 +933,25 @@ expected the bot shapes.
   (`Err`, with its `reason_code`) carrying that nonce, whether that arrives
   before or after INTERACTION_CREATE or the POST's answer, and fails with
   `DiscordError::Timeout` when neither arrives in time.
+- `DispatchEvent::cached_message` holds the message the cache replaced or
+  removed before listeners ran: the version a MESSAGE_UPDATE replaced, or
+  the message a MESSAGE_DELETE deleted. Typed handlers get it as
+  `MessageUpdateEvent::old_message` and `MessageDeleteEvent::message`. It is
+  an `Arc`, so listeners that ignore it cost no copy. In a recording, 221 of
+  278 deletes and 8,244 of 8,419 updates were for a cached message, which
+  was gone before any listener could see it.
+- `Cache::epoch` counts the READYs the cache applied, so a consumer can tell
+  a new session, which replays nothing it missed, from a RESUME; the
+  `cache` module docs explain the difference.
+- `Cache::read_state(channel_id)` gives where the user has read up to and
+  the unread mentions, from READY's `read_state` (a READY replaces them) and
+  MESSAGE_ACK, a read in any of the user's clients. An ack older than the
+  last one applied to the channel, by its `version`, is ignored.
+- `Cache::presence(user_id)` gives the last presence received for a user,
+  from READY's `presences` and PRESENCE_UPDATE; a READY replaces them.
+  With the default capabilities READY carries no friend presences, and
+  READY_SUPPLEMENTAL is not read.
+- `Channel::is_thread()`.
 
 ## 0.7.0
 

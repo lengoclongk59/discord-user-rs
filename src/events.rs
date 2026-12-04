@@ -10,20 +10,24 @@ use dashmap::mapref::entry::Entry;
 use dashmap::{DashMap, DashSet};
 use serde_json::Value;
 
+use crate::types::Message;
+
 /// Spawn a listener callback on its own task.
 ///
 /// Under `--cfg tokio_unstable` (this repository's `.cargo/config.toml`) the
-/// task is named, so it shows up in tokio-console. A dependent crate does not
-/// inherit that flag, and `tokio::task::Builder` does not exist without it, so
-/// everywhere else this is a plain `tokio::spawn`.
-fn spawn_listener(name: &str, task: impl std::future::Future<Output = ()> + Send + 'static) {
+/// task is named `dispatch::event_handler::{handler}`, so it shows up in
+/// tokio-console. A dependent crate does not inherit that flag, and
+/// `tokio::task::Builder` does not exist without it, so everywhere else this
+/// is a plain `tokio::spawn` and the name is never built.
+fn spawn_listener(handler: &str, task: impl std::future::Future<Output = ()> + Send + 'static) {
     #[cfg(tokio_unstable)]
     {
-        let _ = tokio::task::Builder::new().name(name).spawn(task);
+        let name = format!("dispatch::event_handler::{handler}");
+        let _ = tokio::task::Builder::new().name(&name).spawn(task);
     }
     #[cfg(not(tokio_unstable))]
     {
-        let _ = name;
+        let _ = handler;
         tokio::spawn(task);
     }
 }
@@ -47,6 +51,13 @@ pub struct DispatchEvent {
     /// (modulo clock travel). Two events with `a.seq < b.seq` were observed
     /// in that order on the gateway socket.
     pub seq: u64,
+    /// The cached message this event replaced or removed: the version before
+    /// a MESSAGE_UPDATE, or the message a MESSAGE_DELETE deleted. The cache
+    /// is updated before listeners run, so this is the only place they find
+    /// it. `None` for other events, without the `cache` feature, and when the
+    /// cache did not hold the message. Shared, so a listener that ignores it
+    /// costs no copy.
+    pub cached_message: Option<Arc<Message>>,
 }
 
 impl DispatchEvent {
@@ -57,6 +68,7 @@ impl DispatchEvent {
             event_type,
             data,
             seq: next_event_seq(),
+            cached_message: None,
         }
     }
 }
@@ -350,9 +362,9 @@ impl EventEmitter {
 
     /// Dispatch an event to all registered listeners.
     ///
-    /// Each listener callback is spawned as a named tokio task, making them
-    /// visible in `tokio-console` under the label
-    /// `dispatch::event_handler::{event_type}`.
+    /// Each listener callback is spawned on its own tokio task. Under
+    /// `--cfg tokio_unstable` the task is named
+    /// `dispatch::event_handler::{event_type}`, for `tokio-console`.
     pub async fn dispatch(&self, event: DispatchEvent) {
         let event_type = event.event_type.clone();
 
@@ -365,8 +377,7 @@ impl EventEmitter {
                     continue;
                 }
                 let ev = event.clone();
-                let task_name = format!("dispatch::event_handler::{}", event_type);
-                spawn_listener(&task_name, async move {
+                spawn_listener(&event_type, async move {
                     (listener.callback)(ev);
                 });
             }
@@ -380,7 +391,7 @@ impl EventEmitter {
             .clone();
         for listener in any_listeners {
             let ev = event.clone();
-            spawn_listener("dispatch::event_handler::any", async move {
+            spawn_listener("any", async move {
                 (listener.callback)(ev);
             });
         }
@@ -394,7 +405,7 @@ impl EventEmitter {
                 .clone();
             for listener in unhandled_listeners {
                 let ev = event.clone();
-                spawn_listener("dispatch::event_handler::unhandled", async move {
+                spawn_listener("unhandled", async move {
                     (listener.callback)(ev);
                 });
             }

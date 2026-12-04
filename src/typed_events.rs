@@ -4,6 +4,8 @@
 //! event structs that are automatically deserialized from gateway dispatch
 //! events.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -193,6 +195,12 @@ pub struct MessageUpdateEvent {
     /// The whole message, when the update carries one.
     #[serde(skip)]
     pub message: Option<Box<Message>>,
+    /// The version of the message this update replaced in the cache, when the
+    /// cache held it, from [`DispatchEvent::cached_message`](crate::DispatchEvent::cached_message).
+    /// Filled in by the handlers of [`DiscordUser`](crate::DiscordUser); a
+    /// parse of the payload alone leaves it `None`.
+    #[serde(skip)]
+    pub old_message: Option<Arc<Message>>,
 }
 
 impl<'de> Deserialize<'de> for MessageUpdateEvent {
@@ -212,6 +220,12 @@ pub struct MessageDeleteEvent {
     pub channel_id: String,
     #[serde(default)]
     pub guild_id: Option<String>,
+    /// The deleted message, when the cache held it, from
+    /// [`DispatchEvent::cached_message`](crate::DispatchEvent::cached_message).
+    /// Filled in by the handlers of [`DiscordUser`](crate::DiscordUser); a
+    /// parse of the payload alone leaves it `None`.
+    #[serde(skip)]
+    pub message: Option<Arc<Message>>,
 }
 
 /// TYPING_START event data

@@ -25,7 +25,7 @@
 //! // if perms.contains(Permissions::SEND_MESSAGES) { ... }
 //! ```
 
-use crate::types::{Channel, ChannelType, Member, Permissions, Role};
+use crate::types::{Channel, Member, Permissions, Role};
 
 /// Compute the effective [`Permissions`] a `member` has in a `channel`.
 ///
@@ -123,11 +123,7 @@ pub fn compute_permissions(
     }
     // Threads gate sending on SEND_MESSAGES_IN_THREADS; Discord documents no
     // implied denials for them, so they keep what the overwrites give.
-    let is_thread = matches!(
-        channel.channel_type,
-        ChannelType::AnnouncementThread | ChannelType::PublicThread | ChannelType::PrivateThread
-    );
-    if !is_thread && !base.contains(Permissions::SEND_MESSAGES) {
+    if !channel.is_thread() && !base.contains(Permissions::SEND_MESSAGES) {
         base.remove(
             Permissions::SEND_TTS_MESSAGES
                 | Permissions::MENTION_EVERYONE
