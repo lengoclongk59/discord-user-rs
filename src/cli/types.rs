@@ -5,6 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// `GET /users/@me` response (fields we use).
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -80,7 +81,11 @@ pub struct MessageRaw {
     #[serde(default)]
     pub attachments: Vec<AttachmentDto>,
     #[serde(default)]
-    pub embeds: Vec<EmbedDto>,
+    pub embeds: Vec<Value>,
+    /// Buttons and selects, and all the text of a Components V2 card, whose
+    /// `content` is empty.
+    #[serde(default)]
+    pub components: Vec<Value>,
     /// A forward carries the forwarded text and files here, not in `content`.
     #[serde(default)]
     pub message_snapshots: Vec<SnapshotDto>,
@@ -102,7 +107,9 @@ pub struct SnapshotMessageDto {
     #[serde(default)]
     pub attachments: Vec<AttachmentDto>,
     #[serde(default)]
-    pub embeds: Vec<EmbedDto>,
+    pub embeds: Vec<Value>,
+    #[serde(default)]
+    pub components: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,11 +150,6 @@ pub struct AttachmentDto {
 
 fn default_filename() -> String {
     "file".to_string()
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct EmbedDto {
-    pub title: Option<String>,
 }
 
 /// One row of the `attachments` table — keyed by `(msg_id, attach_id)`.
@@ -202,7 +204,8 @@ impl StoredMessage {
             archived_content(
                 &m.content,
                 m.attachments.iter().map(|a| a.filename.as_str()),
-                m.embeds.iter().filter_map(|e| e.title.as_deref()),
+                &m.embeds,
+                &m.components,
                 [],
             )
         });
@@ -214,7 +217,8 @@ impl StoredMessage {
         let content = archived_content(
             &raw.content,
             raw.attachments.iter().map(|a| a.filename.as_str()),
-            raw.embeds.iter().filter_map(|e| e.title.as_deref()),
+            &raw.embeds,
+            &raw.components,
             markers,
         );
         // RFC3339 parse is lossy on bad input; fall back to epoch so we
@@ -267,13 +271,14 @@ impl StoredMessage {
 }
 
 /// The archived `content` of a message: its text, then an
-/// `[attachment: name]` line per attachment, an `[embed: title]` line per
-/// titled embed and the `markers` lines (forwarded text, stickers, poll), so
+/// `[attachment: name]` line per attachment, the text of its embeds and
+/// components and the `markers` lines (forwarded text, stickers, poll), so
 /// a local search finds a message by what it shows, not only its text.
 pub fn archived_content<'a>(
     text: &str,
     attachment_names: impl IntoIterator<Item = &'a str>,
-    embed_titles: impl IntoIterator<Item = &'a str>,
+    embeds: &[Value],
+    components: &[Value],
     markers: impl IntoIterator<Item = String>,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -285,13 +290,73 @@ pub fn archived_content<'a>(
             .into_iter()
             .map(|name| format!("[attachment: {}]", name)),
     );
-    parts.extend(
-        embed_titles
-            .into_iter()
-            .map(|title| format!("[embed: {}]", title)),
-    );
+    parts.extend(embeds.iter().filter_map(embed_text));
+    parts.extend(component_lines(components));
     parts.extend(markers);
     parts.join("\n")
+}
+
+/// `[embed: title]`, then the embed's author, description, `name: value`
+/// fields and footer, one per line. `None` for an embed without text.
+fn embed_text(embed: &Value) -> Option<String> {
+    let text = |path| non_empty(embed.pointer(path));
+    let fields = embed["fields"].as_array().into_iter().flatten().map(|f| {
+        let part = |key| f[key].as_str().unwrap_or_default();
+        format!("{}: {}", part("name"), part("value"))
+    });
+    let body: Vec<String> = [text("/author/name"), text("/description")]
+        .into_iter()
+        .flatten()
+        .map(str::to_string)
+        .chain(fields)
+        .chain(text("/footer/text").map(str::to_string))
+        .collect();
+    let head = match text("/title") {
+        Some(title) => format!("[embed: {title}]"),
+        None if body.is_empty() => return None,
+        None => "[embed]".to_string(),
+    };
+    Some([vec![head], body].concat().join("\n"))
+}
+
+/// What the components show, top to bottom: text, headings and descriptions
+/// as they are, and `[button: label]`, `[select: placeholder]`,
+/// `[option: label]` and `[attachment: name]`.
+fn component_lines(components: &[Value]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for c in components {
+        let text = |key| non_empty(c.get(key));
+        lines.extend(text("content").map(str::to_string));
+        // A collapsible's items and a menu's groups have no type; their label
+        // is a heading, not a button.
+        lines.extend(text("label").map(|s| match c.get("type") {
+            Some(_) => format!("[button: {s}]"),
+            None => s.to_string(),
+        }));
+        lines.extend(text("description").map(str::to_string));
+        // Only a file component has a name; `attachments` leaves its file out.
+        lines.extend(text("name").map(|s| format!("[attachment: {s}]")));
+        lines.extend(text("placeholder").map(|s| format!("[select: {s}]")));
+        let options = c["options"].as_array().into_iter().flatten();
+        lines.extend(
+            options
+                .filter_map(|o| non_empty(o.get("label")))
+                .map(|s| format!("[option: {s}]")),
+        );
+        for key in ["components", "items", "groups"] {
+            if let Some(children) = c[key].as_array() {
+                lines.extend(component_lines(children));
+            }
+        }
+        if let Some(accessory) = c.get("accessory") {
+            lines.extend(component_lines(std::slice::from_ref(accessory)));
+        }
+    }
+    lines
+}
+
+fn non_empty(value: Option<&Value>) -> Option<&str> {
+    value?.as_str().filter(|s| !s.is_empty())
 }
 
 /// The `markers` of [`archived_content`]: `[forwarded]` with the archived
@@ -569,6 +634,79 @@ mod tests {
             stored.attachments.len(),
             1,
             "a forwarded file can be downloaded"
+        );
+    }
+
+    fn archived(message: Value) -> String {
+        let mut raw = serde_json::json!({
+            "id": "1",
+            "content": "",
+            "timestamp": "2024-01-01T00:00:00+00:00",
+            "author": { "id": "2", "username": "bot" },
+        });
+        raw.as_object_mut()
+            .unwrap()
+            .extend(message.as_object().unwrap().clone());
+        StoredMessage::from_raw(&serde_json::from_value(raw).unwrap(), "c").content
+    }
+
+    #[test]
+    fn a_components_v2_card_is_archived_with_its_text() {
+        let card = serde_json::json!([
+            { "type": 17, "accent_color": 1, "components": [
+                { "type": 10, "content": "**1. Version**" },
+                { "type": 14, "divider": true },
+                { "type": 1, "components": [
+                    { "type": 2, "style": 2, "label": "A. 1.83.1", "custom_id": "a" },
+                    { "type": 2, "style": 2, "label": "", "emoji": { "name": "x" }, "custom_id": "b" },
+                    { "type": 25, "groups": [{ "label": "More", "components": [
+                        { "type": 26, "label": "Kick", "custom_id": "k" },
+                    ]}]},
+                ]},
+                { "type": 24, "items": [{
+                    "label": "Fixes", "description": "4 fixes", "expanded": true,
+                    "components": [{ "type": 10, "content": "- cows" }],
+                }]},
+                { "type": 13, "file": { "url": "https://x/r.pdf" }, "name": "r.pdf", "size": 1 },
+            ]},
+            { "type": 9,
+              "components": [{ "type": 10, "content": "section text" }],
+              "accessory": { "type": 2, "style": 5, "label": "Open", "url": "https://x" } },
+            { "type": 1, "components": [{
+                "type": 3, "custom_id": "s", "placeholder": "Pick one",
+                "options": [{ "label": "Stage1", "value": "1" }, { "label": "Stage2", "value": "2" }],
+            }]},
+        ]);
+        let text = "**1. Version**\n[button: A. 1.83.1]\nMore\n[button: Kick]\n\
+                    Fixes\n4 fixes\n- cows\n[attachment: r.pdf]\n\
+                    section text\n[button: Open]\n\
+                    [select: Pick one]\n[option: Stage1]\n[option: Stage2]";
+        assert_eq!(archived(serde_json::json!({ "components": card })), text);
+        assert_eq!(
+            archived(serde_json::json!({
+                "message_snapshots": [{ "message": {
+                    "embeds": [{ "title": "Build" }], "components": card,
+                }}],
+            })),
+            format!("[forwarded] [embed: Build]\n{text}")
+        );
+    }
+
+    #[test]
+    fn an_embed_is_archived_with_all_its_text() {
+        let embeds = serde_json::json!([
+            {
+                "title": "Build", "author": { "name": "ci" }, "description": "passed",
+                "fields": [{ "name": "Branch", "value": "main" }], "footer": { "text": "1m" },
+            },
+            { "title": "Only a title" },
+            { "description": "no title" },
+            { "type": "image", "url": "https://x/a.png" },
+        ]);
+        assert_eq!(
+            archived(serde_json::json!({ "embeds": embeds })),
+            "[embed: Build]\nci\npassed\nBranch: main\n1m\n[embed: Only a title]\n\
+             [embed]\nno title"
         );
     }
 

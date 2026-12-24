@@ -224,6 +224,8 @@ pub struct MessageUpdateEvent {
     #[serde(default)]
     pub attachments: Vec<Value>,
     #[serde(default)]
+    pub components: Vec<Value>,
+    #[serde(default)]
     pub sticker_items: Option<Vec<StickerItem>>,
     #[serde(default)]
     pub poll: Option<Poll>,
@@ -258,6 +260,7 @@ impl<'de> Deserialize<'de> for MessageUpdateEvent {
             author: Some(message.author.clone()),
             embeds: list("embeds"),
             attachments: list("attachments"),
+            components: message.components.clone(),
             sticker_items: message.sticker_items.clone(),
             poll: message.poll.clone(),
             message_snapshots: message.message_snapshots.clone(),
