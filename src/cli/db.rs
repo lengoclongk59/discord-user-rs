@@ -340,7 +340,7 @@ impl Db {
                     edited_timestamp = COALESCE(?3, edited_timestamp)
                 WHERE msg_id = ?1
                   AND (edited_timestamp IS NULL OR edited_timestamp <= ?3)
-                  AND COALESCE(content, '') NOT LIKE '%[deleted]'",
+                  AND COALESCE(content, '') NOT LIKE '% [deleted]'",
             params![msg_id, new_content, edited_at],
         )?;
         Ok(known)
@@ -353,7 +353,7 @@ impl Db {
         let n = self.conn.execute(
             "UPDATE messages
                 SET content = CASE
-                    WHEN content LIKE '%[deleted]%' THEN content
+                    WHEN content LIKE '% [deleted]' THEN content
                     ELSE COALESCE(content,'') || ' [deleted]'
                 END
                 WHERE msg_id = ?1",
@@ -1154,6 +1154,22 @@ mod tests {
         );
 
         assert!(!db.apply_edit("999", Some("x"), Some(newer)).unwrap());
+    }
+
+    #[test]
+    fn a_message_that_mentions_the_deleted_mark_can_still_change() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.insert_batch(&sample_messages()).unwrap();
+        let content = |db: &Db| db.channel_messages("c1", None).unwrap()[0].content.clone();
+        let id = db.channel_messages("c1", None).unwrap()[0].msg_id.clone();
+
+        db.apply_edit(&id, Some("by u/[deleted]"), None).unwrap();
+        db.apply_edit(&id, Some("by u/[deleted] in r/x"), None)
+            .unwrap();
+        assert_eq!(content(&db), "by u/[deleted] in r/x");
+        db.apply_delete(&id).unwrap();
+        db.apply_delete(&id).unwrap();
+        assert_eq!(content(&db), "by u/[deleted] in r/x [deleted]");
     }
 
     #[test]

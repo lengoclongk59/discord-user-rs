@@ -162,6 +162,23 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   (`[forwarded] …`, and the attachments for `dc download`), sticker-only
   messages with `[sticker: name]` and polls with `[poll: question]`. Their
   content used to be empty, so `search` never found them.
+- Bot cards are archived and printed with their text: the text, headings and
+  descriptions of a Components V2 message, `[button: label]`,
+  `[select: placeholder]`, `[option: label]` and a file's
+  `[attachment: name]`, and an embed's author, description, fields and
+  footer after its `[embed: title]` line. Components used to be ignored, so
+  a card showed as an empty message, and an embed kept only its title.
+  `dc tail` prints this text for live and edited messages too. A message
+  already in the archive keeps its old content unless `dc tail` sees a later
+  edit of it. To store a channel again, `purge` it and run `dc history`; that
+  loses the archived copy of messages since deleted on Discord, so `export`
+  the channel first.
+- `recent`, `search`, `dc pins`, `dc search` and the `dc tail` snapshot print
+  the whole message. They cut it at 300 characters, which hid the buttons of
+  a card and the `[deleted]` mark of a long message.
+- `dc tail` records the edit or deletion of a message with `[deleted]` inside
+  its own text, such as a preview of a removed post. It took that text for
+  the archive's own mark.
 - The archive queries behind `recent`, `search`, `today`, `top`, `timeline`
   and `stats` fail when a stored row cannot be read. They used to leave the
   row out of the result without a word.
@@ -356,8 +373,8 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   received with them parsed, but lost them when it was serialized again.
 - `TypedEvent` has the variants `InteractionSuccess` and
   `InteractionFailure`; a `match` on it without a wildcard arm needs them.
-- `MessageUpdateEvent` has the public fields `sticker_items`, `poll` and
-  `message_snapshots`, and `InteractionCreateEvent` has `nonce` (see "Fixed —
+- `MessageUpdateEvent` has the public fields `sticker_items`, `poll`,
+  `message_snapshots` and `components`, and `InteractionCreateEvent` has `nonce` (see "Fixed —
   library: user-account sessions"), so a struct literal of either must set
   them.
 

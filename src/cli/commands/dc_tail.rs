@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use chrono::DateTime;
 use colored::Colorize;
+use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::cli::api::{Api, FetchedPage};
@@ -37,8 +38,9 @@ use crate::cli::commands::Ctx;
 use crate::cli::config;
 use crate::cli::db::Db;
 use crate::cli::output;
-use crate::cli::types::{self, ChannelContext, StoredMessage};
+use crate::cli::types::{self, ChannelContext, MessageRaw, StoredMessage};
 use crate::typed_events::MessageUpdateEvent;
+use crate::types::message::Message;
 use crate::ConnectionStage;
 
 enum DbOp {
@@ -121,73 +123,17 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&msg.author.username);
-            let display = output::sanitize(&msg.content.replace('\n', " "));
+
+            // Print and persist via the same DTO path the REST sync uses, so
+            // the text, schema and edit semantics stay consistent.
+            let stored =
+                StoredMessage::from_raw_with_ctx(&message_raw(msg), &msg.channel_id, &meta);
             println!(
                 "{} {}: {}",
                 ts.dimmed(),
                 output::sanitize(sender).bold(),
-                display
+                output::sanitize(&stored.content.replace('\n', " "))
             );
-
-            // Persist via the same DTO path the REST sync uses, so the
-            // schema and edit semantics stay consistent.
-            let attachment =
-                |a: &crate::types::message::Attachment| crate::cli::types::AttachmentDto {
-                    id: a.id.clone(),
-                    filename: a.filename.clone(),
-                    url: Some(a.url.clone()),
-                    content_type: a.content_type.clone(),
-                    size: a.size,
-                };
-            let embed = |e: &crate::types::message::Embed| crate::cli::types::EmbedDto {
-                title: e.title.clone(),
-            };
-            let raw = crate::cli::types::MessageRaw {
-                id: msg.id.clone(),
-                channel_id: Some(msg.channel_id.clone()),
-                content: msg.content.clone(),
-                timestamp: msg.timestamp.clone(),
-                edited_timestamp: msg.edited_timestamp.clone(),
-                author: crate::cli::types::AuthorDto {
-                    id: msg.author.id.clone(),
-                    username: msg.author.username.clone(),
-                    global_name: msg.author.global_name.clone(),
-                },
-                attachments: msg.attachments.iter().map(attachment).collect(),
-                embeds: msg.embeds.iter().map(embed).collect(),
-                message_snapshots: msg
-                    .message_snapshots
-                    .iter()
-                    .flatten()
-                    .map(|s| crate::cli::types::SnapshotDto {
-                        message: crate::cli::types::SnapshotMessageDto {
-                            content: s.message.content.clone().unwrap_or_default(),
-                            attachments: s
-                                .message
-                                .attachments
-                                .iter()
-                                .flatten()
-                                .map(attachment)
-                                .collect(),
-                            embeds: s.message.embeds.iter().flatten().map(embed).collect(),
-                        },
-                    })
-                    .collect(),
-                sticker_items: msg
-                    .sticker_items
-                    .iter()
-                    .flatten()
-                    .map(|s| crate::cli::types::StickerItemDto {
-                        name: s.name.clone(),
-                    })
-                    .collect(),
-                poll: msg.poll.as_ref().map(|p| crate::cli::types::PollDto {
-                    question: crate::cli::types::PollMediaDto {
-                        text: p.question.text.clone(),
-                    },
-                }),
-            };
-            let stored = StoredMessage::from_raw_with_ctx(&raw, &msg.channel_id, &meta);
             let _ = db_tx.send(DbOp::Insert(vec![stored]));
         })
         .await
@@ -204,6 +150,7 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
             let Some(content) = event.content.as_deref() else {
                 return;
             };
+            let content = edited_content(&event, content);
             // An update without edited_timestamp is Discord adding an embed
             // (a link preview), not an edit by the author.
             if event.edited_timestamp.is_some() {
@@ -215,7 +162,6 @@ pub async fn run(ctx: &Ctx, channel: &str, limit: u32, once: bool) -> Result<()>
                     output::sanitize(&content.replace('\n', " "))
                 );
             }
-            let content = edited_content(&event, content);
             let _ = db_tx.send(DbOp::Change {
                 msg_id: event.id.clone(),
                 change: Change::Edit {
@@ -374,16 +320,23 @@ async fn write_ops<Page: Future<Output = Result<FetchedPage>>>(
     Ok(())
 }
 
+/// A live message in the form a REST sync reads it.
+fn message_raw(msg: &Message) -> MessageRaw {
+    serde_json::from_value(json!(msg)).expect("a message has every field of a REST row")
+}
+
 /// The stored content of an edited message with the text `text`. The update
 /// carries the whole message, so it is rebuilt the way a synced row is, with
-/// its file, embed, forward, sticker and poll lines.
+/// its file, embed, component, forward, sticker and poll lines.
 fn edited_content(event: &MessageUpdateEvent, text: &str) -> String {
     let forwarded = event.message_snapshots.iter().flatten().map(|s| {
         let m = &s.message;
+        let embeds: Vec<_> = m.embeds.iter().flatten().map(|e| json!(e)).collect();
         types::archived_content(
             m.content.as_deref().unwrap_or_default(),
             m.attachments.iter().flatten().map(|a| a.filename.as_str()),
-            m.embeds.iter().flatten().filter_map(|e| e.title.as_deref()),
+            &embeds,
+            m.components.as_deref().unwrap_or_default(),
             [],
         )
     });
@@ -402,7 +355,8 @@ fn edited_content(event: &MessageUpdateEvent, text: &str) -> String {
             .attachments
             .iter()
             .filter_map(|a| a["filename"].as_str()),
-        event.embeds.iter().filter_map(|e| e["title"].as_str()),
+        &event.embeds,
+        &event.components,
         markers,
     )
 }
@@ -604,6 +558,66 @@ mod tests {
             edited_content(&event, "edited"),
             "edited\n[attachment: b.png]\n[forwarded] original text\n[attachment: a.png]\n\
              [sticker: wave]\n[poll: lunch?]"
+        );
+    }
+
+    #[test]
+    fn a_live_message_is_archived_like_a_synced_one() {
+        let bare = json!({
+            "id": "1", "channel_id": "c", "content": "", "type": 0,
+            "timestamp": "2024-01-01T00:00:00+00:00",
+            "author": { "id": "2", "username": "bot" },
+        });
+        let mut full = bare.clone();
+        full.as_object_mut().unwrap().extend(
+            json!({
+                "content": "text",
+                "edited_timestamp": "2024-01-01T00:00:01+00:00",
+                "attachments": [{
+                    "id": "3", "filename": "a.png", "size": 1, "url": "u", "proxy_url": "p"
+                }],
+                "embeds": [{ "title": "Build", "description": "passed" }],
+                "components": [{ "type": 10, "content": "card" }],
+                "message_snapshots": [{ "message": {
+                    "type": 0, "timestamp": "2024-01-01T00:00:00+00:00",
+                    "embeds": [{ "description": "quoted" }],
+                    "components": [{ "type": 10, "content": "inner" }],
+                }}],
+                "sticker_items": [{ "id": "4", "name": "wave", "format_type": 1 }],
+                "poll": { "question": { "text": "lunch?" }, "answers": [] },
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        for payload in [bare, full] {
+            let live: Message = serde_json::from_value(payload.clone()).unwrap();
+            let synced: MessageRaw = serde_json::from_value(payload).unwrap();
+            assert_eq!(
+                json!(StoredMessage::from_raw(&message_raw(&live), "c")),
+                json!(StoredMessage::from_raw(&synced, "c"))
+            );
+        }
+    }
+
+    #[test]
+    fn an_edited_card_keeps_its_text() {
+        let event: MessageUpdateEvent = serde_json::from_value(json!({
+            "id": "1", "channel_id": "c", "content": "", "type": 0,
+            "timestamp": "2024-01-01T00:00:00+00:00",
+            "author": { "id": "2", "username": "bot" },
+            "embeds": [{ "title": "Build", "description": "passed" }],
+            "components": [{ "type": 17, "components": [{ "type": 10, "content": "Working" }] }],
+            "message_snapshots": [{ "message": {
+                "type": 0, "timestamp": "2024-01-01T00:00:00+00:00",
+                "embeds": [{ "description": "quoted" }],
+                "components": [{ "type": 10, "content": "card" }],
+            }}],
+        }))
+        .expect("the update parses");
+        assert_eq!(
+            edited_content(&event, ""),
+            "[embed: Build]\npassed\nWorking\n[forwarded] [embed]\nquoted\ncard"
         );
     }
 

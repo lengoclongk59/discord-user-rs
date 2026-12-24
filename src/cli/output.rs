@@ -92,12 +92,6 @@ pub fn format_message(m: &StoredMessage) -> String {
         format!("#{} | ", sanitize(chan))
     };
     let content = m.content.replace('\n', " ");
-    let content = if content.chars().count() > 300 {
-        let truncated: String = content.chars().take(300).collect();
-        format!("{}…", truncated)
-    } else {
-        content
-    };
     format!(
         "{} {}{}: {}",
         ts.dimmed(),
@@ -150,6 +144,18 @@ fn is_unsafe(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_message_is_printed_whole() {
+        let raw = serde_json::from_value(serde_json::json!({
+            "id": "1", "content": format!("{}\n[button: Send]", "x".repeat(4000)),
+            "timestamp": "2024-01-01T00:00:00+00:00",
+            "author": { "id": "2", "username": "bot" },
+        }))
+        .unwrap();
+        let line = format_message(&StoredMessage::from_raw(&raw, "c"));
+        assert!(line.ends_with("x [button: Send]"));
+    }
 
     #[test]
     fn sanitize_escapes_terminal_controls_and_keeps_text() {

@@ -72,6 +72,8 @@ pub struct MessageUpdateEvent {
     #[serde(default)]
     pub attachments: Vec<Value>,
     #[serde(default)]
+    pub components: Vec<Value>,
+    #[serde(default)]
     pub sticker_items: Option<Vec<StickerItem>>,
     #[serde(default)]
     pub poll: Option<Poll>,
