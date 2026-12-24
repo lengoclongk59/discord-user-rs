@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use flate2::{Decompress, FlushDecompress};
 use futures::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
@@ -31,12 +32,14 @@ pub use self::hooks::{
 };
 pub(crate) use self::machine::is_bot_token;
 pub use self::machine::{
-    plan_reconnect, ReconnectCause, BACKOFF_MAX, BACKOFF_MIN, FAST_RECONNECT, INVALID_SESSION_MAX,
-    INVALID_SESSION_MIN,
+    plan_reconnect, ReconnectCause, SessionSnapshot, BACKOFF_MAX, BACKOFF_MIN, FAST_RECONNECT,
+    INVALID_SESSION_MAX, INVALID_SESSION_MIN,
 };
 use self::machine::{Action, GatewayCore};
 use self::stream::EventSink;
-pub use self::stream::{FrameBuffer, GatewayEvent, GatewayEvents, GatewayStatus};
+pub use self::stream::{DisconnectKind, FrameBuffer, GatewayEvent, GatewayEvents, GatewayStatus};
+pub use self::subscriptions::GuildSubscription;
+use self::subscriptions::{SubscriptionKey, SubscriptionSlot};
 use crate::{
     error::{DiscordError, Result},
     events::DispatchEvent,
@@ -46,13 +49,27 @@ use crate::{
 mod hooks;
 mod machine;
 mod stream;
+mod subscriptions;
 
-/// Hardcoded gateway endpoint (mimics Chrome browser session)
-const GATEWAY_URL: &str = "wss://gateway-us-east1-c.discord.gg/?encoding=json&v=9";
+/// Discord's gateway endpoint, with the web client's API version. The generic
+/// host lets Discord place each new session; a RESUME goes to READY's
+/// `resume_gateway_url` instead.
+const GATEWAY_URL: &str = "wss://gateway.discord.gg/?encoding=json&v=9";
 
-/// Gateway endpoint when zstd-stream compression is requested.
-const GATEWAY_URL_ZSTD: &str =
-    "wss://gateway-us-east1-c.discord.gg/?encoding=json&v=9&compress=zstd-stream";
+/// [`GATEWAY_URL`] with `zlib-stream` transport compression.
+const GATEWAY_URL_ZLIB: &str = "wss://gateway.discord.gg/?encoding=json&v=9&compress=zlib-stream";
+
+/// The end of every `zlib-stream` message: the empty stored block that a
+/// sync flush writes.
+const ZLIB_SYNC_FLUSH_SUFFIX: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
+
+/// How long one connect attempt may take by default: the credential from
+/// [`GatewayHooks::token`] and the WebSocket handshake together.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The longest connect timeout taken, as good as none: `Instant` plus a
+/// `Duration::MAX` panics.
+const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// Gateway capabilities bitfield sent in a user-token IDENTIFY; unrelated to
 /// gateway intents. 16381 is the value the official Discord web client has
@@ -65,33 +82,25 @@ const DEFAULT_CAPABILITIES: u32 = 16381;
 /// explicit RequestGuildMembers (opcode 8) calls to fetch.
 const DEFAULT_LARGE_THRESHOLD: u16 = 50;
 
-/// Compression flavour negotiated for the gateway connection.
+/// Transport compression negotiated for the gateway connection.
 ///
-/// Discord supports raw JSON, `zlib-stream`, and `zstd-stream` transports.
-/// **Only [`CompressionKind::None`] works today.** Binary frames are decoded
-/// one at a time with a fresh zlib inflater, which suits neither stream
-/// transport: both share one decoder context across the whole connection.
-/// A correct decoder is not yet implemented.
+/// Both kinds work; the default is [`CompressionKind::None`]. On a busy user
+/// account [`CompressionKind::Zlib`] cuts inbound gateway traffic about
+/// sevenfold, for one inflate context per connection (about 32 KB, plus
+/// buffers as large as the largest message). Discord's `zstd-stream` is not
+/// supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompressionKind {
-    /// No compression negotiated at the URL level (zlib payloads may still
-    /// arrive as binary frames and are decoded best-effort).
+    /// No transport compression: Discord sends text frames. A binary frame (a
+    /// payload compressed on its own, which an IDENTIFY with
+    /// `"compress": true` asks for) is inflated by itself.
     #[default]
     None,
-    /// Meant to negotiate `?compress=zlib-stream`. It currently connects to
-    /// the same URL as [`CompressionKind::None`], so nothing is negotiated.
-    /// If `zlib-stream` is requested anyway (through [`Gateway::with_url`]),
-    /// frames are not decoded reliably: the stream is not terminated at a
-    /// frame boundary and shares one inflate context across the connection,
-    /// while frames are inflated one at a time. What happens to a frame
-    /// depends on the `flate2` version. With 1.1.9 the first frame decodes and
-    /// a later frame that refers back to earlier ones decodes to corrupted
-    /// text without an error; with 1.1.10 every frame is rejected.
+    /// Negotiates `compress=zlib-stream`: Discord compresses the connection
+    /// as one zlib stream and ends each message with a sync flush. Binary
+    /// frames are buffered until a message is complete, and inflated with one
+    /// context per connection, created anew by every connect and reconnect.
     Zlib,
-    /// Negotiates `?compress=zstd-stream`, but no zstd decoder exists: every
-    /// binary frame, HELLO included, is fed to the zlib decoder and dropped,
-    /// so the connection never identifies. Do not use.
-    Zstd,
 }
 
 /// Fallback build number used when the live fetch fails.
@@ -168,6 +177,10 @@ pub enum Opcode {
     InvalidSession = 9,
     Hello = 10,
     HeartbeatAck = 11,
+    /// Subscribe one guild's member lists; see [`Gateway::request_lazy_guild`].
+    LazyRequest = 14,
+    /// Subscribe guilds; see [`Gateway::subscribe_guild`].
+    GuildSubscriptionsBulk = 37,
     RequestChannelInfo = 43,
 }
 
@@ -185,6 +198,8 @@ impl From<u8> for Opcode {
             9 => Opcode::InvalidSession,
             10 => Opcode::Hello,
             11 => Opcode::HeartbeatAck,
+            14 => Opcode::LazyRequest,
+            37 => Opcode::GuildSubscriptionsBulk,
             43 => Opcode::RequestChannelInfo,
             _ => Opcode::Dispatch,
         }
@@ -213,8 +228,25 @@ enum GatewayLoopOutcome {
     Closed { code: Option<u16>, reason: String },
     /// The connection ended; reconnect. A [`ReconnectCause::Identify`] cause
     /// means Discord told us our session is gone, so the next connection
-    /// performs a full IDENTIFY rather than RESUME.
-    Reconnect(ReconnectCause),
+    /// performs a full IDENTIFY rather than RESUME. `reason` is the socket
+    /// error, if any.
+    Reconnect {
+        cause: ReconnectCause,
+        kind: DisconnectKind,
+        reason: String,
+    },
+}
+
+impl GatewayLoopOutcome {
+    /// The [`GatewayEvent::Disconnected`] that reports this ending.
+    fn disconnected(&self) -> GatewayEvent {
+        let (kind, code, reason) = match self {
+            Self::Shutdown => (DisconnectKind::Shutdown, None, String::new()),
+            Self::Closed { code, reason } => (DisconnectKind::CloseFrame, *code, reason.clone()),
+            Self::Reconnect { kind, reason, .. } => (*kind, None, reason.clone()),
+        };
+        GatewayEvent::Disconnected { kind, code, reason }
+    }
 }
 
 /// Snapshot of the supervisor's state, read by the public getters.
@@ -222,7 +254,9 @@ enum GatewayLoopOutcome {
 struct Shared {
     stage: ConnectionStage,
     latency: Option<Duration>,
-    has_session: bool,
+    last_ack: Option<Instant>,
+    heartbeat_requests: u64,
+    session: Option<SessionSnapshot>,
 }
 
 /// Where the supervisor finds the [`Gateway::frames`] sink, if one was asked
@@ -265,6 +299,30 @@ fn lock_presence(slot: &Mutex<PresenceSlot>) -> std::sync::MutexGuard<'_, Presen
     slot.lock().expect("the presence lock is never poisoned")
 }
 
+/// Ask `hooks` for the next connection's credential, giving up at `deadline`.
+async fn credential(
+    hooks: &dyn GatewayHooks,
+    configured: &str,
+    deadline: tokio::time::Instant,
+) -> Result<String> {
+    let failed = |why: &str| Err(DiscordError::GatewayConnection(why.to_string()));
+    match tokio::time::timeout_at(deadline, hooks.token(configured)).await {
+        Ok(Some(token)) => Ok(token),
+        Ok(None) => failed("no gateway credential available"),
+        Err(_) => failed("no gateway credential within the connect timeout"),
+    }
+}
+
+/// Open a WebSocket at `url`, giving up at `deadline`.
+async fn dial(url: &str, deadline: tokio::time::Instant) -> Result<WsStream> {
+    match tokio::time::timeout_at(deadline, connect_async(url)).await {
+        Ok(connected) => Ok(connected?.0),
+        Err(_) => Err(DiscordError::GatewayConnection(
+            "the gateway handshake did not finish within the connect timeout".to_string(),
+        )),
+    }
+}
+
 /// Write `text` to the socket, or fail with
 /// [`DiscordError::GatewayConnection`] when none is open.
 async fn send_text(writer: &RwLock<Option<WsWriter>>, text: String) -> Result<()> {
@@ -275,9 +333,15 @@ async fn send_text(writer: &RwLock<Option<WsWriter>>, text: String) -> Result<()
 }
 
 /// Gateway connection manager
+///
+/// The gateway heartbeats on the interval HELLO gives. A heartbeat request
+/// (op 1) is answered at once, whatever the schedule, and that beat restarts
+/// the schedule: the next one is due a full interval later. No hook changes
+/// this. [`Self::latency`], [`Self::heartbeat_requests`] and
+/// [`Self::last_ack_age`] report on the heartbeat.
 pub struct Gateway {
     token: String,
-    custom_status: UserStatus,
+    custom_status: Option<UserStatus>,
     /// Gateway capabilities bitfield sent in a user-token IDENTIFY. Bot
     /// tokens send none.
     capabilities: u32,
@@ -287,8 +351,7 @@ pub struct Gateway {
     /// to decide whether a guild's full member list is delivered in
     /// GUILD_CREATE or must be requested via opcode 8.
     large_threshold: u16,
-    /// Negotiated transport compression flavour. Only changes the gateway
-    /// URL; see [`CompressionKind`] for what does not work yet.
+    /// Transport compression the gateway URL negotiates.
     compression_kind: CompressionKind,
     /// Optional `[shard_id, shard_count]` array sent in IDENTIFY. Discord requires
     /// sharding once a bot reaches 2 500 guilds and may force-close with code 4011.
@@ -301,21 +364,34 @@ pub struct Gateway {
     /// Client for that fetch (a REST client's, so its proxy applies); `None`
     /// uses a plain one.
     build_number_http: Option<reqwest::Client>,
+    /// Limit on one connect attempt. See [`Gateway::with_connect_timeout`].
+    connect_timeout: Duration,
+    /// The session the next connect RESUMEs. See [`Gateway::with_session`].
+    session: Option<SessionSnapshot>,
     hooks: Arc<dyn GatewayHooks>,
     writer: Arc<RwLock<Option<WsWriter>>>,
     event_sender: broadcast::Sender<DispatchEvent>,
     shared: Arc<Mutex<Shared>>,
     events: Arc<Mutex<EventSlot>>,
     presence: Arc<Mutex<PresenceSlot>>,
+    subscriptions: Arc<Mutex<SubscriptionSlot>>,
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
 
 impl Gateway {
     /// Create a new gateway connection. The [`DispatchEvent`] broadcast
-    /// holds `event_buffer_size` events, at least 1.
+    /// holds `event_buffer_size` events, at least 1. A caller that reads only
+    /// [`Self::frames`] drops the receiver (`let (gateway, _) = ...`):
+    /// dispatches are then not broadcast while nothing subscribes.
+    ///
+    /// `custom_status` is the status IDENTIFY sets. With `None`, a user
+    /// token's IDENTIFY carries no presence, so the session takes the status
+    /// saved in the account's settings; a bot token IDENTIFYs as online. A
+    /// presence set with [`Self::update_presence`] replaces it in every later
+    /// IDENTIFY.
     pub fn new(
         token: String,
-        custom_status: UserStatus,
+        custom_status: Option<UserStatus>,
         event_buffer_size: usize,
     ) -> (Self, broadcast::Receiver<DispatchEvent>) {
         Self::new_with_capabilities(
@@ -334,7 +410,7 @@ impl Gateway {
     /// capabilities.
     pub fn new_with_capabilities(
         token: String,
-        custom_status: UserStatus,
+        custom_status: Option<UserStatus>,
         event_buffer_size: usize,
         capabilities: u32,
     ) -> (Self, broadcast::Receiver<DispatchEvent>) {
@@ -353,12 +429,15 @@ impl Gateway {
                 url: None,
                 client_build_number: None,
                 build_number_http: None,
+                connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+                session: None,
                 hooks: Arc::new(DefaultHooks),
                 writer: Arc::new(RwLock::new(None)),
                 event_sender,
                 shared: Arc::new(Mutex::new(Shared::default())),
                 events: Arc::new(Mutex::new(EventSlot::default())),
                 presence: Arc::new(Mutex::new(PresenceSlot::default())),
+                subscriptions: Arc::default(),
                 shutdown_tx: None,
             },
             event_receiver,
@@ -383,10 +462,9 @@ impl Gateway {
         self
     }
 
-    /// Select the transport compression flavour used when (re)connecting.
-    ///
-    /// Only changes the gateway URL query parameter. Neither compressed
-    /// transport decodes correctly yet; see [`CompressionKind`].
+    /// Select the transport compression negotiated by every connect and
+    /// reconnect; see [`CompressionKind`]. A URL set with [`Self::with_url`]
+    /// replaces the one this picks.
     pub fn with_compression(mut self, kind: CompressionKind) -> Self {
         self.compression_kind = kind;
         self
@@ -405,7 +483,10 @@ impl Gateway {
     ///
     /// The URL replaces the one [`Self::with_compression`] would pick, query
     /// string included, so it should carry the same `encoding` and `v`
-    /// parameters. Intended for tests against a local server and for proxies.
+    /// parameters, and `compress=zlib-stream` for transport compression: a
+    /// connection inflates binary frames as `zlib-stream` exactly when the
+    /// URL it opened asks for it. Intended for tests against a local server
+    /// and for proxies.
     ///
     /// A RESUME connects to READY's `resume_gateway_url` instead, as Discord
     /// asks, so a proxy stays in that path only if it rewrites the field. When
@@ -441,6 +522,34 @@ impl Gateway {
         self
     }
 
+    /// Limit each connect attempt to `timeout` (15 s by default): asking
+    /// [`GatewayHooks::token`] for the credential and the WebSocket handshake
+    /// together. An attempt that runs out of time fails like any other
+    /// connect: [`Self::connect`] returns the error, and a reconnect waits
+    /// the backoff ladder and tries again. The client build-number fetch of
+    /// [`Self::connect`] has its own 5 s limit and does not count. A
+    /// `timeout` over a year, such as `Duration::MAX`, means a year: in
+    /// effect, no limit.
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout.min(MAX_CONNECT_TIMEOUT);
+        self
+    }
+
+    /// RESUME `session` instead of IDENTIFYing on the next
+    /// [`Self::connect`], which connects to its resume URL. A process that
+    /// stored [`Self::session_snapshot`] before it stopped keeps its session
+    /// this way, while Discord still holds it.
+    ///
+    /// Discord answers a session it no longer holds, or one opened with
+    /// another token, with op 9, and the gateway IDENTIFYs as after any
+    /// failed RESUME. The snapshot is used until a connect succeeds, and a
+    /// connect that fails to open its resume URL makes the next attempt
+    /// RESUME through the gateway URL.
+    pub fn with_session(mut self, session: SessionSnapshot) -> Self {
+        self.session = Some(session);
+        self
+    }
+
     /// Open the ordered event stream: every inbound frame, as received, and
     /// every status change.
     ///
@@ -452,7 +561,8 @@ impl Gateway {
     /// The supervisor never waits on this stream. With
     /// [`FrameBuffer::Bounded`], events that do not fit are dropped and
     /// reported as [`GatewayEvent::Lagged`]. The [`DispatchEvent`] broadcast
-    /// returned by [`Self::new`] is unaffected.
+    /// returned by [`Self::new`] is unaffected; drop its receiver if only
+    /// this stream is read.
     pub fn frames(&self, buffer: FrameBuffer) -> Option<GatewayEvents> {
         let mut slot = self.events.lock().unwrap_or_else(|e| e.into_inner());
         if slot.taken {
@@ -482,9 +592,8 @@ impl Gateway {
             return url;
         }
         match self.compression_kind {
-            CompressionKind::Zstd => GATEWAY_URL_ZSTD,
-            // TODO: add a dedicated zlib-stream URL once we negotiate it explicitly.
-            CompressionKind::Zlib | CompressionKind::None => GATEWAY_URL,
+            CompressionKind::Zlib => GATEWAY_URL_ZLIB,
+            CompressionKind::None => GATEWAY_URL,
         }
     }
 
@@ -505,12 +614,22 @@ impl Gateway {
     /// only on [`Self::disconnect`] or when the close policy says stop (by
     /// default 4004 auth failure, 4014 disallowed intents, etc.).
     ///
-    /// A supervisor already running is stopped first. On failure the stage
-    /// is [`ConnectionStage::Disconnected`] and the [`Self::frames`] stream
-    /// ends.
+    /// A supervisor already running is stopped first.
     ///
-    /// Fails with [`DiscordError::GatewayConnection`](crate::DiscordError::GatewayConnection)
-    /// when [`GatewayHooks::token`] has no credential.
+    /// # Errors
+    ///
+    /// The attempt is made once. The supervisor, which retries failed
+    /// connects, starts only once the socket is open, so on failure none
+    /// runs: the stage is [`ConnectionStage::Disconnected`], the
+    /// [`Self::frames`] stream ends, and retrying is up to the caller, for
+    /// instance through [`Self::connect_with_auto_reconnect`]. Fails with:
+    ///
+    /// - [`DiscordError::GatewayConnection`] when [`GatewayHooks::token`] has
+    ///   no credential, or when the credential and the WebSocket handshake
+    ///   together take longer than the connect timeout
+    ///   ([`Self::with_connect_timeout`], 15 s by default);
+    /// - [`DiscordError::WebSocket`] when the connection or the WebSocket
+    ///   handshake fails.
     pub async fn connect(&mut self) -> Result<()> {
         let opened = self.open().await;
         if let Err(e) = &opened {
@@ -525,21 +644,40 @@ impl Gateway {
         with_sink(&self.events, |sink| {
             sink.status(GatewayStatus::Connecting, None)
         });
-        let token = self.hooks.token(&self.token).await.ok_or_else(|| {
-            DiscordError::GatewayConnection("no gateway credential available".to_string())
-        })?;
+        let deadline = tokio::time::Instant::now() + self.connect_timeout;
+        let token = credential(self.hooks.as_ref(), &self.token, deadline).await?;
         let mut identify = self.identify_defaults();
         // Fetched now: at IDENTIFY the supervisor would stop reading frames,
         // heartbeating and watching for shutdown while it waits.
+        let fetch_started = tokio::time::Instant::now();
         if identify.client_build_number.is_none() && !is_bot_token(&token) {
             let http = self.build_number_http.as_ref();
             identify.client_build_number = Some(client_build_number(http).await);
         }
+        // The fetch has a limit of its own and leaves the connect budget alone.
+        let deadline = deadline + fetch_started.elapsed();
         let mut core = GatewayCore::new(self.gateway_url().to_string(), token);
+        if let Some(session) = self.session.clone() {
+            core.seed(session);
+        }
         core.connecting();
-        self.shared().stage = core.stage();
+        {
+            let mut shared = self.shared();
+            shared.stage = core.stage();
+            shared.session = core.session();
+        }
 
-        let (ws_stream, _) = connect_async(core.connect_url()).await?;
+        let ws_stream = match dial(core.connect_url(), deadline).await {
+            Ok(ws_stream) => ws_stream,
+            Err(e) => {
+                // As on a reconnect, the next attempt RESUMEs through the
+                // gateway URL.
+                if let Some(session) = &mut self.session {
+                    session.resume_url = None;
+                }
+                return Err(e);
+            }
+        };
         let (writer, reader) = ws_stream.split();
         *self.writer.write().await = Some(writer);
         core.opened(Instant::now());
@@ -552,13 +690,18 @@ impl Gateway {
             configured_token: self.token.clone(),
             hooks: Arc::clone(&self.hooks),
             identify,
+            connect_timeout: self.connect_timeout,
             writer: Arc::clone(&self.writer),
             event_sender: self.event_sender.clone(),
+            warned_no_receivers: false,
             shared: Arc::clone(&self.shared),
             events: Arc::clone(&self.events),
             presence: Arc::clone(&self.presence),
+            subscriptions: Arc::clone(&self.subscriptions),
         };
         tokio::spawn(supervisor.run(reader, shutdown_rx));
+        // The supervisor holds the session now.
+        self.session = None;
 
         Ok(())
     }
@@ -583,6 +726,8 @@ impl Gateway {
         self.shared = Arc::default();
         let taken = self.events.lock().unwrap_or_else(|e| e.into_inner()).taken;
         self.events = Arc::new(Mutex::new(EventSlot { sink: None, taken }));
+        let kept = subscriptions::lock(&self.subscriptions).carried_over();
+        self.subscriptions = Arc::new(Mutex::new(kept));
         // Closed here too: a supervisor busy in a slow `GatewayHooks::identify`
         // sees the shutdown only afterwards, and would IDENTIFY on it first.
         let open = writer.write().await.take();
@@ -593,6 +738,9 @@ impl Gateway {
 
     /// Connect to the gateway with automatic reconnection and exponential
     /// backoff
+    ///
+    /// Repeats [`Self::connect`] until it succeeds, each attempt within the
+    /// connect timeout.
     ///
     /// # Arguments
     /// * `max_retries` - Maximum number of connection attempts before giving up
@@ -668,7 +816,7 @@ impl Gateway {
                 "self_deaf": self_deaf,
             }
         });
-        send_text(&self.writer, payload.to_string()).await
+        self.send_frame(payload.to_string()).await
     }
 
     /// Set the status with no activity. See [`Self::update_presence`].
@@ -741,6 +889,7 @@ impl Gateway {
         };
         let frame = json!({ "op": 3, "d": newest });
         w.send(WsMessage::Text(frame.to_string().into())).await?;
+        subscriptions::lock(&self.subscriptions).other_frame_written(Instant::now());
         let mut slot = lock_presence(&self.presence);
         if slot.presence.as_ref() == frame.get("d") {
             slot.unsent = false;
@@ -791,7 +940,7 @@ impl Gateway {
             "op": Opcode::RequestGuildMembers as u8,
             "d": Value::Object(d),
         });
-        send_text(&self.writer, payload.to_string()).await
+        self.send_frame(payload.to_string()).await
     }
 
     /// Send a Request Soundboard Sounds (opcode 31) payload.
@@ -808,7 +957,7 @@ impl Gateway {
             "op": 31,
             "d": { "guild_ids": ids }
         });
-        send_text(&self.writer, payload.to_string()).await
+        self.send_frame(payload.to_string()).await
     }
 
     /// Send a Request Channel Info (opcode 43) payload.
@@ -829,12 +978,128 @@ impl Gateway {
                 "channel_ids": ids,
             }
         });
-        send_text(&self.writer, payload.to_string()).await
+        self.send_frame(payload.to_string()).await
     }
 
-    /// Send raw JSON payload
+    /// Subscribe to `guild_id` with op 37 (guild subscriptions bulk), the
+    /// opcode the web client uses: typing, threads, activities, member-list
+    /// ranges and thread member lists, as `subscription` asks. See
+    /// [`GuildSubscription`] for what each field brings. `typing`, `threads`
+    /// and `activities` always go out, the shape Discord was seen to accept;
+    /// the other fields go out only when set, under the web client's names,
+    /// and were not seen live.
+    ///
+    /// The gateway keeps the subscription, replacing the guild's earlier op
+    /// 37 one, and sends it again after every READY, since a new session
+    /// holds none; a RESUME keeps what the session had.
+    ///
+    /// A 4002 (decode error) close names no frame, so subscriptions go out
+    /// one at a time, 1.5 s apart and 1.5 s after any other frame of the
+    /// caller's (a presence, `send_raw`, ...): this call waits its turn.
+    /// When the connection closes with 4002 within 1.5 s of writing this
+    /// one, with no frame of the caller's after it, the gateway drops it and
+    /// reports [`GatewayEvent::SubscriptionDropped`], so it is not sent into
+    /// the same close again. [`Self::remove_guild_subscription`] forgets it.
+    ///
+    /// # Errors
+    /// [`DiscordError::InvalidRequest`] when `subscription` breaks a limit
+    /// Discord closes the connection over (see [`GuildSubscription`]); it is
+    /// not kept. [`DiscordError::GatewayConnection`] when the frame was not
+    /// written to a live connection (before READY or RESUMED, while
+    /// reconnecting, after `disconnect()`): it is kept, and goes out once
+    /// the connection is live. [`DiscordError::WebSocket`] when writing
+    /// fails; it is kept the same way.
+    pub async fn subscribe_guild(
+        &self,
+        guild_id: u64,
+        subscription: &GuildSubscription,
+    ) -> Result<()> {
+        subscription.validate()?;
+        let key = SubscriptionKey {
+            guild_id,
+            op: Opcode::GuildSubscriptionsBulk as u8,
+        };
+        self.subscribe(key, subscription.bulk_frame(guild_id)).await
+    }
+
+    /// Subscribe to `guild_id`'s member lists with op 14 (lazy guild
+    /// request): the channels' member-list ranges and the thread member
+    /// lists of `subscription`, with its typing, threads and activities
+    /// flags. The frame is the guild's whole member-list subscription: a
+    /// channel it leaves out stops getting updates (its list gets an
+    /// `INVALIDATE` op).
+    ///
+    /// Kept and sent again like [`Self::subscribe_guild`], as the guild's op
+    /// 14 subscription, beside its op 37 one.
+    ///
+    /// # Errors
+    /// As [`Self::subscribe_guild`], and
+    /// [`DiscordError::InvalidRequest`] when `member_updates` is set, which
+    /// op 14 does not carry.
+    pub async fn request_lazy_guild(
+        &self,
+        guild_id: u64,
+        subscription: &GuildSubscription,
+    ) -> Result<()> {
+        subscription.validate()?;
+        if subscription.member_updates {
+            return Err(DiscordError::InvalidRequest(
+                "op 14 has no member_updates; send it with subscribe_guild".to_string(),
+            ));
+        }
+        let key = SubscriptionKey {
+            guild_id,
+            op: Opcode::LazyRequest as u8,
+        };
+        self.subscribe(key, subscription.lazy_frame(guild_id)).await
+    }
+
+    /// Forget `guild_id`'s subscriptions, op 37 and op 14, so that no later
+    /// session sends them. Returns whether there was one. The current
+    /// session keeps what it was sent: to stop it now, first send a
+    /// [`GuildSubscription`] with nothing set.
+    pub fn remove_guild_subscription(&self, guild_id: u64) -> bool {
+        subscriptions::lock(&self.subscriptions).remove_guild(guild_id)
+    }
+
+    /// Keep `frame` as the subscription `key` and send it once the
+    /// connection is live and the subscriptions ahead of it are out.
+    async fn subscribe(&self, key: SubscriptionKey, frame: String) -> Result<()> {
+        subscriptions::lock(&self.subscriptions).insert(key, frame);
+        loop {
+            // Read after keeping it: the supervisor publishes the live stage
+            // before it flushes, so one of the two sends it.
+            if self.shared().stage != ConnectionStage::Connected {
+                return Err(DiscordError::GatewayConnection(
+                    "the connection is not live; the subscription goes out once it is".to_string(),
+                ));
+            }
+            subscriptions::flush(&self.writer, &self.subscriptions).await?;
+            let send_at = {
+                let slot = subscriptions::lock(&self.subscriptions);
+                if !slot.is_unsent(key) {
+                    return Ok(());
+                }
+                slot.next_send_at(Instant::now())
+            };
+            if let Some(at) = send_at {
+                tokio::time::sleep_until(at.into()).await;
+            }
+        }
+    }
+
+    /// Send raw JSON payload. Nothing keeps it: a subscription sent this way
+    /// is gone with the session, unlike one from [`Self::subscribe_guild`].
     pub async fn send_raw(&self, payload: Value) -> Result<()> {
-        send_text(&self.writer, payload.to_string()).await
+        self.send_frame(payload.to_string()).await
+    }
+
+    /// Write a frame the caller asked for, which clears the blame of a 4002
+    /// from the subscription written before it.
+    async fn send_frame(&self, text: String) -> Result<()> {
+        send_text(&self.writer, text).await?;
+        subscriptions::lock(&self.subscriptions).other_frame_written(Instant::now());
+        Ok(())
     }
 
     /// Whether a socket is open. False while the supervisor waits to
@@ -861,17 +1126,47 @@ impl Gateway {
         self.shared().latency
     }
 
+    /// How many heartbeat requests (op 1) Discord sent since
+    /// [`Self::connect`], over every connection. Each was answered at once.
+    /// In a recording, 28 of 34 closes with code 1000 came within 30 s of a
+    /// request, with the last ACK 55 s to 12 min old: requests together with
+    /// a [`Self::last_ack_age`] past the heartbeat interval warn of a
+    /// closing connection.
+    pub fn heartbeat_requests(&self) -> u64 {
+        self.shared().heartbeat_requests
+    }
+
+    /// How long ago Discord last acknowledged a heartbeat (op 11), on any
+    /// connection since [`Self::connect`]; `None` before the first ACK. It
+    /// stays under one heartbeat interval (about 41 s) on a healthy
+    /// connection.
+    pub fn last_ack_age(&self) -> Option<Duration> {
+        self.shared().last_ack.map(|at| at.elapsed())
+    }
+
     /// Return whether the next reconnection should attempt a RESUME or a full
     /// REIDENTIFY.  Mirrors serenity's `reconnection_type()`.
     ///
     /// Returns `Resume` when a `session_id` is cached from the last READY
     /// event, `Reidentify` otherwise.
     pub async fn reconnection_type(&self) -> ReconnectType {
-        if self.shared().has_session {
+        if self.shared().session.is_some() {
             ReconnectType::Resume
         } else {
             ReconnectType::Reidentify
         }
+    }
+
+    /// The session the running supervisor would RESUME, with the last
+    /// sequence received, for [`Self::with_session`] in a later process.
+    ///
+    /// `None` until READY opens a session (or [`Self::with_session`] gives
+    /// one to `connect()`), once Discord ends it, and after
+    /// [`Self::disconnect`] or another [`Self::connect`], which forget it, so
+    /// read it before those. A RESUME replays what followed `seq`, so the
+    /// later it is read, the less is replayed.
+    pub fn session_snapshot(&self) -> Option<SessionSnapshot> {
+        self.shared().session.clone()
     }
 }
 
@@ -885,11 +1180,15 @@ struct Supervisor {
     configured_token: String,
     hooks: Arc<dyn GatewayHooks>,
     identify: IdentifyDefaults,
+    connect_timeout: Duration,
     writer: Arc<RwLock<Option<WsWriter>>>,
     event_sender: broadcast::Sender<DispatchEvent>,
+    /// A dispatch already found no receiver, and said so.
+    warned_no_receivers: bool,
     shared: Arc<Mutex<Shared>>,
     events: Arc<Mutex<EventSlot>>,
     presence: Arc<Mutex<PresenceSlot>>,
+    subscriptions: Arc<Mutex<SubscriptionSlot>>,
 }
 
 impl Supervisor {
@@ -898,6 +1197,8 @@ impl Supervisor {
         // The first iteration uses the reader from the initial connect();
         // subsequent iterations re-establish the WebSocket here.
         let mut current_reader: Option<WsReader> = Some(initial_reader);
+        // Why the last connection ended, for the next Connecting status.
+        let mut last_cause: Option<ReconnectCause> = None;
         let stop_detail: String;
 
         'supervisor: loop {
@@ -908,7 +1209,8 @@ impl Supervisor {
                     info!("Reconnecting to Discord gateway…");
                     self.core.connecting();
                     self.publish();
-                    self.status(GatewayStatus::Connecting, None);
+                    let detail = last_cause.map(|cause| format!("{cause:?}"));
+                    self.status(GatewayStatus::Connecting, detail);
 
                     let connected = tokio::select! {
                         _ = shutdown_rx.recv() => {
@@ -926,6 +1228,13 @@ impl Supervisor {
                             r
                         }
                         Err(e) => {
+                            // tokio-tungstenite's connect errors name no URL,
+                            // and a credential error names no token.
+                            self.emit(GatewayEvent::Disconnected {
+                                kind: DisconnectKind::ConnectFailed,
+                                code: None,
+                                reason: e.to_string(),
+                            });
                             let wait = self.reconnect_delay(ReconnectCause::Failure);
                             error!(error = %e, ?wait, "Gateway reconnect failed; waiting before retry");
                             tokio::select! {
@@ -943,6 +1252,7 @@ impl Supervisor {
 
             // ── 2. Read until the connection ends ──
             let outcome = self.read_connection(&mut reader, &mut shutdown_rx).await;
+            self.emit(outcome.disconnected());
 
             // ── 3. Decide what to do next ──
             let cause = match outcome {
@@ -951,6 +1261,9 @@ impl Supervisor {
                     break 'supervisor;
                 }
                 GatewayLoopOutcome::Closed { code, reason } => {
+                    if code == Some(4002) {
+                        self.drop_rejected_subscription();
+                    }
                     if code == Some(4004) {
                         self.hooks.invalidate();
                         self.status(
@@ -969,8 +1282,9 @@ impl Supervisor {
                         }
                     }
                 }
-                GatewayLoopOutcome::Reconnect(cause) => cause,
+                GatewayLoopOutcome::Reconnect { cause, .. } => cause,
             };
+            last_cause = Some(cause);
             // Close the socket now, not when the backoff ends, so that
             // `is_connected()` turns false and senders fail instead of writing
             // into it. Discord ends the session on 1000 and 1001 only.
@@ -990,6 +1304,10 @@ impl Supervisor {
                 let mut slot = lock_presence(&self.presence);
                 slot.unsent = slot.presence.is_some();
             }
+            // shortcut: a subscription written just before the socket died
+            // may not have arrived, and a RESUME does not send it again; mark
+            // it unsent here if that shows up.
+            subscriptions::lock(&self.subscriptions).connection_ended();
             self.core.connection_lost(cause == ReconnectCause::Identify);
             self.publish();
 
@@ -1019,21 +1337,17 @@ impl Supervisor {
         info!("Gateway supervisor task exiting");
     }
 
-    /// Ask for the credential and open the next connection's socket.
-    async fn open_socket(&mut self) -> std::result::Result<WsStream, String> {
-        let token = self
-            .hooks
-            .token(&self.configured_token)
-            .await
-            .ok_or_else(|| "no gateway credential available".to_string())?;
+    /// Ask for the credential and open the next connection's socket, within
+    /// the connect timeout.
+    async fn open_socket(&mut self) -> Result<WsStream> {
+        let deadline = tokio::time::Instant::now() + self.connect_timeout;
+        let token = credential(self.hooks.as_ref(), &self.configured_token, deadline).await?;
         self.core.set_token(token);
-        match connect_async(self.core.connect_url()).await {
-            Ok((ws_stream, _)) => Ok(ws_stream),
-            Err(e) => {
-                self.core.connect_failed();
-                Err(e.to_string())
-            }
+        let opened = dial(self.core.connect_url(), deadline).await;
+        if opened.is_err() {
+            self.core.connect_failed();
         }
+        opened
     }
 
     /// Read one connection until it ends, running the core's actions.
@@ -1042,8 +1356,15 @@ impl Supervisor {
         reader: &mut WsReader,
         shutdown_rx: &mut mpsc::Receiver<()>,
     ) -> GatewayLoopOutcome {
+        // Every connection starts a new zlib stream, the RESUME host's too.
+        let mut zlib_stream = negotiates_zlib_stream(self.core.connect_url()).then(ZlibStream::new);
         loop {
-            let deadline = self.core.next_deadline();
+            // A subscription waiting out the gap after the last one wakes
+            // the loop too.
+            let deadline = [self.core.next_deadline(), self.subscription_deadline()]
+                .into_iter()
+                .flatten()
+                .min();
             let wake = async {
                 match deadline {
                     Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -1061,9 +1382,25 @@ impl Supervisor {
                         let actions = self.core.frame(text.as_str(), Instant::now(), rand::random());
                         self.run_actions(actions, Some(text.as_str())).await
                     }
-                    Some(Ok(WsMessage::Binary(bytes))) => {
-                        // Discord may send zlib-compressed JSON payloads as binary frames.
-                        match Gateway::decompress_zlib(&bytes) {
+                    Some(Ok(WsMessage::Binary(bytes))) => match zlib_stream.as_mut() {
+                        Some(stream) => match stream.push(&bytes) {
+                            Ok(Some(text)) => {
+                                let actions = self.core.frame(text, Instant::now(), rand::random());
+                                self.run_actions(actions, Some(text)).await
+                            }
+                            Ok(None) => None,
+                            Err(e) => {
+                                // Every later message depends on the context
+                                // that failed, so the connection is useless.
+                                error!(error = %e, "Failed to inflate the zlib-stream");
+                                Some(GatewayLoopOutcome::Reconnect {
+                                    cause: ReconnectCause::Failure,
+                                    kind: DisconnectKind::StreamError,
+                                    reason: format!("zlib-stream: {e}"),
+                                })
+                            }
+                        },
+                        None => match Gateway::decompress_zlib(&bytes) {
                             Ok(text) => {
                                 let actions = self.core.frame(&text, Instant::now(), rand::random());
                                 self.run_actions(actions, Some(&text)).await
@@ -1072,8 +1409,8 @@ impl Supervisor {
                                 warn!("Failed to decompress binary gateway frame ({} bytes): {}", bytes.len(), e);
                                 None
                             }
-                        }
-                    }
+                        },
+                    },
                     Some(Ok(WsMessage::Close(frame))) => {
                         match &frame {
                             Some(f) => info!("Gateway connection closed: code={} reason={}", f.code, f.reason),
@@ -1085,11 +1422,19 @@ impl Supervisor {
                     }
                     Some(Err(e)) => {
                         error!(error = %e, "WebSocket error");
-                        Some(GatewayLoopOutcome::Reconnect(ReconnectCause::Failure))
+                        Some(GatewayLoopOutcome::Reconnect {
+                            cause: ReconnectCause::Failure,
+                            kind: DisconnectKind::StreamError,
+                            reason: e.to_string(),
+                        })
                     }
                     None => {
                         info!("WebSocket stream ended");
-                        Some(GatewayLoopOutcome::Reconnect(ReconnectCause::Failure))
+                        Some(GatewayLoopOutcome::Reconnect {
+                            cause: ReconnectCause::Failure,
+                            kind: DisconnectKind::StreamEnded,
+                            reason: String::new(),
+                        })
                     }
                     _ => None,
                 },
@@ -1143,25 +1488,35 @@ impl Supervisor {
                     }
                 }
                 Action::Dispatch { event_type, data } => {
-                    if let Err(e) = self
-                        .event_sender
-                        .send(DispatchEvent::new(event_type.clone(), data))
-                    {
-                        warn!(
-                            "Failed to dispatch event '{}': no active receivers ({})",
-                            event_type, e
-                        );
+                    if event_type == "READY" {
+                        subscriptions::lock(&self.subscriptions).session_started();
                     }
+                    // A frames()-only caller drops the receiver: skip the
+                    // event, and say so once rather than per dispatch.
+                    if self.event_sender.receiver_count() == 0 {
+                        if !self.warned_no_receivers {
+                            self.warned_no_receivers = true;
+                            warn!("The DispatchEvent receiver was dropped; dispatches are not broadcast while none is subscribed");
+                        }
+                        continue;
+                    }
+                    // A receiver dropped since the count was read just misses this one.
+                    let _ = self.event_sender.send(DispatchEvent::new(event_type, data));
                 }
-                Action::Reconnect { cause, reason } => {
-                    warn!(?cause, reason, "Ending gateway connection");
+                Action::Reconnect { cause, kind } => {
+                    warn!(?cause, ?kind, "Ending gateway connection");
                     self.publish();
-                    return Some(GatewayLoopOutcome::Reconnect(cause));
+                    return Some(GatewayLoopOutcome::Reconnect {
+                        cause,
+                        kind,
+                        reason: String::new(),
+                    });
                 }
             }
         }
         self.publish();
         self.flush_presence().await;
+        self.flush_subscriptions().await;
         None
     }
 
@@ -1200,10 +1555,56 @@ impl Supervisor {
             return;
         };
         let frame = json!({ "op": 3, "d": presence }).to_string();
-        if let Err(e) = w.send(WsMessage::Text(frame.into())).await {
-            error!(error = %e, "Failed to send the presence update");
-            lock_presence(&self.presence).unsent = true;
+        match w.send(WsMessage::Text(frame.into())).await {
+            Ok(()) => subscriptions::lock(&self.subscriptions).other_frame_written(Instant::now()),
+            Err(e) => {
+                error!(error = %e, "Failed to send the presence update");
+                lock_presence(&self.presence).unsent = true;
+            }
         }
+    }
+
+    /// When the next subscription this session has not been sent may go
+    /// out, once the connection is live.
+    fn subscription_deadline(&self) -> Option<Instant> {
+        if self.core.stage() != ConnectionStage::Connected {
+            return None;
+        }
+        subscriptions::lock(&self.subscriptions).next_send_at(Instant::now())
+    }
+
+    /// Send the next subscription this session has not been sent, once the
+    /// connection is live and the gap after the last one has passed: all of
+    /// them after READY, one per gap, and the ones asked for while it was
+    /// not live.
+    async fn flush_subscriptions(&self) {
+        if self
+            .subscription_deadline()
+            .is_none_or(|at| at > Instant::now())
+        {
+            return;
+        }
+        if let Err(e) = subscriptions::flush(&self.writer, &self.subscriptions).await {
+            error!(error = %e, "Failed to send a guild subscription");
+        }
+    }
+
+    /// After a close with 4002, drop the subscription it is blamed on, if
+    /// any, and report it.
+    fn drop_rejected_subscription(&self) {
+        let Some(key) = subscriptions::lock(&self.subscriptions).drop_rejected(Instant::now())
+        else {
+            return;
+        };
+        warn!(
+            guild_id = key.guild_id,
+            op = key.op,
+            "Close 4002 after a guild subscription; dropped it so it is not sent again"
+        );
+        self.emit(GatewayEvent::SubscriptionDropped {
+            guild_id: key.guild_id,
+            op: key.op,
+        });
     }
 
     /// The wait before the next connect, from the caller's pacing hook.
@@ -1219,21 +1620,96 @@ impl Supervisor {
         with_sink(&self.events, |sink| sink.status(status, detail));
     }
 
+    fn emit(&self, event: GatewayEvent) {
+        with_sink(&self.events, |sink| sink.emit(event));
+    }
+
     /// Copy the core's state into the snapshot the public getters read.
     fn publish(&self) {
         let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         shared.stage = self.core.stage();
         shared.latency = self.core.latency();
-        shared.has_session = self.core.session_id().is_some();
+        shared.last_ack = self.core.last_ack();
+        shared.heartbeat_requests = self.core.heartbeat_requests();
+        shared.session = self.core.session();
+    }
+}
+
+/// Whether `url` asks for `zlib-stream` transport compression.
+fn negotiates_zlib_stream(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        url.query_pairs()
+            .any(|(key, value)| key == "compress" && value == "zlib-stream")
+    })
+}
+
+/// The inflater of one `zlib-stream` connection.
+///
+/// Discord compresses the whole connection as one zlib stream, so a message
+/// refers back to the ones before it, and it may span several binary frames.
+/// Frames are buffered until one ends at a sync flush, and the message is then
+/// inflated with the context the earlier messages left.
+// shortcut: no cap on a message's compressed or inflated size, so the gateway
+// is trusted; add one if a gateway URL may point at an untrusted server.
+struct ZlibStream {
+    inflater: Decompress,
+    /// Compressed bytes of the message still being received.
+    pending: Vec<u8>,
+    /// The last message inflated, reused so it allocates only when a message
+    /// is larger than every one before it.
+    text: Vec<u8>,
+}
+
+impl ZlibStream {
+    fn new() -> Self {
+        Self {
+            inflater: Decompress::new(true),
+            pending: Vec::new(),
+            text: Vec::new(),
+        }
+    }
+
+    /// Add one binary frame. Returns the message it completes, or `None`
+    /// while the message continues in a later frame.
+    ///
+    /// After an error the stream cannot be read any further.
+    fn push(&mut self, frame: &[u8]) -> std::result::Result<Option<&str>, String> {
+        self.pending.extend_from_slice(frame);
+        if !self.pending.ends_with(&ZLIB_SYNC_FLUSH_SUFFIX) {
+            return Ok(None);
+        }
+        self.text.clear();
+        let mut input = self.pending.as_slice();
+        loop {
+            // `decompress_vec` writes only into spare capacity.
+            self.text.reserve(4 * input.len() + 1024);
+            let (read, written) = (self.inflater.total_in(), self.inflater.total_out());
+            self.inflater
+                .decompress_vec(input, &mut self.text, FlushDecompress::Sync)
+                .map_err(|e| e.to_string())?;
+            let consumed = (self.inflater.total_in() - read) as usize;
+            input = &input[consumed..];
+            // Room left over means the flush wrote out everything. A message
+            // that filled the room exactly comes back here once more: the
+            // reserve adds room and the call, with no input, writes nothing.
+            if input.is_empty() && self.text.len() < self.text.capacity() {
+                break;
+            }
+            if consumed == 0 && self.inflater.total_out() == written {
+                return Err("the stream ended or stalled inside a message".to_string());
+            }
+        }
+        self.pending.clear();
+        std::str::from_utf8(&self.text)
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
 }
 
 impl Gateway {
-    /// Decompress a zlib-compressed binary WebSocket frame into a UTF-8 string.
-    ///
-    /// Discord sends zlib-compressed gateway payloads as raw deflate or zlib
-    /// streams depending on whether the `?compress=zlib-stream` query parameter
-    /// was negotiated.  We handle both deflate and zlib wrappers here.
+    /// Inflate a binary frame on a connection without transport compression:
+    /// a payload Discord compressed on its own (IDENTIFY `"compress": true`),
+    /// with a zlib header or as raw deflate.
     fn decompress_zlib(bytes: &[u8]) -> std::result::Result<String, String> {
         use std::io::Read;
 
@@ -1266,15 +1742,15 @@ impl Drop for Gateway {
 mod tests {
     use std::io::Write;
 
-    use flate2::{write::ZlibEncoder, Compress, Compression, Decompress, FlushDecompress};
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
 
     use super::*;
 
     /// Messages compressed the way `zlib-stream` does it: one stream for the
     /// connection, sync-flushed after each message.
     fn zlib_stream_frames(messages: &[&str]) -> Vec<Vec<u8>> {
-        let mut encoder =
-            ZlibEncoder::new_with_compress(Vec::new(), Compress::new(Compression::default(), true));
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
         let mut frames = Vec::new();
         let mut seen = 0;
         for message in messages {
@@ -1301,7 +1777,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_zero_event_buffer_is_raised_to_one() {
-        let (gateway, mut events) = Gateway::new("tok".to_string(), UserStatus::Online, 0);
+        let (gateway, mut events) = Gateway::new("tok".to_string(), None, 0);
         gateway
             .event_sender()
             .send(DispatchEvent::new("READY".to_string(), Value::Null))
@@ -1309,43 +1785,74 @@ mod tests {
         assert_eq!(events.recv().await.unwrap().event_type, "READY");
     }
 
-    /// Pins the limitation documented on [`CompressionKind`]. A real
-    /// `zlib-stream` decoder replaces `decompress_zlib` and flips this test.
-    ///
-    /// Only the last frame is asserted on. It repeats text from the frames
-    /// before it, so it is encoded as references into them, and no `flate2`
-    /// version can rebuild it alone: 1.1.9 returns corrupted text, 1.1.10 an
-    /// error. The earlier frames decode under one version and not the other.
     #[test]
-    fn zlib_stream_frames_do_not_decode_one_at_a_time() {
+    fn a_connect_timeout_of_duration_max_does_not_overflow_the_deadline() {
+        let (gateway, _) = Gateway::new("tok".to_string(), None, 1);
+        let gateway = gateway.with_connect_timeout(Duration::MAX);
+        assert!(
+            tokio::time::Instant::now()
+                .checked_add(gateway.connect_timeout)
+                .is_some(),
+            "connect() adds the timeout to now, which panicked on overflow"
+        );
+    }
+
+    #[test]
+    fn zlib_negotiates_zlib_stream_and_none_negotiates_nothing() {
+        let (gateway, _) = Gateway::new("tok".to_string(), None, 1);
+        assert!(!negotiates_zlib_stream(gateway.gateway_url()));
+        let gateway = gateway.with_compression(CompressionKind::Zlib);
+        assert!(negotiates_zlib_stream(gateway.gateway_url()));
+    }
+
+    /// The third message repeats text from the ones before it, so it is
+    /// encoded as references into them, and only the context they left can
+    /// inflate it: a frame inflated on its own did not decode. The last one
+    /// inflates to far more than the room reserved for its input.
+    #[test]
+    fn zlib_stream_inflates_each_message_once_its_last_frame_arrives() {
+        let large = format!(r#"{{"op":0,"t":"X","s":3,"d":"{}"}}"#, "a".repeat(100_000));
         let messages = [
             r#"{"op":10,"d":{"heartbeat_interval":41250}}"#,
             r#"{"op":0,"t":"READY","s":1,"d":{"session_id":"abc"}}"#,
             r#"{"op":0,"t":"MESSAGE_CREATE","s":2,"d":{"session_id":"abc"}}"#,
+            large.as_str(),
         ];
         let frames = zlib_stream_frames(&messages);
-
-        for (i, frame) in frames.iter().enumerate() {
-            assert!(
-                frame.ends_with(&[0x00, 0x00, 0xff, 0xff]),
-                "frame {i} ends at a sync flush"
-            );
-        }
         assert_ne!(
             Gateway::decompress_zlib(&frames[2]).ok().as_deref(),
             Some(messages[2]),
-            "a frame that refers back to earlier frames decoded on its own"
+            "the third message must depend on the earlier ones"
         );
 
-        // The same frames decode with one inflater kept across them, which is
-        // what the transport requires.
-        let mut inflater = Decompress::new(true);
-        for (frame, message) in frames.iter().zip(messages) {
-            let mut out = Vec::with_capacity(1024);
-            inflater
-                .decompress_vec(frame, &mut out, FlushDecompress::Sync)
-                .unwrap();
-            assert_eq!(String::from_utf8(out).unwrap(), message);
+        let mut stream = ZlibStream::new();
+        assert_eq!(stream.push(&frames[0]), Ok(Some(messages[0])));
+        let (head, tail) = frames[1].split_at(frames[1].len() / 2);
+        assert_eq!(stream.push(head), Ok(None), "half a message waits");
+        assert_eq!(stream.push(tail), Ok(Some(messages[1])));
+        assert_eq!(stream.push(&frames[2]), Ok(Some(messages[2])));
+        assert_eq!(stream.push(&frames[3]), Ok(Some(messages[3])));
+    }
+
+    /// A message that fills the room left for it exactly is complete, not a
+    /// stream stalled inside a message.
+    #[test]
+    fn zlib_stream_inflates_a_message_that_exactly_fills_its_room() {
+        let messages: Vec<String> = [2_000, 40_000, 100_000]
+            .into_iter()
+            .map(|len| format!(r#"{{"op":0,"d":"{}"}}"#, "b".repeat(len)))
+            .collect();
+        let frames = zlib_stream_frames(&messages.iter().map(String::as_str).collect::<Vec<_>>());
+
+        let mut stream = ZlibStream::new();
+        for (message, frame) in messages.iter().zip(&frames) {
+            stream.text = Vec::with_capacity(message.len());
+            assert_eq!(
+                stream.text.capacity(),
+                message.len(),
+                "the room must be exactly the message for this test to mean anything"
+            );
+            assert_eq!(stream.push(frame), Ok(Some(message.as_str())));
         }
     }
 }

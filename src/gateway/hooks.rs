@@ -44,7 +44,10 @@ pub fn default_close_verdict(code: Option<u16>) -> CloseVerdict {
     let stop = |reason: &str| CloseVerdict::Stop(reason.to_string());
     match code {
         // 4000 Unknown error, 4001 Unknown opcode, 4002 Decode error,
-        // 4005 Already authenticated — the session survives; RESUME.
+        // 4005 Already authenticated — try a RESUME. Discord does not say
+        // whether the session survives these: the one RESUME recorded after
+        // a 4002 got op 9 (not resumable). An op 9 falls back to IDENTIFY,
+        // so a lost session costs one extra connect.
         Some(4000 | 4001 | 4002 | 4005) => CloseVerdict::Resume,
         // 4003 Not authenticated — we sent a payload before IDENTIFY; the
         // session is gone.
@@ -69,7 +72,10 @@ pub fn default_close_verdict(code: Option<u16>) -> CloseVerdict {
 /// configured on the [`Gateway`](super::Gateway).
 #[derive(Debug, Clone)]
 pub struct IdentifyDefaults {
-    pub custom_status: UserStatus,
+    /// The status IDENTIFY sets. `None` sends no presence for a user token,
+    /// which keeps the status saved in the account's settings, and online for
+    /// a bot token.
+    pub custom_status: Option<UserStatus>,
     /// Gateway capabilities. Sent for user tokens only.
     pub capabilities: u32,
     /// Gateway intents. A user token sends them only when set; a bot token
@@ -108,17 +114,18 @@ impl IdentifyDefaults {
 /// Build the IDENTIFY `d` object.
 ///
 /// A user token gets the web client's payload: `capabilities`, the Chrome
-/// fingerprint with `build_number`, `client_state`, and `intents` only when
-/// `Some`. A bot token (`Bot ` prefix) gets the documented bot payload: a
-/// library `properties` object and `intents` always present (every
-/// non-privileged intent when `None`); `capabilities` and `build_number` are
-/// unused. `large_threshold` is forwarded as required by the Discord docs
-/// (valid range 50–250; clamped here as belt-and-braces).
+/// fingerprint with `build_number`, `client_state`, `intents` only when
+/// `Some`, and a presence only when `status` is `Some`. A bot token (`Bot `
+/// prefix) gets the documented bot payload: a library `properties` object,
+/// `intents` always present (every non-privileged intent when `None`) and a
+/// presence (online when `status` is `None`); `capabilities` and
+/// `build_number` are unused. `large_threshold` is forwarded as required by
+/// the Discord docs (valid range 50–250; clamped here as belt-and-braces).
 // TODO: route `large_threshold` through `DiscordUserBuilder` so callers can
 // tune it without touching `Gateway` directly.
 fn identify_payload(
     token: &str,
-    status: UserStatus,
+    status: Option<UserStatus>,
     capabilities: u32,
     intents: Option<u64>,
     large_threshold: u16,
@@ -126,12 +133,14 @@ fn identify_payload(
     build_number: u32,
 ) -> Value {
     let large_threshold = large_threshold.clamp(50, 250);
-    let presence = json!({
-        "status": status.as_str(),
-        "since": 0,
-        "activities": [],
-        "afk": false
-    });
+    let presence = |status: UserStatus| {
+        json!({
+            "status": status.as_str(),
+            "since": 0,
+            "activities": [],
+            "afk": false
+        })
+    };
     let (mut data, intents) = if is_bot_token(token) {
         let privileged = GatewayIntents::GUILD_MEMBERS
             | GatewayIntents::GUILD_PRESENCES
@@ -145,13 +154,13 @@ fn identify_payload(
                 "browser": env!("CARGO_PKG_NAME"),
                 "device": env!("CARGO_PKG_NAME")
             },
-            "presence": presence,
+            "presence": presence(status.unwrap_or(UserStatus::Online)),
             "compress": false
         });
         // Intents are required for bots on gateway v8 and above.
         (data, Some(intents.unwrap_or(default_intents)))
     } else {
-        let data = json!({
+        let mut data = json!({
             "token": gateway_token(token),
             "capabilities": capabilities,
             "large_threshold": large_threshold,
@@ -171,7 +180,6 @@ fn identify_payload(
                 "client_build_number": build_number,
                 "client_event_source": null
             },
-            "presence": presence,
             "compress": false,
             "client_state": {
                 "guild_versions": {},
@@ -182,6 +190,10 @@ fn identify_payload(
                 "api_code_version": 0
             }
         });
+        // Without one, Discord keeps the status saved in the account's settings.
+        if let (Some(status), Some(obj)) = (status, data.as_object_mut()) {
+            obj.insert("presence".to_string(), presence(status));
+        }
         (data, intents)
     };
 
@@ -214,13 +226,20 @@ fn identify_payload(
 /// does not see a shutdown request. A hook slower than the heartbeat
 /// interval HELLO gives (about 41 s) can get the connection dropped for a
 /// missed heartbeat, so do slow work, such as fetching a credential, in
-/// [`Self::token`], which runs before the socket opens.
+/// [`Self::token`], which runs before the socket opens, within the connect
+/// timeout.
+///
+/// The heartbeat has no hook. A heartbeat request (op 1) is answered at
+/// once, and that beat restarts the heartbeat schedule; see
+/// [`Gateway`](super::Gateway).
+///
+/// The example reads only the frames stream, so it drops the
+/// [`DispatchEvent`](crate::events::DispatchEvent) receiver.
 ///
 /// ```no_run
 /// use std::sync::Arc;
 ///
 /// use discord_user::gateway::{default_close_verdict, BoxFuture, CloseVerdict, FrameBuffer, Gateway, GatewayEvent, GatewayHooks};
-/// use discord_user::UserStatus;
 ///
 /// /// Re-reads the token on every connect, and asks for a fresh one after a
 /// /// 4004 instead of stopping.
@@ -240,7 +259,7 @@ fn identify_payload(
 /// }
 ///
 /// # async fn run() -> discord_user::Result<()> {
-/// let (gateway, _dispatches) = Gateway::new(String::new(), UserStatus::Online, 256);
+/// let (gateway, _) = Gateway::new(String::new(), None, 256);
 /// let mut gateway = gateway.with_hooks(Arc::new(EnvToken));
 /// let mut events = gateway.frames(FrameBuffer::Bounded(4096)).expect("first call");
 /// gateway.connect().await?;
@@ -249,6 +268,12 @@ fn identify_payload(
 ///         GatewayEvent::Frame { op, s, raw, .. } => println!("op {op} s {s:?}: {} bytes", raw.len()),
 ///         GatewayEvent::Status { status, detail } => println!("{status:?} {detail:?}"),
 ///         GatewayEvent::Lagged { dropped } => eprintln!("dropped {dropped} events"),
+///         GatewayEvent::Disconnected { kind, code, reason } => {
+///             eprintln!("connection ended: {kind:?} {code:?} {reason}")
+///         }
+///         GatewayEvent::SubscriptionDropped { guild_id, op } => {
+///             eprintln!("op {op} subscription of guild {guild_id} dropped after a 4002")
+///         }
 ///     }
 /// }
 /// # Ok(())
@@ -259,10 +284,17 @@ pub trait GatewayHooks: Send + Sync + 'static {
     /// connect. `configured` is the token the gateway was built with.
     ///
     /// `None` means "no credential right now": the supervisor waits the
-    /// backoff ladder and asks again; it does not stop. When the answer
+    /// backoff ladder and asks again; it does not stop. The first connect
+    /// has no supervisor yet, so there `None` fails
+    /// [`Gateway::connect`](super::Gateway::connect). When the answer
     /// differs from the token of a held session, the session is dropped and
     /// the next connection IDENTIFYs, since a RESUME with another token would
     /// only earn an op 9.
+    ///
+    /// The answer and the WebSocket handshake after it share one connect
+    /// timeout ([`Gateway::with_connect_timeout`](super::Gateway::with_connect_timeout),
+    /// 15 s by default). An answer that takes longer counts as a failed
+    /// connect, the same as `None`.
     fn token<'a>(&'a self, configured: &'a str) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move { Some(configured.to_string()) })
     }
@@ -346,7 +378,7 @@ mod tests {
 
     #[test]
     fn identify_keeps_the_client_fingerprint_for_user_tokens() {
-        let d = identify_payload("abc", UserStatus::Online, 16381, None, 500, None, 7);
+        let d = identify_payload("abc", None, 16381, None, 500, None, 7);
         assert_eq!(d["token"], "abc");
         assert_eq!(d["capabilities"], 16381);
         assert_eq!(d["large_threshold"], 250);
@@ -362,8 +394,27 @@ mod tests {
     }
 
     #[test]
+    fn a_user_identify_carries_a_presence_only_when_a_status_is_set() {
+        let unset = identify_payload("abc", None, 16381, None, 50, None, 7);
+        assert!(
+            unset.get("presence").is_none(),
+            "no presence keeps the account's saved status: {unset}"
+        );
+        let set = identify_payload("abc", Some(UserStatus::Idle), 16381, None, 50, None, 7);
+        assert_eq!(
+            set["presence"],
+            json!({ "status": "idle", "since": 0, "activities": [], "afk": false })
+        );
+        let bot = identify_payload("Bot abc", None, 0, None, 50, None, 7);
+        assert_eq!(
+            bot["presence"]["status"], "online",
+            "a bot always sends one"
+        );
+    }
+
+    #[test]
     fn identify_sends_a_bot_shaped_payload_for_bot_tokens() {
-        let d = identify_payload("Bot abc", UserStatus::Idle, 16381, None, 500, None, 7);
+        let d = identify_payload("Bot abc", Some(UserStatus::Idle), 16381, None, 500, None, 7);
         assert_eq!(d["token"], "abc");
         assert_eq!(
             d["properties"],
@@ -385,7 +436,7 @@ mod tests {
     #[test]
     fn identify_adds_intents_and_shard_when_set() {
         for token in ["abc", "Bot abc"] {
-            let d = identify_payload(token, UserStatus::Online, 0, Some(513), 50, Some([1, 4]), 7);
+            let d = identify_payload(token, None, 0, Some(513), 50, Some([1, 4]), 7);
             assert_eq!(d["intents"], 513, "token {token}");
             assert_eq!(d["shard"], json!([1, 4]), "token {token}");
         }
@@ -396,7 +447,7 @@ mod tests {
         let hooks = DefaultHooks;
         assert_eq!(hooks.token("tok").await.as_deref(), Some("tok"));
         let defaults = IdentifyDefaults {
-            custom_status: UserStatus::Online,
+            custom_status: Some(UserStatus::Online),
             capabilities: 16381,
             intents: None,
             large_threshold: 50,
@@ -405,7 +456,7 @@ mod tests {
         };
         assert_eq!(
             hooks.identify("tok", &defaults).await,
-            identify_payload("tok", UserStatus::Online, 16381, None, 50, None, 7)
+            identify_payload("tok", Some(UserStatus::Online), 16381, None, 50, None, 7)
         );
         let unpinned = IdentifyDefaults {
             client_build_number: None,

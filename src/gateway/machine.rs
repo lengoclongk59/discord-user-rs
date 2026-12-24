@@ -7,12 +7,14 @@
 //! bottom of this file drive every transition with exact timings and no socket.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{debug, info, warn};
 
-use super::{GatewayPayload, Opcode};
+use super::{DisconnectKind, GatewayPayload, Opcode};
 use crate::types::{ConnectionStage, GatewayIntents};
 
 /// Heartbeat interval assumed before HELLO arrives (Discord's usual value).
@@ -41,8 +43,8 @@ pub const INVALID_SESSION_MAX: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconnectCause {
     /// Discord asked this connection to move (op 7, a resumable op 9), or
-    /// closed it with a code that keeps the session. The next connect RESUMEs
-    /// if a session is held.
+    /// closed it with a code after which a RESUME may work. The next connect
+    /// RESUMEs if a session is held.
     Resume,
     /// The session is gone; the next connect must IDENTIFY.
     Identify,
@@ -106,11 +108,46 @@ pub(crate) enum Action {
     /// End this connection and open a new one.
     Reconnect {
         cause: ReconnectCause,
-        reason: &'static str,
+        kind: DisconnectKind,
     },
 }
 
+/// What a RESUME needs to take a gateway session over: read it with
+/// [`Gateway::session_snapshot`](super::Gateway::session_snapshot) and hand
+/// it to [`Gateway::with_session`](super::Gateway::with_session), for
+/// instance in the next process.
+///
+/// With the token, `session_id` lets its holder resume the session and read
+/// what it replays, so `Debug` prints it as `<redacted>`. Store a snapshot
+/// as carefully as the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    /// READY's `session_id`.
+    pub session_id: String,
+    /// The last sequence number received; Discord replays what came after it.
+    pub seq: u64,
+    /// Where a RESUME connects: READY's `resume_gateway_url` with the gateway
+    /// URL's query. `None` RESUMEs through the gateway URL.
+    pub resume_url: Option<String>,
+}
+
+impl fmt::Debug for SessionSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionSnapshot")
+            .field("session_id", &"<redacted>")
+            .field("seq", &self.seq)
+            .field("resume_url", &self.resume_url)
+            .finish()
+    }
+}
+
 /// The state of one gateway session across its connections.
+///
+/// The sequence number is taken from every frame that carries `s`, whatever
+/// its type: presence and member-list dispatches count like messages.
+/// Heartbeats and RESUME send the latest one, so a RESUME replays only what
+/// this client has not received. A client that noted `s` for some types only
+/// was replayed the frames it had already handled.
 #[derive(Debug)]
 pub(crate) struct GatewayCore {
     base_url: String,
@@ -125,6 +162,10 @@ pub(crate) struct GatewayCore {
     awaiting_ack: bool,
     last_heartbeat_sent: Option<Instant>,
     latency: Option<Duration>,
+    /// When the last heartbeat ACK arrived, on any connection.
+    last_ack: Option<Instant>,
+    /// Heartbeat requests (op 1) answered, on every connection.
+    heartbeat_requests: u64,
     /// When the current connection last showed a sign of life (opened, or a
     /// frame arrived). The read timeout counts from here.
     last_frame_at: Option<Instant>,
@@ -156,6 +197,8 @@ impl GatewayCore {
             awaiting_ack: false,
             last_heartbeat_sent: None,
             latency: None,
+            last_ack: None,
+            heartbeat_requests: 0,
             last_frame_at: None,
             pending_guilds: HashSet::new(),
             guilds_intent: true,
@@ -173,6 +216,14 @@ impl GatewayCore {
         self.latency
     }
 
+    pub(crate) fn last_ack(&self) -> Option<Instant> {
+        self.last_ack
+    }
+
+    pub(crate) fn heartbeat_requests(&self) -> u64 {
+        self.heartbeat_requests
+    }
+
     pub(crate) fn token(&self) -> &str {
         &self.token
     }
@@ -182,8 +233,22 @@ impl GatewayCore {
         self.session_id.is_some() && self.seq.is_some()
     }
 
-    pub(crate) fn session_id(&self) -> Option<&str> {
-        self.session_id.as_deref()
+    /// The held session, when a RESUME is possible.
+    pub(crate) fn session(&self) -> Option<SessionSnapshot> {
+        let seq = self.seq?;
+        Some(SessionSnapshot {
+            session_id: self.session_id.clone()?,
+            seq,
+            resume_url: self.resume_url.clone(),
+        })
+    }
+
+    /// Hold `session`, so the next connect opens its resume URL and RESUMEs
+    /// it after HELLO.
+    pub(crate) fn seed(&mut self, session: SessionSnapshot) {
+        self.session_id = Some(session.session_id);
+        self.seq = Some(session.seq);
+        self.resume_url = session.resume_url;
     }
 
     /// The URL the next connection should open: READY's resume URL while a
@@ -314,6 +379,7 @@ impl GatewayCore {
                 if let Some(sent) = self.last_heartbeat_sent {
                     self.latency = Some(now.saturating_duration_since(sent));
                 }
+                self.last_ack = Some(now);
                 self.awaiting_ack = false;
                 if self.live && !self.stable {
                     self.stable = true;
@@ -330,6 +396,7 @@ impl GatewayCore {
                 // Discord may ask for a heartbeat ahead of schedule and
                 // expects it at once.
                 debug!("Gateway requested a heartbeat (op 1)");
+                self.heartbeat_requests += 1;
                 actions.push(self.beat(now));
                 // That beat stands in for the next scheduled one. Restarting
                 // the schedule also gives its ACK a full interval to arrive
@@ -342,16 +409,17 @@ impl GatewayCore {
                 warn!("Received reconnect request (op 7)");
                 actions.push(Action::Reconnect {
                     cause: ReconnectCause::Resume,
-                    reason: "op 7 reconnect",
+                    kind: DisconnectKind::ReconnectRequest,
                 });
             }
             Opcode::InvalidSession => {
                 let resumable = payload.d.as_ref().and_then(Value::as_bool).unwrap_or(false);
                 warn!(resumable, "Received Invalid Session (op 9)");
+                let kind = DisconnectKind::InvalidSession { resumable };
                 if resumable && self.has_session() {
                     actions.push(Action::Reconnect {
                         cause: ReconnectCause::Resume,
-                        reason: "op 9 resumable",
+                        kind,
                     });
                 } else {
                     if resumable {
@@ -360,7 +428,7 @@ impl GatewayCore {
                     self.clear_session();
                     actions.push(Action::Reconnect {
                         cause: ReconnectCause::Identify,
-                        reason: "op 9 not resumable",
+                        kind,
                     });
                 }
             }
@@ -395,8 +463,8 @@ impl GatewayCore {
                 if let Some(d) = &d {
                     if let Some(sid) = d["session_id"].as_str() {
                         // A session id lets its holder resume this gateway, so
-                        // it stays out of info-level logs.
-                        debug!("Captured session_id: {}", sid);
+                        // it stays out of every log.
+                        debug!("Captured a session id");
                         self.session_id = Some(sid.to_string());
                     }
                     self.resume_url = d["resume_gateway_url"]
@@ -453,20 +521,22 @@ impl GatewayCore {
             warn!(read_timeout = ?self.heartbeat_interval * 2, "No gateway frame within the read timeout; the connection may be dead");
             return vec![Action::Reconnect {
                 cause: ReconnectCause::Failure,
-                reason: "read timeout",
+                kind: DisconnectKind::ReadTimeout,
             }];
         }
 
         let mut actions = Vec::new();
         if let Some(due) = self.next_heartbeat {
             if now >= due {
-                if self.awaiting_ack {
-                    // Discord's zombie rule: no ACK since the last heartbeat
-                    // means the connection is dead, whatever the socket says.
+                // Discord's zombie rule: no ACK since the last heartbeat means
+                // the connection is dead, whatever the socket says. Not before
+                // READY or RESUMED: an ACK may wait behind a READY still in
+                // transit (one took 53 s), and the read timeout covers that.
+                if self.awaiting_ack && self.live {
                     warn!("Previous heartbeat was never acknowledged; treating the connection as a zombie");
                     return vec![Action::Reconnect {
                         cause: ReconnectCause::Failure,
-                        reason: "heartbeat not acknowledged",
+                        kind: DisconnectKind::Zombie,
                     }];
                 }
                 actions.push(self.beat(now));
@@ -683,7 +753,10 @@ mod tests {
         );
         assert_eq!(actions[1], cache_ready(), "CACHE_READY follows READY");
         assert_eq!(core.stage(), ConnectionStage::Connected);
-        assert_eq!(core.session_id(), Some("sess"));
+        assert_eq!(
+            core.session().map(|s| s.session_id).as_deref(),
+            Some("sess")
+        );
         assert!(core.has_session());
     }
 
@@ -946,6 +1019,48 @@ mod tests {
     }
 
     #[test]
+    fn presence_and_member_list_frames_move_the_heartbeat_and_resume_seq() {
+        // A client that noted `s` only for some types was replayed every
+        // presence and member-list frame it had already handled.
+        let (mut core, t0) = after_hello(1_000);
+        frame(&mut core, &ready("sess"), t0, 0.5);
+        let presence = json!({
+            "user": { "id": "1" }, "status": "idle", "guild_id": "2",
+            "activities": [], "client_status": { "web": "idle" }
+        });
+        frame(
+            &mut core,
+            &dispatch("PRESENCE_UPDATE", 2, presence),
+            t0,
+            0.5,
+        );
+        assert_eq!(
+            core.tick(t0 + ms(1_000), 0.5),
+            vec![Action::Send(json!({ "op": 1, "d": 2 }).to_string())]
+        );
+        let member_list = json!({
+            "guild_id": "2", "id": "everyone", "member_count": 3,
+            "online_count": 1, "groups": [], "ops": []
+        });
+        frame(
+            &mut core,
+            &dispatch("GUILD_MEMBER_LIST_UPDATE", 3, member_list),
+            t0 + ms(1_100),
+            0.5,
+        );
+        core.connection_lost(false);
+        let t1 = t0 + ms(2_000);
+        core.opened(t1);
+        let handshake = frame(&mut core, &hello(1_000), t1, 1.0);
+        let Action::Send(text) = &handshake[0] else {
+            panic!("expected RESUME, got {handshake:?}")
+        };
+        let resume: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(resume["op"], 6);
+        assert_eq!(resume["d"]["seq"], 3, "the member-list frame's s");
+    }
+
+    #[test]
     fn heartbeat_ack_measures_latency() {
         let (mut core, t0) = after_hello(1_000);
         core.tick(t0 + ms(1_000), 0.5);
@@ -983,8 +1098,10 @@ mod tests {
             actions,
             vec![Action::Send(json!({ "op": 1, "d": 7 }).to_string())]
         );
+        assert_eq!(core.heartbeat_requests(), 1);
         frame(&mut core, &ack(), t0 + ms(330), 0.5);
         assert_eq!(core.latency(), Some(ms(30)));
+        assert_eq!(core.last_ack(), Some(t0 + ms(330)));
         // The beat just sent replaces the one that was due at 1000 ms.
         assert!(core.tick(t0 + ms(1_000), 0.5).is_empty());
         assert!(sends_op(&core.tick(t0 + ms(1_300), 0.5)[0], 1));
@@ -1030,7 +1147,7 @@ mod tests {
             actions,
             vec![Action::Reconnect {
                 cause: ReconnectCause::Resume,
-                reason: "op 7 reconnect"
+                kind: DisconnectKind::ReconnectRequest
             }]
         );
     }
@@ -1047,7 +1164,7 @@ mod tests {
             core.tick(t0 + timeout, 0.5),
             vec![Action::Reconnect {
                 cause: ReconnectCause::Failure,
-                reason: "read timeout"
+                kind: DisconnectKind::ReadTimeout
             }]
         );
     }
@@ -1111,6 +1228,7 @@ mod tests {
     #[test]
     fn unacked_heartbeat_reconnects_at_the_next_tick() {
         let (mut core, t0) = after_hello(1_000);
+        frame(&mut core, &ready("sess"), t0, 0.5);
         assert!(sends_op(&core.tick(t0 + ms(1_000), 0.5)[0], 1));
         // A dispatch keeps the read timeout away, but no ACK comes.
         frame(
@@ -1124,9 +1242,60 @@ mod tests {
             core.tick(t0 + ms(2_000), 0.5),
             vec![Action::Reconnect {
                 cause: ReconnectCause::Failure,
-                reason: "heartbeat not acknowledged"
+                kind: DisconnectKind::Zombie
             }]
         );
+    }
+
+    #[test]
+    fn a_slow_ready_is_not_a_zombie() {
+        // A jitter draw of 0.0 sends the first beat at HELLO. Its ACK comes
+        // only after a READY that takes 53 s to arrive.
+        let t0 = Instant::now();
+        let mut core = GatewayCore::new(URL.to_string(), "tok".to_string());
+        core.opened(t0);
+        frame(&mut core, &hello(41_250), t0, 0.0);
+        assert!(sends_op(&core.tick(t0, 0.5)[0], 1), "the first beat");
+        let before_ready = core.tick(t0 + ms(41_250), 0.5);
+        assert!(
+            sends_op(&before_ready[0], 1),
+            "an unacknowledged beat before READY must not end the connection: {before_ready:?}"
+        );
+        frame(&mut core, &ready("sess"), t0 + ms(53_000), 0.5);
+        frame(&mut core, &ack(), t0 + ms(53_200), 0.5);
+        let after_ready = core.tick(t0 + ms(82_500), 0.5);
+        assert!(sends_op(&after_ready[0], 1), "{after_ready:?}");
+    }
+
+    #[test]
+    fn a_snapshot_seeds_a_fresh_core_that_resumes() {
+        let (mut old, t0) = after_hello(45_000);
+        assert_eq!(old.session(), None, "no session before READY");
+        frame(&mut old, &ready("sess-secret"), t0, 0.5);
+        frame(&mut old, &dispatch("MESSAGE_CREATE", 7, json!({})), t0, 0.5);
+        let snapshot = old.session().expect("READY opened a session");
+        let printed = format!("{snapshot:?}");
+        assert!(
+            !printed.contains("sess-secret"),
+            "Debug printed the session id: {printed}"
+        );
+
+        let mut core = GatewayCore::new(URL.to_string(), "tok".to_string());
+        core.seed(snapshot);
+        assert_eq!(
+            core.connect_url(),
+            "wss://resume.example/?encoding=json&v=9"
+        );
+        core.connecting();
+        core.opened(t0);
+        let handshake = frame(&mut core, &hello(45_000), t0, 1.0);
+        let Action::Send(text) = &handshake[0] else {
+            panic!("expected RESUME, got {handshake:?}")
+        };
+        let resume: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(resume["op"], 6);
+        assert_eq!(resume["d"]["session_id"], "sess-secret");
+        assert_eq!(resume["d"]["seq"], 7, "the last sequence received");
     }
 
     // ── G-4: op 9 reconnects instead of waiting on the reader ──
@@ -1145,7 +1314,7 @@ mod tests {
             actions,
             vec![Action::Reconnect {
                 cause: ReconnectCause::Resume,
-                reason: "op 9 resumable"
+                kind: DisconnectKind::InvalidSession { resumable: true }
             }]
         );
         assert!(core.has_session());
@@ -1165,7 +1334,7 @@ mod tests {
             actions,
             vec![Action::Reconnect {
                 cause: ReconnectCause::Identify,
-                reason: "op 9 not resumable"
+                kind: DisconnectKind::InvalidSession { resumable: false }
             }]
         );
         assert!(!core.has_session());
@@ -1185,8 +1354,9 @@ mod tests {
             actions,
             vec![Action::Reconnect {
                 cause: ReconnectCause::Identify,
-                reason: "op 9 not resumable"
-            }]
+                kind: DisconnectKind::InvalidSession { resumable: true }
+            }],
+            "the kind reports what Discord said; the cause, what the core does"
         );
     }
 

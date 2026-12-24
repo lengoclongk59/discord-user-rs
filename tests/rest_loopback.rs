@@ -1389,7 +1389,7 @@ async fn a_stopped_gateway_does_not_keep_a_custom_status_from_being_stored() {
     let (base, seen) = serve(vec![settings.clone(), settings]).await;
     // Never connected: `update_presence` answers NotInitialized, as it does
     // once the supervisor has stopped.
-    let (gateway, _rx) = Gateway::new("test-token".to_string(), UserStatus::Online, 1);
+    let (gateway, _rx) = Gateway::new("test-token".to_string(), None, 1);
     let context = HttpContext {
         gateway: Some(gateway),
         ..http_context(&base)

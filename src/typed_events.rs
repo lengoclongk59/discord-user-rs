@@ -4,6 +4,8 @@
 //! event structs that are automatically deserialized from gateway dispatch
 //! events.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -38,6 +40,146 @@ pub struct ReadyEvent {
     /// Partial application object with id and flags (present for bot accounts)
     #[serde(default)]
     pub application: Option<PartialApplication>,
+    /// The statuses of the user's friends, without `guild_id`, when READY
+    /// carries them, as it does for IDENTIFY capabilities 0. With the default
+    /// capabilities they come in READY_SUPPLEMENTAL's `merged_presences`
+    /// instead. Later, only guildless PRESENCE_UPDATEs change them, and those
+    /// cover few friends for a long time. An entry that does not parse is
+    /// left out.
+    #[serde(default, deserialize_with = "skip_unparsable")]
+    pub presences: Vec<PresenceUpdateEvent>,
+    /// The user's per-guild notification settings (mutes, opt-ins), as
+    /// received. USER_GUILD_SETTINGS_UPDATE carries later changes.
+    #[serde(default)]
+    pub user_guild_settings: Option<Value>,
+    /// Where the user has read up to in each channel (user sessions). `None`
+    /// when READY has none, or when it does not parse, which is logged rather
+    /// than failing READY.
+    #[serde(default, deserialize_with = "read_state_or_none")]
+    pub read_state: Option<ReadState>,
+}
+
+/// READY's `read_state`: where the user has read up to, per channel.
+///
+/// With the default capabilities (bit 2, VERSIONED_READ_STATES) Discord sends
+/// `{ version, partial, entries }`. Without it, it sends the entries alone,
+/// which read here as `version` `None` and `partial` false.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(from = "ReadStateWire")]
+pub struct ReadState {
+    /// The read-state version, as MESSAGE_ACK's `version` counts it.
+    pub version: Option<u64>,
+    /// Whether `entries` holds only some of the read states.
+    pub partial: bool,
+    pub entries: Vec<ReadStateEntry>,
+}
+
+/// The two wire shapes of [`ReadState`].
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReadStateWire {
+    Entries(#[serde(deserialize_with = "skip_unparsable")] Vec<ReadStateEntry>),
+    Versioned {
+        #[serde(default)]
+        version: Option<u64>,
+        #[serde(default)]
+        partial: bool,
+        #[serde(default, deserialize_with = "skip_unparsable")]
+        entries: Vec<ReadStateEntry>,
+    },
+}
+
+impl From<ReadStateWire> for ReadState {
+    fn from(wire: ReadStateWire) -> Self {
+        match wire {
+            ReadStateWire::Entries(entries) => Self {
+                version: None,
+                partial: false,
+                entries,
+            },
+            ReadStateWire::Versioned {
+                version,
+                partial,
+                entries,
+            } => Self {
+                version,
+                partial,
+                entries,
+            },
+        }
+    }
+}
+
+/// One entry of [`ReadState`]. An entry that does not parse, such as one
+/// with no `id`, is left out of [`ReadState::entries`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReadStateEntry {
+    /// The channel's id; for a `read_state_type` other than 0, the id of what
+    /// that read state tracks.
+    pub id: String,
+    /// 0 for a channel. Versioned read states also track other things, such
+    /// as guild events, under other values.
+    #[serde(default)]
+    pub read_state_type: u8,
+    /// The last message read in the channel; `None` when none was, which
+    /// Discord may also send as `0`.
+    #[serde(default, deserialize_with = "snowflake_or_none")]
+    pub last_message_id: Option<String>,
+    /// Unread mentions in the channel; for a DM, unread messages.
+    #[serde(default)]
+    pub mention_count: u32,
+}
+
+/// Reads READY's `read_state`, or `None` with a warning when it does not
+/// parse: an unexpected read-state shape must not cost the whole READY.
+fn read_state_or_none<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ReadState>, D::Error> {
+    let Some(value) = Option::<Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match serde_json::from_value(value) {
+        Ok(read_state) => Ok(Some(read_state)),
+        Err(error) => {
+            tracing::warn!(error = %error, "READY read_state did not parse; left out");
+            Ok(None)
+        }
+    }
+}
+
+/// Reads a list, leaving out the entries that do not parse as `T`, with a
+/// warning: one entry of an unexpected shape must not cost the others.
+fn skip_unparsable<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let values = Option::<Vec<Value>>::deserialize(deserializer)?.unwrap_or_default();
+    let total = values.len();
+    let parsed: Vec<T> = values
+        .into_iter()
+        .filter_map(|value| serde_json::from_value(value).ok())
+        .collect();
+    if parsed.len() < total {
+        tracing::warn!(
+            skipped = total - parsed.len(),
+            total,
+            "List entries that did not parse were left out"
+        );
+    }
+    Ok(parsed)
+}
+
+/// Reads a snowflake sent as a string or an integer. `0`, `null` and any
+/// other value read as `None`.
+fn snowflake_or_none<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<Value>::deserialize(deserializer)? {
+        Some(Value::String(id)) => Some(id),
+        Some(Value::Number(id)) => id.as_u64().filter(|&id| id != 0).map(|id| id.to_string()),
+        _ => None,
+    })
 }
 
 /// RESUMED event data — sent after a successful session resume.
@@ -54,8 +196,18 @@ pub struct MessageCreateEvent {
     pub message: Message,
 }
 
-/// MESSAGE_UPDATE event data
+/// MESSAGE_UPDATE event data.
+///
+/// Discord sends the whole edited message, which `message` holds with every
+/// field a [`Message`] has (type, flags, components, thread, reference, ...).
+/// An update without the fields a whole message requires, such as an embed
+/// added to a link, still parses: then `message` is `None` and only the
+/// fields below say what changed. Parse it through [`Deserialize`]; the
+/// inherent `MessageUpdateEvent::deserialize` reads the fields below only.
 #[derive(Debug, Clone, Deserialize)]
+// Derives the field parse as an inherent `deserialize`, which the
+// `Deserialize` impl below runs when the whole-message parse fails.
+#[serde(remote = "Self")]
 pub struct MessageUpdateEvent {
     pub id: String,
     pub channel_id: String,
@@ -78,6 +230,41 @@ pub struct MessageUpdateEvent {
     /// A forward's copy of its source message.
     #[serde(default)]
     pub message_snapshots: Option<Vec<MessageSnapshot>>,
+    /// The whole message, when the update carries one.
+    #[serde(skip)]
+    pub message: Option<Box<Message>>,
+    /// The version of the message this update replaced in the cache, when the
+    /// cache held it, from [`DispatchEvent::cached_message`](crate::DispatchEvent::cached_message).
+    /// Filled in by the handlers of [`DiscordUser`](crate::DiscordUser); a
+    /// parse of the payload alone leaves it `None`.
+    #[serde(skip)]
+    pub old_message: Option<Arc<Message>>,
+}
+
+impl<'de> Deserialize<'de> for MessageUpdateEvent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let Ok(message) = Message::deserialize(&value) else {
+            return MessageUpdateEvent::deserialize(&value).map_err(serde::de::Error::custom);
+        };
+        // The fields come from the whole message, which is parsed once.
+        let list = |key: &str| value[key].as_array().cloned().unwrap_or_default();
+        Ok(Self {
+            id: message.id.clone(),
+            channel_id: message.channel_id.clone(),
+            guild_id: message.guild_id.clone(),
+            content: Some(message.content.clone()),
+            edited_timestamp: message.edited_timestamp.clone(),
+            author: Some(message.author.clone()),
+            embeds: list("embeds"),
+            attachments: list("attachments"),
+            sticker_items: message.sticker_items.clone(),
+            poll: message.poll.clone(),
+            message_snapshots: message.message_snapshots.clone(),
+            message: Some(Box::new(message)),
+            old_message: None,
+        })
+    }
 }
 
 /// MESSAGE_DELETE event data
@@ -87,6 +274,12 @@ pub struct MessageDeleteEvent {
     pub channel_id: String,
     #[serde(default)]
     pub guild_id: Option<String>,
+    /// The deleted message, when the cache held it, from
+    /// [`DispatchEvent::cached_message`](crate::DispatchEvent::cached_message).
+    /// Filled in by the handlers of [`DiscordUser`](crate::DiscordUser); a
+    /// parse of the payload alone leaves it `None`.
+    #[serde(skip)]
+    pub message: Option<Arc<Message>>,
 }
 
 /// TYPING_START event data
@@ -887,6 +1080,106 @@ pub struct ThreadMembersUpdateEvent {
     pub removed_member_ids: Option<Vec<String>>,
 }
 
+/// GUILD_MEMBER_LIST_UPDATE event data: a page of a guild's member list (the
+/// member sidebar). Sent only for the channels a subscription names, see
+/// [`Gateway::subscribe_guild`](crate::gateway::Gateway::subscribe_guild)
+/// and [`Gateway::request_lazy_guild`](crate::gateway::Gateway::request_lazy_guild).
+///
+/// `ops` edit the list by index, and a group heading takes an index like a
+/// member does.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GuildMemberListUpdateEvent {
+    pub guild_id: String,
+    /// The list: `everyone`, or a hash of the permission overwrites of the
+    /// channels that share it.
+    pub id: String,
+    #[serde(default)]
+    pub member_count: u64,
+    #[serde(default)]
+    pub online_count: u64,
+    /// The headings of the list, with their member counts.
+    #[serde(default)]
+    pub groups: Vec<MemberListGroup>,
+    #[serde(default)]
+    pub ops: Vec<MemberListOp>,
+}
+
+/// A heading of a member list: `online`, `offline` or a hoisted role's id.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MemberListGroup {
+    pub id: String,
+    #[serde(default)]
+    pub count: u64,
+}
+
+/// One edit of a member list, tagged by `op` on the wire.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "UPPERCASE")]
+pub enum MemberListOp {
+    /// The items of the index range `[start, end]`, replacing what was there.
+    Sync {
+        range: [u64; 2],
+        #[serde(default)]
+        items: Vec<MemberListItem>,
+    },
+    /// `item` goes in at `index`, moving what follows down.
+    Insert { index: u64, item: MemberListItem },
+    /// `item` replaces the one at `index`.
+    Update { index: u64, item: MemberListItem },
+    /// The item at `index` goes, moving what follows up.
+    Delete { index: u64 },
+    /// Discord no longer sends updates for `[start, end]`: the subscription
+    /// stopped covering it.
+    Invalidate { range: [u64; 2] },
+    /// An op the crate does not model, or one whose fields did not parse, as
+    /// received.
+    #[serde(untagged)]
+    Unknown(Value),
+}
+
+/// An entry of a member list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberListItem {
+    Group(MemberListGroup),
+    Member(Box<MemberListMember>),
+    /// An entry the crate does not model, or one that did not parse, as
+    /// received.
+    #[serde(untagged)]
+    Unknown(Value),
+}
+
+/// A member row of a member list.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MemberListMember {
+    #[serde(flatten)]
+    pub member: Member,
+    /// The member's status and activities. For most members of a guild, a
+    /// user session learns them only here.
+    #[serde(default)]
+    pub presence: Option<PresenceUpdateEvent>,
+}
+
+/// THREAD_MEMBER_LIST_UPDATE event data: the members of a thread, sent for a
+/// thread a subscription names in `thread_member_lists`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThreadMemberListUpdateEvent {
+    pub guild_id: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub members: Vec<ThreadMemberListMember>,
+}
+
+/// A member of a thread, as THREAD_MEMBER_LIST_UPDATE lists it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThreadMemberListMember {
+    pub user_id: String,
+    #[serde(default)]
+    pub member: Option<Member>,
+    #[serde(default)]
+    pub presence: Option<PresenceUpdateEvent>,
+}
+
 /// INVITE_CREATE event data
 #[derive(Debug, Clone, Deserialize)]
 pub struct InviteCreateEvent {
@@ -1117,13 +1410,20 @@ pub struct GenericPushNotificationSentEvent {
     pub icon: Option<String>,
     #[serde(default)]
     pub channel_id: Option<String>,
-    #[serde(default)]
+    /// Sent as a string, `"1"`; an integer is read too.
+    #[serde(default, deserialize_with = "integer_or_string")]
     pub channel_type: Option<u8>,
     #[serde(default)]
     pub guild_id: Option<String>,
     #[serde(default)]
     pub message_id: Option<String>,
-    #[serde(default)]
+    /// Sent as a string under `message_type_`; an integer, and the key
+    /// `message_type`, are read too.
+    #[serde(
+        default,
+        alias = "message_type_",
+        deserialize_with = "integer_or_string"
+    )]
     pub message_type: Option<u8>,
     #[serde(default)]
     pub notif_type_id: Option<String>,
@@ -1133,6 +1433,24 @@ pub struct GenericPushNotificationSentEvent {
     pub user_discriminator: Option<u16>,
     #[serde(default)]
     pub user_avatar: Option<String>,
+}
+
+/// Reads an integer sent as a number or, as the push-notification payloads
+/// send every scalar, as a decimal string.
+fn integer_or_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum IntegerOrString {
+        Integer(u8),
+        String(String),
+    }
+    match Option::<IntegerOrString>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(IntegerOrString::Integer(value)) => Ok(Some(value)),
+        Some(IntegerOrString::String(text)) => {
+            text.parse().map(Some).map_err(serde::de::Error::custom)
+        }
+    }
 }
 
 /// USER_APPLICATION_IDENTITY_UPDATE event — user-installed app identity
@@ -1561,6 +1879,10 @@ pub enum TypedEvent {
     SoundboardSounds(SoundboardSoundsEvent),
     /// Multiple thread members joined or left
     ThreadMembersUpdate(ThreadMembersUpdateEvent),
+    /// A page of a guild's member list, for a subscribed channel
+    GuildMemberListUpdate(GuildMemberListUpdateEvent),
+    /// The members of a subscribed thread
+    ThreadMemberListUpdate(ThreadMemberListUpdateEvent),
     /// Invite created
     InviteCreate(InviteCreateEvent),
     /// Invite deleted
@@ -1595,6 +1917,8 @@ pub enum TypedEvent {
     ReadySupplemental(Box<ReadySupplementalEvent>),
     /// User's protobuf-encoded settings were updated
     UserSettingsProtoUpdate(UserSettingsProtoUpdateEvent),
+    /// The user's notification settings for a guild changed, as received
+    UserGuildSettingsUpdate(Value),
     /// Auto-generated conversation summaries were updated for a channel
     ConversationSummaryUpdate(ConversationSummaryUpdateEvent),
     /// Embedded voice-channel activity instance state changed (v2 schema)
@@ -1735,6 +2059,8 @@ impl TypedEvent {
             "GUILD_SOUNDBOARD_SOUNDS_UPDATE" => parse!(GuildSoundboardSoundsUpdate),
             "SOUNDBOARD_SOUNDS" => parse!(SoundboardSounds),
             "THREAD_MEMBERS_UPDATE" => parse!(ThreadMembersUpdate),
+            "GUILD_MEMBER_LIST_UPDATE" => parse!(GuildMemberListUpdate),
+            "THREAD_MEMBER_LIST_UPDATE" => parse!(ThreadMemberListUpdate),
             "INVITE_CREATE" => parse!(InviteCreate),
             "INVITE_DELETE" => parse!(InviteDelete),
             "APPLICATION_COMMAND_PERMISSIONS_UPDATE" => parse!(ApplicationCommandPermissionsUpdate),
@@ -1751,6 +2077,7 @@ impl TypedEvent {
                 .map(|e| TypedEvent::ReadySupplemental(Box::new(e)))
                 .unwrap_or_else(|e| unparsed(event_type, data, e)),
             "USER_SETTINGS_PROTO_UPDATE" => parse!(UserSettingsProtoUpdate),
+            "USER_GUILD_SETTINGS_UPDATE" => TypedEvent::UserGuildSettingsUpdate(data),
             "CONVERSATION_SUMMARY_UPDATE" => parse!(ConversationSummaryUpdate),
             "EMBEDDED_ACTIVITY_UPDATE_V2" => parse!(EmbeddedActivityUpdateV2),
             "CALL_CREATE" => parse!(CallCreate),
@@ -1856,6 +2183,8 @@ impl TypedEvent {
             TypedEvent::GuildSoundboardSoundsUpdate(_) => "GUILD_SOUNDBOARD_SOUNDS_UPDATE",
             TypedEvent::SoundboardSounds(_) => "SOUNDBOARD_SOUNDS",
             TypedEvent::ThreadMembersUpdate(_) => "THREAD_MEMBERS_UPDATE",
+            TypedEvent::GuildMemberListUpdate(_) => "GUILD_MEMBER_LIST_UPDATE",
+            TypedEvent::ThreadMemberListUpdate(_) => "THREAD_MEMBER_LIST_UPDATE",
             TypedEvent::InviteCreate(_) => "INVITE_CREATE",
             TypedEvent::InviteDelete(_) => "INVITE_DELETE",
             TypedEvent::ApplicationCommandPermissionsUpdate(_) => {
@@ -1875,6 +2204,7 @@ impl TypedEvent {
             TypedEvent::ContentInventoryInboxStale(_) => "CONTENT_INVENTORY_INBOX_STALE",
             TypedEvent::ReadySupplemental(_) => "READY_SUPPLEMENTAL",
             TypedEvent::UserSettingsProtoUpdate(_) => "USER_SETTINGS_PROTO_UPDATE",
+            TypedEvent::UserGuildSettingsUpdate(_) => "USER_GUILD_SETTINGS_UPDATE",
             TypedEvent::ConversationSummaryUpdate(_) => "CONVERSATION_SUMMARY_UPDATE",
             TypedEvent::EmbeddedActivityUpdateV2(_) => "EMBEDDED_ACTIVITY_UPDATE_V2",
             TypedEvent::CallCreate(_) => "CALL_CREATE",
@@ -2034,6 +2364,202 @@ mod tests {
     }
 
     #[test]
+    fn ready_carries_presences_guild_settings_and_either_read_state_shape() {
+        let ready = |read_state: Value| {
+            let event = parse(
+                "READY",
+                json!({
+                    "v": 9, "user": { "id": "7", "username": "me" }, "session_id": "s",
+                    "presences": [{
+                        "user": { "id": "8", "username": "friend" }, "status": "idle",
+                        "client_status": { "desktop": "idle" }, "processed_at_timestamp": 0,
+                        "hidden_activities": [], "restricted_application": null,
+                        "activities": [{ "type": 4, "name": "Custom Status", "state": "away" }]
+                    }],
+                    "user_guild_settings": { "version": 3, "partial": false, "entries": [] },
+                    "read_state": read_state
+                }),
+            );
+            let TypedEvent::Ready(ready) = event else {
+                unreachable!("parse checked the variant")
+            };
+            ready
+        };
+        let entries = json!([
+            { "id": "20", "last_message_id": "21", "mention_count": 2 },
+            { "id": "1", "read_state_type": 1 }
+        ]);
+
+        let versioned = ready(json!({ "version": 5, "partial": false, "entries": entries }));
+        assert_eq!(versioned.presences[0].user.id, "8");
+        assert_eq!(
+            versioned.presences[0].activities[0].state.as_deref(),
+            Some("away")
+        );
+        assert!(versioned.presences[0].guild_id.is_none());
+        assert_eq!(
+            versioned
+                .user_guild_settings
+                .as_ref()
+                .map(|s| &s["version"]),
+            Some(&json!(3))
+        );
+        let read_state = versioned.read_state.expect("a versioned read_state parses");
+        assert_eq!((read_state.version, read_state.partial), (Some(5), false));
+        let channel = &read_state.entries[0];
+        assert_eq!(
+            (
+                channel.last_message_id.as_deref(),
+                channel.mention_count,
+                channel.read_state_type
+            ),
+            (Some("21"), 2, 0)
+        );
+        assert_eq!(read_state.entries[1].read_state_type, 1);
+
+        let plain = ready(entries)
+            .read_state
+            .expect("a plain read_state array parses");
+        assert_eq!((plain.version, plain.entries.len()), (None, 2));
+        assert!(
+            ready(json!({ "entries": "unexpected" }))
+                .read_state
+                .is_none(),
+            "a read_state that does not parse is left out, and READY still parses"
+        );
+
+        let event = parse(
+            "USER_GUILD_SETTINGS_UPDATE",
+            json!({ "guild_id": "1", "muted": true }),
+        );
+        assert!(matches!(event, TypedEvent::UserGuildSettingsUpdate(v) if v["muted"] == true));
+    }
+
+    #[test]
+    fn ready_leaves_out_only_the_presences_and_read_states_that_do_not_parse() {
+        let event = parse(
+            "READY",
+            json!({
+                "v": 9, "user": { "id": "7", "username": "me" }, "session_id": "s",
+                "presences": [
+                    { "user_id": "8", "status": "online" },
+                    { "user": { "id": "9" }, "status": "dnd" }
+                ],
+                "read_state": { "version": 1, "partial": false, "entries": [
+                    { "id": "20", "last_message_id": 0, "mention_count": 1 },
+                    { "id": "21", "last_message_id": 22 },
+                    { "last_message_id": "23" }
+                ] }
+            }),
+        );
+        let TypedEvent::Ready(ready) = event else {
+            unreachable!("parse checked the variant")
+        };
+        let presences: Vec<&str> = ready.presences.iter().map(|p| p.user.id.as_str()).collect();
+        assert_eq!(presences, ["9"], "the deduped `user_id` shape is left out");
+        let entries: Vec<(&str, Option<&str>, u32)> = ready
+            .read_state
+            .as_ref()
+            .expect("one bad entry does not cost the read state")
+            .entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.last_message_id.as_deref(), e.mention_count))
+            .collect();
+        assert_eq!(entries, [("20", None, 1), ("21", Some("22"), 0)]);
+    }
+
+    #[test]
+    fn message_update_carries_the_whole_message_and_a_partial_still_parses() {
+        let event = parse(
+            "MESSAGE_UPDATE",
+            json!({
+                "id": "1", "channel_id": "9", "channel_type": 11, "guild_id": "2",
+                "type": 18, "flags": 32, "content": "topic", "tts": false, "pinned": false,
+                "timestamp": "2026-01-01T00:00:00+00:00",
+                "edited_timestamp": null, "mention_everyone": false, "mentions": [],
+                "mention_roles": [], "attachments": [], "embeds": [], "components": [],
+                "author": { "id": "7", "username": "a" },
+                "message_reference": { "type": 0, "channel_id": "30", "guild_id": "2" }
+            }),
+        );
+        let TypedEvent::MessageUpdate(update) = event else {
+            unreachable!("parse checked the variant")
+        };
+        assert_eq!(update.content.as_deref(), Some("topic"));
+        let message = update.message.expect("a whole message is kept whole");
+        assert_eq!(message.message_type, MessageType::ThreadCreated);
+        assert_eq!(message.thread_id(), Some("30"));
+
+        let unfurl = parse(
+            "MESSAGE_UPDATE",
+            json!({ "id": "1", "channel_id": "9", "guild_id": "2", "embeds": [{ "type": "link" }] }),
+        );
+        let TypedEvent::MessageUpdate(unfurl) = unfurl else {
+            unreachable!("parse checked the variant")
+        };
+        assert!(
+            unfurl.message.is_none(),
+            "an embed-only update is no whole message"
+        );
+        assert_eq!(unfurl.embeds.len(), 1);
+    }
+
+    #[test]
+    fn a_whole_message_update_fills_the_fields_the_field_parse_would() {
+        let payload = json!({
+            "id": "1", "channel_id": "9", "guild_id": "2", "type": 0, "content": "v2",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "edited_timestamp": "2026-01-01T00:00:01+00:00",
+            "author": { "id": "7", "username": "a" },
+            "embeds": [{ "type": "rich", "title": "t" }],
+            "attachments": [{ "id": "3", "filename": "f.png", "size": 1, "url": "u", "proxy_url": "p" }],
+            "sticker_items": [{ "id": "4", "name": "wave", "format_type": 1 }],
+            "poll": { "question": { "text": "q" }, "answers": [] }
+        });
+        let shared = <MessageUpdateEvent as Deserialize>::deserialize(&payload)
+            .expect("a whole message parses");
+        assert!(shared.message.is_some(), "the payload is a whole message");
+        let fields = MessageUpdateEvent::deserialize(&payload).expect("the fields parse");
+        let shared = MessageUpdateEvent {
+            message: None,
+            ..shared
+        };
+        assert_eq!(format!("{shared:?}"), format!("{fields:?}"));
+    }
+
+    #[test]
+    fn a_push_notification_with_string_scalars_parses() {
+        // The key set of a recorded GENERIC_PUSH_NOTIFICATION_SENT, with
+        // made-up values: every scalar is a string, and the message type is
+        // under `message_type_`.
+        let mut data = json!({
+            "type": "message", "tracking_type": "t", "notification_type": "n",
+            "title": "title", "body": "body", "subtitle": "sub", "route": "r",
+            "deeplink": "https://example.invalid/x", "icon": "https://example.invalid/i",
+            "channel_id": "10", "channel_type": "1", "guild_id": null, "message_id": "11",
+            "message_type_": "0", "notif_type_id": "23", "notif_instance_id": "i",
+            "expand_subtitle": "true", "scheduled_at": "2026-01-01T00:00:00Z",
+            "user_id": "12", "user_username": "someone", "user_discriminator": null,
+            "user_avatar": "a"
+        });
+        let read = |data: &Value| {
+            let TypedEvent::GenericPushNotificationSent(push) =
+                parse("GENERIC_PUSH_NOTIFICATION_SENT", data.clone())
+            else {
+                unreachable!("parse checked the variant")
+            };
+            (push.channel_type, push.message_type)
+        };
+        assert_eq!(read(&data), (Some(1), Some(0)));
+        data["channel_type"] = json!(3);
+        data["message_type"] = json!(19);
+        data.as_object_mut()
+            .expect("the fixture is an object")
+            .remove("message_type_");
+        assert_eq!(read(&data), (Some(3), Some(19)), "integers are read too");
+    }
+
+    #[test]
     fn reaction_add_and_its_debounced_batch_parse() {
         let single = parse(
             "MESSAGE_REACTION_ADD",
@@ -2145,6 +2671,109 @@ mod tests {
             "a DM activity has no guild"
         );
         assert_eq!(activity.participants[0].user_id, "7");
+    }
+
+    #[test]
+    fn member_list_pages_parse_and_keep_what_they_do_not_model() {
+        let presence = json!({
+            "user": { "id": "7" }, "status": "idle", "processed_at_timestamp": 0,
+            "client_status": { "web": "idle" }, "activities": [], "game": null
+        });
+        let member = json!({
+            "user": { "id": "7", "username": "member7" }, "roles": ["3"], "nick": null,
+            "joined_at": "2026-01-01T00:00:00+00:00", "deaf": false, "mute": false,
+            "pending": false, "flags": 0, "presence": presence
+        });
+        let event = parse(
+            "GUILD_MEMBER_LIST_UPDATE",
+            json!({
+                "guild_id": "1", "id": "everyone", "member_count": 2, "online_count": 1,
+                "groups": [{ "id": "online", "count": 1 }, { "id": "offline", "count": 1 }],
+                "ops": [
+                    { "op": "SYNC", "range": [0, 99], "items": [
+                        { "group": { "id": "online", "count": 1 } }, { "member": member }
+                    ] },
+                    { "op": "DELETE", "index": 1 },
+                    { "op": "INSERT", "index": 1, "item": { "member": member } },
+                    { "op": "UPDATE", "index": 1, "item": { "divider": {} } },
+                    { "op": "INVALIDATE", "range": [0, 99] },
+                    { "op": "SHUFFLE", "index": 4 },
+                    { "op": "SYNC", "items": [] }
+                ]
+            }),
+        );
+        let TypedEvent::GuildMemberListUpdate(page) = event else {
+            unreachable!("parse checked the variant")
+        };
+        assert_eq!(
+            page.groups[1],
+            MemberListGroup {
+                id: "offline".to_string(),
+                count: 1
+            }
+        );
+        let ops = &page.ops;
+        assert_eq!(ops.len(), 7, "every op is kept: {ops:?}");
+        let MemberListOp::Sync {
+            range: [0, 99],
+            items,
+        } = &ops[0]
+        else {
+            panic!("expected SYNC 0-99, got {:?}", ops[0])
+        };
+        assert!(matches!(ops[1], MemberListOp::Delete { index: 1 }));
+        let MemberListOp::Insert {
+            index: 1,
+            item: MemberListItem::Member(inserted),
+        } = &ops[2]
+        else {
+            panic!("expected a member INSERT, got {:?}", ops[2])
+        };
+        let MemberListOp::Update {
+            item: MemberListItem::Unknown(divider),
+            ..
+        } = &ops[3]
+        else {
+            panic!("expected an UPDATE of an unknown item, got {:?}", ops[3])
+        };
+        assert!(matches!(
+            ops[4],
+            MemberListOp::Invalidate { range: [0, 99] }
+        ));
+        let (MemberListOp::Unknown(shuffle), MemberListOp::Unknown(no_range)) = (&ops[5], &ops[6])
+        else {
+            panic!("expected two unknown ops, got {:?}", &ops[5..])
+        };
+        assert!(matches!(&items[0], MemberListItem::Group(g) if g.id == "online"));
+        assert_eq!(inserted.member.roles, ["3"]);
+        assert_eq!(
+            inserted.presence.as_ref().map(|p| p.status.as_str()),
+            Some("idle")
+        );
+        assert_eq!(
+            *divider,
+            json!({ "divider": {} }),
+            "an unknown item is kept"
+        );
+        assert_eq!(shuffle["op"], "SHUFFLE", "an unknown op is kept");
+        assert_eq!(
+            no_range["op"], "SYNC",
+            "a known op that did not parse is kept"
+        );
+
+        let event = parse(
+            "THREAD_MEMBER_LIST_UPDATE",
+            json!({
+                "guild_id": "1", "thread_id": "5",
+                "members": [{ "user_id": "7", "member": member, "presence": presence }]
+            }),
+        );
+        let TypedEvent::ThreadMemberListUpdate(thread) = event else {
+            unreachable!("parse checked the variant")
+        };
+        assert_eq!(thread.thread_id, "5");
+        assert_eq!(thread.members[0].user_id, "7");
+        assert!(thread.members[0].member.is_some() && thread.members[0].presence.is_some());
     }
 
     #[test]

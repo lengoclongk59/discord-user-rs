@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-The REST client stops sending a request twice when the first attempt may
-already have been carried out, and its credential can be replaced while it is
-in use. Both were found auditing the crate as the transport of a dashboard
-that posts as a user account: a POST that timed out could become several
-messages, and a rotated token meant a new client and lost rate-limit state.
-
 ### Added — CLI
 
 - Linux `auth` / `auth --save` discovers the active Discord desktop token from
@@ -219,27 +213,8 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   quoted strings; quoting style and line breaks can differ from before.
   Building the CLI needs Rust 1.89 or newer.
 
-### Changed — library: when a REST request is sent again
-
-- **A POST or a PATCH is never sent again after a 5xx or a transport failure.**
-  It used to be re-sent up to five times on a 5xx, a timeout or a reset
-  connection. Discord may already have carried out the first attempt, and
-  `send_message` carries no nonce, so one call could post up to five
-  messages. GET, HEAD, OPTIONS, PUT and DELETE are still re-sent there.
-  A 429 is still waited out and re-sent for every method: Discord carried
-  nothing out.
-- **`post_multipart` is never re-sent after a transport failure**, for the
-  same reason. It is still re-sent after a 429.
-- The policy is `client::ResendPolicy`: `IdempotentOnly` (the default,
-  described above) or `Never`, which re-sends nothing and returns a 429 as
-  `DiscordError::RateLimited`, the bucket still recorded so the next request
-  waits for its reset. Set it with `DiscordHttpClient::with_resend_policy` or
-  `DiscordUserBuilder::resend_policy`.
-
 ### Changed — library: breaking
 
-- `DiscordHttpClient::token()` returns `String` instead of `&str`, because the
-  token can now be replaced while the client is shared.
 - `MessageType`, `ChannelType` and `RelationshipType` gain an `Unknown(u8)`
   variant holding a value the crate does not name, and convert with
   `From<u8>` both ways. One unknown value used to fail the whole payload: a
@@ -360,6 +335,63 @@ messages, and a rotated token meant a new client and lost rate-limit state.
   `message_snapshots`, and `InteractionCreateEvent` has `nonce` (see "Fixed —
   library: user-account sessions"), so a struct literal of either must set
   them.
+- A gateway connect attempt, the `GatewayHooks::token` answer and the
+  WebSocket handshake together, gives up after 15 s;
+  `Gateway::with_connect_timeout` sets the limit. Neither had one, so a hung
+  handshake or credential source left the gateway in `Connecting` for good,
+  with nothing to retry it. A `connect()` that runs out of time fails with
+  `DiscordError::GatewayConnection` (and `connect_with_auto_reconnect`
+  retries it); a reconnect counts it as a failed connect and tries again on
+  the backoff ladder. A token hook that takes longer, such as a browser
+  harvest, must raise the limit; `Duration::MAX` is taken as a year, in
+  effect no limit. The client build-number fetch keeps its own 5 s limit and
+  does not count.
+- **A user token IDENTIFYs with no presence unless a status was chosen**, so
+  the session takes the status saved in the account's settings. It always
+  sent one, `online` by default, which overrode the saved status on every new
+  session: in a recording, a client that sent none kept the account's saved
+  `idle` in all 235 session entries. `Gateway::new` and
+  `new_with_capabilities` take the status as `Option<UserStatus>`, as does
+  `IdentifyDefaults::custom_status`; `DiscordUser::new` and
+  `DiscordUserBuilder` default to `None`, and `with_status` / `status` set
+  one. A status set at runtime (`set_status`, `set_activity`) still rides in
+  every later IDENTIFY, and a bot token still IDENTIFYs as `online`. Pass
+  `Some(UserStatus::Online)` (or call `with_status`) to keep the old
+  behaviour. `DiscordUser::current_sessions` shows the status a session
+  inherited (see "Added — library").
+- `GatewayEvent` has the variant `Disconnected` (see "Added — library"); a
+  `match` on it without a wildcard arm needs it. The `frames()` stream now
+  carries one before `Stopped` when `disconnect()` closes a connection.
+- `CompressionKind::Zstd` and the `zstd-stream` gateway URL are removed. The
+  crate has no zstd decoder, so a gateway built with it dropped every frame,
+  HELLO included, and never IDENTIFYd. Use `CompressionKind::Zlib` (see
+  "Added — library") or `None`.
+- `GatewayEvent` has the variant `SubscriptionDropped`, `TypedEvent` has
+  `GuildMemberListUpdate` and `ThreadMemberListUpdate`, and `Opcode` has
+  `LazyRequest` (14) and `GuildSubscriptionsBulk` (37) (see "Added —
+  library"); a `match` on any of them without a wildcard arm needs the new
+  arms. `Opcode::from` reads 14 and 37 as those, not as `Dispatch`, and the
+  two member-list dispatches no longer arrive as `TypedEvent::Unknown`.
+- The crate needs serde 1.0.181 or later.
+- `TypedEvent` has the variant `UserGuildSettingsUpdate`; a `match` on it
+  without a wildcard arm needs it. `ReadyEvent` has `presences`,
+  `user_guild_settings` and `read_state`, `MessageUpdateEvent` has `message`,
+  and `Message` has `channel_type` (see "Added — library"), so a struct
+  literal of any of them must set them. `MessageUpdateEvent::deserialize`
+  called as an inherent function reads the update's own fields and leaves
+  `message` `None`; parse the event through `Deserialize`
+  (`serde_json::from_value`, `TypedEvent::from_raw`) to get it.
+- `Guild` has `threads`, `DispatchEvent` has `cached_message`,
+  `MessageUpdateEvent` has `old_message` and `MessageDeleteEvent` has
+  `message` (see "Added — library"), so a struct literal of any of them must
+  set them; build a `DispatchEvent` with `DispatchEvent::new`.
+- A READY drops every cached message and bumps the new `Cache::epoch`: a
+  READY follows a new IDENTIFY, after which Discord replays nothing that
+  happened while the session was down, so the cached messages could be
+  stale or missing. A RESUME keeps them. READY also replaces the cached read
+  states and presences.
+- MESSAGE_UPDATE replaces a message the cache holds and no longer adds one
+  it does not (see "Fixed — library").
 
 ### Changed — library: bot tokens
 
@@ -419,17 +451,14 @@ expected the bot shapes.
   `nonce`, and `application_id` and `interaction_type` are empty and 0 when
   absent. The event was always `TypedEvent::Unknown`, and
   `on_interaction_create` logged a deserialize warning instead of firing.
+- GENERIC_PUSH_NOTIFICATION_SENT parses. Its payload sends every scalar as
+  a string, `channel_type` `"1"` among them, and the message type under
+  `message_type_`, so the event was always `TypedEvent::Unknown` (with a
+  warning). `channel_type` and `message_type` read a string or an integer,
+  and `message_type` reads either key.
 
 ### Fixed — library
 
-- A PUT, POST or PATCH answered 204 with an empty body no longer returns
-  `DiscordError::Json` through `put::<()>` and its siblings. Pinning a
-  message, adding a reaction and joining or adding to a thread all failed
-  this way after Discord had carried them out. An empty body now reads as
-  JSON `null`, which `()` and `Option<_>` accept.
-- A configured `content-type` header is no longer sent beside a multipart
-  request's own `multipart/form-data; boundary=…`, which made two.
-- A response body that fails to parse is logged by its length, not its text.
 - A request whose route path has a `.` or `..` segment is refused with
   `DiscordError::InvalidRequest` before anything is sent. Webhook and
   interaction tokens, invite codes and CLI arguments go into the path as
@@ -564,6 +593,31 @@ expected the bot shapes.
   also kept a `with_url` proxy out of the path whenever direct access was
   blocked. `with_url`'s docs say that a RESUME goes to the resume host, so a
   proxy has to rewrite that field to stay in the path.
+- Every IDENTIFY connects to `wss://gateway.discord.gg` and lets Discord
+  place the session. The default URL was `gateway-us-east1-c.discord.gg`, one
+  zone's resume host, so every new session landed on that zone. A RESUME
+  still goes to READY's `resume_gateway_url`.
+- A heartbeat not yet acknowledged when READY or RESUMED has not arrived no
+  longer ends the connection. The first heartbeat is jittered, so it can go
+  out right after HELLO, and a READY that took longer than one heartbeat
+  interval to arrive (one recorded READY took 53 s) was cut off as a zombie
+  at the next beat, wasting the IDENTIFY. Until READY or RESUMED, only the
+  read timeout (two intervals without a frame) ends a connection.
+- Docs: `GatewayHooks::token` says that `None` fails the first `connect()`,
+  which `connect()` now documents with the rest of its errors; the hook said
+  the supervisor would wait and ask again. The default close policy no
+  longer claims that a session survives close codes 4000, 4001, 4002 and
+  4005. It still RESUMEs after them, but the one RESUME recorded after a
+  4002 was refused with op 9, after which the gateway IDENTIFYs.
+- A `Gateway` whose `DispatchEvent` receiver was dropped, as a caller that
+  reads only `frames()` does, logged a warning for every dispatch, thousands
+  a day, and still built each event. Dispatches are skipped while nothing
+  subscribes, with one warning per `connect()`. The `GatewayHooks` example
+  drops the receiver (`let (gateway, _) = ...`); it bound it to
+  `_dispatches`, which kept the newest events in memory, unread.
+- Docs: `Gateway` and `GatewayHooks` say that a heartbeat request (op 1) is
+  answered at once, with no hook to change it, and that the answer restarts
+  the heartbeat schedule.
 - A `GatewayEvent::Status` that does not fit a bounded `frames()` stream is
   sent again right after the `Lagged` report, or, when the report leaves no
   room for it, ahead of anything else as soon as there is. An unchanged
@@ -728,25 +782,69 @@ expected the bot shapes.
   says an archived thread keeps its messages; the `modal` module explains
   Label-based modals instead of calling them pending.
 - `Cargo.toml` drops `homepage`, which repeated `repository`.
+- The cache keeps threads, as channels: those READY and GUILD_CREATE list
+  per guild (in the new `Guild::threads`), THREAD_CREATE and THREAD_UPDATE,
+  THREAD_LIST_SYNC, which replaces the active threads of its parent channels
+  (of the whole guild without `channel_ids`) and drops the ones it no longer
+  lists with their messages, THREAD_MEMBER_UPDATE and THREAD_MEMBERS_UPDATE
+  (the user's `member` entry and `member_count`). Threads were never cached,
+  though in a recorded user session 69% of created and 86% of updated
+  messages were in threads. Threads nested in a guild payload get the
+  guild's id, as channels do. A user session misses most THREAD_DELETEs, so
+  a MESSAGE_UPDATE that takes HAS_THREAD off a cached message also drops
+  the message's thread, as Discord clears the flag when the thread is
+  deleted; a thread whose message is not cached stays until a
+  THREAD_LIST_SYNC of its parent or the next READY.
+- A MESSAGE_UPDATE for a message the cache does not hold no longer goes in
+  as the channel's newest message. In a recorded session, 157 updates of
+  uncached messages, some days old, left 24 of 84 rings out of order, so
+  `channel_messages` was no longer oldest first, and 5 of the 22 evictions
+  they caused removed a newer message.
+- Cached messages follow MESSAGE_REACTION_ADD, _ADD_MANY, _REMOVE,
+  _REMOVE_ALL and _REMOVE_EMOJI: `count`, `count_details`, and `me` /
+  `me_burst` for the user's own reactions, counted once when a RESUME
+  replays one. They stayed at the reactions the message was cached with,
+  which a gateway message never carries, though 98% of 2,232 recorded
+  reaction events were for a cached message. A MESSAGE_UPDATE without
+  `reactions` keeps the cached ones.
+- Dispatching builds a listener's task name only under
+  `--cfg tokio_unstable`, where tokio-console shows it, instead of once per
+  listener and event. The cache and the READY handling parse payloads in
+  place (`T::deserialize(&value)`) instead of cloning each one first.
 
 ### Added — library
 
+- `GatewayEvent::Disconnected { kind, code, reason }` on the `frames()`
+  stream, sent when a connection ends, before the wait for the next connect,
+  and when a reconnect attempt fails. `DisconnectKind` says why:
+  `CloseFrame` (with its code and reason), `StreamError` (with the error),
+  `StreamEnded`, `ReconnectRequest` (op 7), `InvalidSession { resumable }`
+  (op 9), `Zombie` (a heartbeat not acknowledged), `ReadTimeout`,
+  `ConnectFailed` or `Shutdown`. A socket that failed or ended without a
+  close frame, a zombie and a read timeout used to look alike, as a
+  reconnect with `ReconnectCause::Failure` seen only in the log. The event
+  holds no URL and no token. The `Connecting` status of the reconnect that
+  follows carries the `ReconnectCause` as its detail (`Resume`, `Identify`
+  or `Failure`), so after a close frame the close policy's verdict is
+  visible too.
+- `Gateway::heartbeat_requests` counts the heartbeat requests (op 1)
+  Discord sent since `connect()`, and `Gateway::last_ack_age` is the time
+  since the last heartbeat ACK, beside `latency()`. In a recording, 28 of 34
+  closes with code 1000 came within 30 s of a heartbeat request, with the
+  last ACK 55 s to 12 min old.
+- `Gateway::session_snapshot` returns the session a RESUME would take over,
+  as a `SessionSnapshot` (`session_id`, `seq`, `resume_url`), and
+  `Gateway::with_session` gives one to the next `connect()`, which RESUMEs it
+  instead of IDENTIFYing. A process that stores the snapshot before it stops
+  keeps its session across a restart while Discord still holds it; a refused
+  RESUME falls back to IDENTIFY. `SessionSnapshot`'s `Debug` prints the
+  session id as `<redacted>`, and the debug log line on READY no longer
+  prints it either.
 - `DiscordUserBuilder::super_properties` and `timezone` send
   `X-Super-Properties` and `X-Discord-Timezone` with every REST request of a
   user token. `DiscordHttpClient`'s setters for them take `&mut self`, which
   a `DiscordUser` never exposes, so they could not be set, while the docs
   said every request carried them.
-
-- `DiscordHttpClient::set_token` and `replace_headers` replace the credential
-  for every later request on the client and all its clones, keeping the
-  rate-limit buckets. `replace_headers` takes the token from the
-  `authorization` entry, as `with_headers` does, and refuses a map without
-  one.
-- `DiscordHttpClient::with_api_base` sends relative routes somewhere other
-  than `client::API_BASE` (now public): a stand-in server in a test, or a
-  recording proxy.
-- `tests/rest_loopback.rs` drives the client against a scripted HTTP server
-  on 127.0.0.1 and counts how many times each call was sent.
 - `Component::from` turns a `CreateButton` into a `Component::Button` and a
   `CreateSelectMenu` into a `Component::StringSelect`, for a `Section`
   accessory or a `Component::ActionRow`. `CreateSelectMenuOption` implements
@@ -758,6 +856,135 @@ expected the bot shapes.
   session gets them, MESSAGE_CREATE and MESSAGE_UPDATE, reactions,
   interactions, voice channel effects and embedded activities, each checked
   to parse into its own variant rather than `TypedEvent::Unknown`.
+- `CompressionKind::Zlib` works: it negotiates `compress=zlib-stream`, on the
+  RESUME host too, and each connection inflates the stream with a context of
+  its own, holding binary frames back until a message ends at a sync flush.
+  It used to connect uncompressed, and a `zlib-stream` asked for through
+  `with_url` was inflated frame by frame, which corrupts or rejects every
+  message that refers back to an earlier one. On a recorded user session it
+  cuts inbound gateway traffic about sevenfold (16.7 MB a day to 2.2 MB).
+  The default stays `CompressionKind::None`. IDENTIFY still sends
+  `"compress": false`, the separate per-payload flag. A stream that fails to
+  inflate ends the connection with `DisconnectKind::StreamError`.
+- Guild subscriptions for user sessions: `Gateway::subscribe_guild` sends op
+  37 and `Gateway::request_lazy_guild` sends op 14, for one guild, as a
+  `GuildSubscription` (typing, threads, activities, `member_updates`,
+  member-list ranges per channel and thread member lists). The op-14 frame
+  and op 37's `typing`, `threads` and `activities` copy what Discord accepted
+  from a recorded client; op 37's other fields, sent only when set, use the
+  web client's names and were not seen live. Both refuse, with
+  `DiscordError::InvalidRequest`, what Discord answers by closing the
+  connection with 4002: more than 5 channels, or ranges that are not
+  ascending, not disjoint or wider than 100. A user session gets no guild
+  typing, member sidebar or thread member lists without them, and
+  `send_raw` was the only way to send them. The gateway keeps the latest
+  subscription per guild and opcode, sends it again after every READY (a
+  new session holds none) but not after RESUMED, and sends one asked for
+  while the connection was not live once it is; the call returns
+  `DiscordError::GatewayConnection` when the frame was not written to a
+  live connection. `Gateway::remove_guild_subscription` forgets a guild's.
+- A 4002 close names no frame, so subscriptions go out one at a time, 1.5 s
+  apart and 1.5 s after any other frame of the caller's (presence,
+  `send_raw`, voice state, member requests), as the recorded client paces
+  them; `subscribe_guild` and `request_lazy_guild` wait their turn. When a
+  connection closes with 4002 within 1.5 s of a subscription, with no frame
+  of the caller's written after it, the gateway drops that subscription and
+  reports `GatewayEvent::SubscriptionDropped { guild_id, op }` on the
+  `frames()` stream, right after the `Disconnected` event, so a rejected
+  subscription is not sent again after every READY into the same close. A
+  later 4002, or one after a frame of the caller's, drops nothing.
+- `GuildMemberListUpdateEvent` (GUILD_MEMBER_LIST_UPDATE, the member
+  sidebar: 17.8% of the dispatches in a recorded user session) and
+  `ThreadMemberListUpdateEvent` (THREAD_MEMBER_LIST_UPDATE), with
+  `DiscordUser::on_guild_member_list_update` and
+  `on_thread_member_list_update`. A page's `ops` are `MemberListOp`s
+  (`Sync`, `Insert`, `Update`, `Delete`, `Invalidate`) over
+  `MemberListItem`s (a `Group` heading or a `Member` with its presence); an
+  op or item the crate does not model, or one that does not parse, is kept
+  as `Unknown` with its JSON instead of failing the page. All 3,866 complete
+  pages and the 4 thread lists of the recording parse.
+- `MessageUpdateEvent::message` holds the whole edited message. All 8,419
+  MESSAGE_UPDATEs of a recorded user session were whole messages, of which
+  the typed event kept eight fields and dropped the type, flags, components,
+  thread, reference, mentions and member. An update that is not a whole
+  message, such as an embed added to a link, still parses, with `message`
+  `None`. The cache now parses each MESSAGE_CREATE and MESSAGE_UPDATE once,
+  taking the author from the message instead of parsing it again, and a
+  typed MESSAGE_UPDATE that is a whole message fills its other fields from
+  that one parse. Each typed listener and the cache still parse an update
+  separately.
+- `ReadyEvent::presences` holds the friends' statuses READY carries (11 to
+  17 per READY in a recorded session; in 18 of its 29 sessions the guildless
+  PRESENCE_UPDATEs that followed never covered half of them), as
+  `PresenceUpdateEvent`s without `guild_id`. A READY carries them for
+  IDENTIFY capabilities 0; the default capabilities move them to
+  READY_SUPPLEMENTAL's `merged_presences`. `ReadyEvent::user_guild_settings`
+  holds the per-guild notification settings as received, and
+  `TypedEvent::UserGuildSettingsUpdate` carries their changes as received;
+  that event used to be `TypedEvent::Unknown`. `ReadyEvent::read_state` is a
+  `ReadState` (`version`, `partial`, and `ReadStateEntry`s with `id`,
+  `read_state_type`, `last_message_id` and `mention_count`), read from the
+  versioned object the default capabilities ask for or from the plain array
+  sent without them. A `read_state` that does not parse is logged and left
+  `None` instead of failing READY. A presence or read-state entry that does
+  not parse (a presence keyed by `user_id`, an entry with no `id`) is left
+  out with a warning, so one such entry costs neither READY nor the other
+  entries, and a `last_message_id` sent as `0` reads as `None`.
+- `Message::channel_type` (gateway messages carry it; in the recording 69% of
+  created and 86% of updated messages were in threads) and
+  `Message::thread_id()`, the thread a message announces or starts: a type 18
+  notice's `message_reference.channel_id` (its own id is not always the
+  thread's), a type 21 starter's `channel_id`, or the `thread` of the message
+  a thread was started from. `is_reply()` still goes by the type, since
+  thread notices, pins, crossposts and forwards carry `message_reference`
+  too; its docs point to `message_reference` for a reply's target.
+- `DiscordUser::on_typed_event_ordered` registers a typed handler that runs
+  inside the dispatch, in gateway order, as the collectors' listeners do.
+  The `on_*` handlers each run on their own task, so two events on one
+  message that arrive milliseconds apart (in a recording, 44 create-then-edit
+  and 273 edit-then-edit pairs within 5 ms) could reach them in either order.
+  An ordered handler holds up later events while it runs, so it must return
+  at once. A panic in one is caught and logged, so it does not end the task
+  that updates the cache and runs every handler.
+- `SlashCommandOps::invoke_application_command` runs a slash command as the
+  user, as the Discord client does: `POST /interactions` with a type 2 body
+  carrying the application, guild, channel, the gateway session's id
+  (`Gateway::session_snapshot`), the caller's `data` and a fresh snowflake
+  nonce. It resolves to the INTERACTION_SUCCESS (`Ok`) or INTERACTION_FAILURE
+  (`Err`, with its `reason_code`) carrying that nonce, whether that arrives
+  before or after INTERACTION_CREATE or the POST's answer, and fails with
+  `DiscordError::Timeout` when neither arrives in time.
+- `DispatchEvent::cached_message` holds the message the cache replaced or
+  removed before listeners ran: the version a MESSAGE_UPDATE replaced, or
+  the message a MESSAGE_DELETE deleted. Typed handlers get it as
+  `MessageUpdateEvent::old_message` and `MessageDeleteEvent::message`. It is
+  an `Arc`, so listeners that ignore it cost no copy. In a recording, 221 of
+  278 deletes and 8,244 of 8,419 updates were for a cached message, which
+  was gone before any listener could see it.
+- `Cache::epoch` counts the READYs the cache applied, so a consumer can tell
+  a new session, which replays nothing it missed, from a RESUME; the
+  `cache` module docs explain the difference.
+- `Cache::read_state(channel_id)` gives where the user has read up to and
+  the unread mentions, from READY's `read_state` (a READY replaces them) and
+  MESSAGE_ACK, a read in any of the user's clients. An ack older than the
+  last one applied to the channel, by its `version`, is ignored.
+- `Cache::presence(user_id)` gives the last presence received for a user,
+  from READY's `presences`, READY_SUPPLEMENTAL's `merged_presences.friends`
+  (where the default capabilities send the friends' presences, each read on
+  its own and skipped when it does not parse) and PRESENCE_UPDATE; a READY
+  replaces them. `CacheSettings::time_to_live` evicts presences as it does
+  users.
+- `Channel::is_thread()`.
+- `DiscordUser::current_sessions` returns the account's sessions on every
+  device, with their statuses, from READY's `sessions` and the latest
+  SESSIONS_REPLACE. A user session that IDENTIFYs without a status takes the
+  account's saved one, and these say which it took.
+- `DiscordUser::with_gateway_config` and `DiscordUserBuilder::gateway_config`
+  configure the `Gateway` that `init()` builds, before it connects, so a
+  `DiscordUser` can RESUME a stored session (`Gateway::with_session`),
+  enable `zlib-stream` (`Gateway::with_compression`), change the connect
+  timeout or install hooks. `init()` built the gateway itself, so these
+  were out of reach.
 
 ## 0.7.0
 
@@ -766,6 +993,12 @@ core, caller hooks for policy, and an ordered stream of raw frames. Several
 reconnect defaults change with it; they are listed first because they alter
 observable timing for every current user. Plan and findings:
 `docs/plans/2026-10-06-gateway-transport.md`.
+
+The REST client stops sending a request twice when the first attempt may
+already have been carried out, and its credential can be replaced while it is
+in use. Both were found auditing the crate as the transport of a dashboard
+that posts as a user account: a POST that timed out could become several
+messages, and a rotated token meant a new client and lost rate-limit state.
 
 ### Changed — library: reconnect timing
 
@@ -790,6 +1023,28 @@ observable timing for every current user. Plan and findings:
   is then closed keeps slowing down instead of re-IDENTIFYing every 500 ms.
   The pure planner is public as `gateway::plan_reconnect`.
 
+### Changed — library: when a REST request is sent again
+
+- **A POST or a PATCH is never sent again after a 5xx or a transport failure.**
+  It used to be re-sent up to five times on a 5xx, a timeout or a reset
+  connection. Discord may already have carried out the first attempt, and
+  `send_message` carries no nonce, so one call could post up to five
+  messages. GET, HEAD, OPTIONS, PUT and DELETE are still re-sent there.
+  A 429 is still waited out and re-sent for every method: Discord carried
+  nothing out.
+- **`post_multipart` is never re-sent after a transport failure**, for the
+  same reason. It is still re-sent after a 429.
+- The policy is `client::ResendPolicy`: `IdempotentOnly` (the default,
+  described above) or `Never`, which re-sends nothing and returns a 429 as
+  `DiscordError::RateLimited`, the bucket still recorded so the next request
+  waits for its reset. Set it with `DiscordHttpClient::with_resend_policy` or
+  `DiscordUserBuilder::resend_policy`.
+
+### Changed — library: breaking
+
+- `DiscordHttpClient::token()` returns `String` instead of `&str`, because the
+  token can now be replaced while the client is shared.
+
 ### Fixed — library
 
 - RESUME now targets READY's `resume_gateway_url` (with the base URL's query
@@ -810,6 +1065,14 @@ observable timing for every current user. Plan and findings:
   `events.rs`. Named listener tasks (`tokio::task::Builder`) are now used
   only under `--cfg tokio_unstable`; without it, listeners are spawned with
   `tokio::spawn`. CI checks a dependent crate built outside the repository.
+- A PUT, POST or PATCH answered 204 with an empty body no longer returns
+  `DiscordError::Json` through `put::<()>` and its siblings. Pinning a
+  message, adding a reaction and joining or adding to a thread all failed
+  this way after Discord had carried them out. An empty body now reads as
+  JSON `null`, which `()` and `Option<_>` accept.
+- A configured `content-type` header is no longer sent beside a multipart
+  request's own `multipart/form-data; boundary=…`, which made two.
+- A response body that fails to parse is logged by its length, not its text.
 
 ### Added — library
 
@@ -827,6 +1090,16 @@ observable timing for every current user. Plan and findings:
 - `Gateway::with_url` (base URL override, for tests and proxies),
   `Gateway::with_client_build_number` (pin the IDENTIFY build number instead
   of fetching it), `Gateway::identify_defaults`.
+- `DiscordHttpClient::set_token` and `replace_headers` replace the credential
+  for every later request on the client and all its clones, keeping the
+  rate-limit buckets. `replace_headers` takes the token from the
+  `authorization` entry, as `with_headers` does, and refuses a map without
+  one.
+- `DiscordHttpClient::with_api_base` sends relative routes somewhere other
+  than `client::API_BASE` (now public): a stand-in server in a test, or a
+  recording proxy.
+- `tests/rest_loopback.rs` drives the client against a scripted HTTP server
+  on 127.0.0.1 and counts how many times each call was sent.
 
 ### Known limitations
 

@@ -14,7 +14,7 @@ use serde::{
 };
 
 /// Discord's snowflake epoch: 2015-01-01T00:00:00Z in milliseconds
-const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+pub(crate) const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
 /// Error returned when parsing an invalid Snowflake ID
 #[derive(Debug, Clone, PartialEq, Eq)]

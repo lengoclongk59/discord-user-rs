@@ -5,6 +5,9 @@
 //! never fetches it from discord.com.
 
 use std::{
+    collections::BTreeMap,
+    io::Write,
+    mem,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -14,11 +17,14 @@ use std::{
 
 use discord_user::{
     gateway::{
-        default_close_verdict, CloseVerdict, FrameBuffer, Gateway, GatewayEvent, GatewayEvents,
-        GatewayHooks, GatewayStatus, IdentifyDefaults, ReconnectCause,
+        default_close_verdict, CloseVerdict, DisconnectKind, FrameBuffer, Gateway, GatewayEvent,
+        GatewayEvents, GatewayHooks, GatewayStatus, GuildSubscription, IdentifyDefaults,
+        ReconnectCause,
     },
     ConnectionStage, DiscordError, DispatchEvent, ReconnectType, UserStatus,
 };
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use futures::{future::BoxFuture, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::{
@@ -82,7 +88,11 @@ impl Server {
         .await
         .unwrap();
         let uri = seen.lock().unwrap().clone();
-        Some(Conn { ws, uri })
+        // Like Discord, compress what the client asked to have compressed.
+        let zlib = uri
+            .contains("compress=zlib-stream")
+            .then(|| ZlibEncoder::new(Vec::new(), Compression::default()));
+        Some(Conn { ws, uri, zlib })
     }
 }
 
@@ -105,14 +115,27 @@ struct Conn {
     ws: WebSocketStream<TcpStream>,
     /// Path and query the client asked for.
     uri: String,
+    /// The connection's `zlib-stream`, when the client asked for one.
+    zlib: Option<ZlibEncoder<Vec<u8>>>,
 }
 
 impl Conn {
     async fn send(&mut self, frame: Value) {
-        self.ws
-            .send(Message::Text(frame.to_string().into()))
-            .await
-            .unwrap();
+        let message = self.encode(&frame);
+        self.ws.send(message).await.unwrap();
+    }
+
+    /// `frame` as Discord sends it on this connection: as text, or as the
+    /// next message of the `zlib-stream`.
+    fn encode(&mut self, frame: &Value) -> Message {
+        let text = frame.to_string();
+        let Some(zlib) = &mut self.zlib else {
+            return Message::Text(text.into());
+        };
+        zlib.write_all(text.as_bytes()).unwrap();
+        // A sync flush, which ends the message with 00 00 ff ff.
+        zlib.flush().unwrap();
+        Message::Binary(mem::take(zlib.get_mut()).into())
     }
 
     async fn hello(&mut self, interval_ms: u64) {
@@ -175,7 +198,7 @@ impl Conn {
 }
 
 fn gateway(url: &str) -> (Gateway, broadcast::Receiver<DispatchEvent>) {
-    let (gw, rx) = Gateway::new(TOKEN.to_string(), UserStatus::Online, 64);
+    let (gw, rx) = Gateway::new(TOKEN.to_string(), Some(UserStatus::Online), 64);
     (gw.with_url(url).with_client_build_number(1), rx)
 }
 
@@ -273,6 +296,56 @@ async fn op_7_reconnects_and_resumes() {
     assert_eq!(resume["d"]["session_id"], "sess-1");
     assert_eq!(resume["d"]["seq"], 5);
     assert_eq!(resume["d"]["token"], TOKEN);
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn zlib_stream_is_inflated_with_a_fresh_context_on_each_connection() {
+    let server = Server::bind().await;
+    let resume_server = Server::bind().await;
+    let (mut gw, mut rx) = gateway(&format!("{}&compress=zlib-stream", server.url));
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+
+    // HELLO arrives in two binary frames; only the second completes it.
+    let hello = json!({ "op": 10, "d": { "heartbeat_interval": QUIET_INTERVAL_MS } });
+    let Message::Binary(hello) = conn.encode(&hello) else {
+        panic!("the server compresses what the client asked it to");
+    };
+    let (head, tail) = hello.split_at(hello.len() / 2);
+    for half in [head, tail] {
+        conn.ws
+            .send(Message::Binary(half.to_vec().into()))
+            .await
+            .unwrap();
+    }
+    let identify = conn.recv_op(2).await;
+    assert_eq!(
+        identify["d"]["compress"], false,
+        "transport compression is not per-payload compression"
+    );
+    conn.ready("sess-1", &resume_server.bare_url()).await;
+    conn.dispatch("MESSAGE_CREATE", 5, json!({ "id": "10" }))
+        .await;
+    let order: Vec<String> = [
+        next_event(&mut rx).await,
+        next_event(&mut rx).await,
+        next_event(&mut rx).await,
+    ]
+    .into_iter()
+    .map(|e| e.event_type)
+    .collect();
+    assert_eq!(order, ["READY", "CACHE_READY", "MESSAGE_CREATE"]);
+
+    conn.send(json!({ "op": 7, "d": null })).await;
+
+    // The RESUME host starts a new stream, which the old context cannot read.
+    let mut conn = resume_server.accept().await;
+    assert_eq!(conn.uri, "/?encoding=json&v=9&compress=zlib-stream");
+    conn.hello(QUIET_INTERVAL_MS).await;
+    let resume = conn.recv_op(6).await;
+    assert_eq!(resume["d"]["seq"], 5);
 
     gw.disconnect().await;
 }
@@ -417,6 +490,15 @@ async fn heartbeat_request_is_answered_without_waiting_for_the_interval() {
         asked.elapsed()
     );
     assert_eq!(beat["d"], 9);
+    conn.send(json!({ "op": 11 })).await;
+    let deadline = Instant::now() + WAIT;
+    while gw.heartbeat_requests() != 1 || gw.last_ack_age().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the request and its ACK were never published"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     gw.disconnect().await;
 }
@@ -435,6 +517,16 @@ async fn next_status(events: &mut GatewayEvents) -> (GatewayStatus, Option<Strin
     loop {
         if let GatewayEvent::Status { status, detail } = next_gateway_event(events).await {
             return (status, detail);
+        }
+    }
+}
+
+/// The next `Disconnected` event, skipping everything else.
+async fn next_disconnect(events: &mut GatewayEvents) -> (DisconnectKind, Option<u16>, String) {
+    loop {
+        if let GatewayEvent::Disconnected { kind, code, reason } = next_gateway_event(events).await
+        {
+            return (kind, code, reason);
         }
     }
 }
@@ -509,6 +601,14 @@ async fn frames_stream_reports_every_frame_and_each_status_change() {
     );
 
     gw.disconnect().await;
+    assert_eq!(
+        next_gateway_event(&mut events).await,
+        GatewayEvent::Disconnected {
+            kind: DisconnectKind::Shutdown,
+            code: None,
+            reason: String::new()
+        }
+    );
     assert_eq!(
         next_gateway_event(&mut events).await,
         GatewayEvent::Status {
@@ -891,6 +991,55 @@ async fn delay_hook_paces_reconnects() {
 }
 
 #[tokio::test]
+async fn each_end_of_a_connection_is_reported_with_its_kind() {
+    let server = Server::bind().await;
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_hooks(Arc::new(QuickReconnect));
+    let mut events = gw.frames(FrameBuffer::Unbounded).unwrap();
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    conn.identify_and_ready("sess-1", &server.bare_url()).await;
+
+    conn.close(4000).await;
+    assert_eq!(
+        next_disconnect(&mut events).await,
+        (DisconnectKind::CloseFrame, Some(4000), "test".to_string())
+    );
+    assert_eq!(
+        next_status(&mut events).await,
+        (GatewayStatus::Connecting, Some("Resume".to_string())),
+        "the close policy's verdict on 4000"
+    );
+    let mut conn = server.accept().await;
+    conn.send(json!({ "op": 7, "d": null })).await;
+    assert_eq!(
+        next_disconnect(&mut events).await,
+        (DisconnectKind::ReconnectRequest, None, String::new())
+    );
+
+    // A socket dropped without a close frame, and then no server at all.
+    let conn = server.accept().await;
+    let address = server.bare_url();
+    drop(server);
+    drop(conn);
+    let (kind, code, _) = next_disconnect(&mut events).await;
+    assert!(
+        matches!(
+            kind,
+            DisconnectKind::StreamError | DisconnectKind::StreamEnded
+        ),
+        "{kind:?}"
+    );
+    assert_eq!(code, None);
+    let (kind, _, reason) = next_disconnect(&mut events).await;
+    assert_eq!(kind, DisconnectKind::ConnectFailed);
+    let port = address.rsplit(':').next().unwrap();
+    assert!(!reason.contains(port), "the reason names no URL: {reason}");
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
 async fn bounded_stream_counts_drops_and_never_stalls_the_reader() {
     let server = Server::bind().await;
     let (gw, _rx) = gateway(&server.url);
@@ -997,6 +1146,37 @@ async fn a_new_session_keeps_the_presence_set_on_the_old_one() {
     assert_eq!(
         identify["d"]["presence"]["status"], "idle",
         "the new session must not fall back to the configured status"
+    );
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn without_a_status_identify_keeps_the_saved_one_until_a_presence_is_set() {
+    let server = Server::bind().await;
+    let (gw, _rx) = Gateway::new(TOKEN.to_string(), None, 64);
+    let mut gw = gw
+        .with_url(&server.url)
+        .with_client_build_number(1)
+        .with_hooks(Arc::new(QuickReconnect));
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    let identify = conn.identify_and_ready("sess-1", "ws://127.0.0.1:9").await;
+    assert!(
+        identify["d"].get("presence").is_none(),
+        "a presence would replace the account's saved status: {identify}"
+    );
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    gw.update_presence(presence("dnd")).await.unwrap();
+    conn.recv_op(3).await;
+    conn.close(4009).await;
+    let mut conn = server.accept().await;
+    conn.hello(QUIET_INTERVAL_MS).await;
+    assert_eq!(
+        conn.recv_op(2).await["d"]["presence"]["status"],
+        "dnd",
+        "a presence set at runtime rides in every later IDENTIFY"
     );
 
     gw.disconnect().await;
@@ -1152,6 +1332,223 @@ async fn an_unreachable_resume_host_falls_back_to_the_base_url() {
         "sess-1",
         "the session is kept"
     );
+
+    gw.disconnect().await;
+}
+
+const SHORT_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[tokio::test]
+async fn a_hung_handshake_fails_connect_at_the_connect_timeout() {
+    // Takes connections into its backlog and never answers the upgrade.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (gw, _rx) = gateway(&format!("ws://{}", silent.local_addr().unwrap()));
+    let mut gw = gw.with_connect_timeout(SHORT_CONNECT_TIMEOUT);
+
+    let connected = timeout(WAIT, gw.connect())
+        .await
+        .expect("connect() outlived its connect timeout");
+
+    assert!(
+        matches!(connected, Err(DiscordError::GatewayConnection(_))),
+        "{connected:?}"
+    );
+    assert_eq!(gw.stage().await, ConnectionStage::Disconnected);
+}
+
+/// Never answers the second request for a credential.
+#[derive(Default)]
+struct SecondTokenHangs {
+    calls: AtomicUsize,
+}
+
+impl GatewayHooks for SecondTokenHangs {
+    fn token<'a>(&'a self, configured: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                std::future::pending::<()>().await;
+            }
+            Some(configured.to_string())
+        })
+    }
+
+    fn delay(
+        &self,
+        _cause: ReconnectCause,
+        backoff: Duration,
+        _held: bool,
+        _rand: f64,
+    ) -> (Duration, Duration) {
+        quick_delay(backoff)
+    }
+}
+
+#[tokio::test]
+async fn a_hung_credential_on_reconnect_counts_as_a_failed_connect() {
+    let server = Server::bind().await;
+    let hooks = Arc::new(SecondTokenHangs::default());
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw
+        .with_hooks(hooks.clone())
+        .with_connect_timeout(SHORT_CONNECT_TIMEOUT);
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    conn.identify_and_ready("sess-1", &server.bare_url()).await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+
+    conn.send(json!({ "op": 7, "d": null })).await;
+
+    let mut conn = server.accept().await;
+    assert_eq!(
+        hooks.calls.load(Ordering::SeqCst),
+        3,
+        "the attempt whose credential never came was given up and retried"
+    );
+    conn.hello(QUIET_INTERVAL_MS).await;
+    assert_eq!(conn.recv_op(6).await["d"]["session_id"], "sess-1");
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_session_snapshot_resumes_in_another_gateway() {
+    let server = Server::bind().await;
+    let resume_server = Server::bind().await;
+    let (mut old, _rx, mut conn) = start(&server).await;
+    assert!(old.session_snapshot().is_none(), "no session before READY");
+    conn.identify_and_ready("sess-1", &resume_server.bare_url())
+        .await;
+    conn.dispatch("MESSAGE_CREATE", 2, json!({})).await;
+    let deadline = Instant::now() + WAIT;
+    let snapshot = loop {
+        match old.session_snapshot() {
+            Some(snapshot) if snapshot.seq == 2 => break snapshot,
+            _ => assert!(Instant::now() < deadline, "seq 2 was never published"),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    old.disconnect().await;
+    assert!(
+        old.session_snapshot().is_none(),
+        "disconnect() forgets the session"
+    );
+
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_session(snapshot);
+    let (connected, mut conn) = tokio::join!(gw.connect(), resume_server.accept());
+    connected.unwrap();
+    assert_eq!(
+        gw.session_snapshot().map(|s| s.seq),
+        Some(2),
+        "a seeded session can be stored again before the RESUME is answered"
+    );
+    conn.hello(QUIET_INTERVAL_MS).await;
+    let resume = conn.recv_op(6).await;
+    assert_eq!(resume["d"]["session_id"], "sess-1");
+    assert_eq!(resume["d"]["seq"], 2);
+
+    gw.disconnect().await;
+}
+
+#[tokio::test]
+async fn subscriptions_are_kept_sent_one_at_a_time_and_a_4002_drops_the_one_just_written() {
+    let server = Server::bind().await;
+    let (gw, _rx) = gateway(&server.url);
+    let mut gw = gw.with_hooks(Arc::new(QuickReconnect));
+    let mut events = gw.frames(FrameBuffer::Unbounded).unwrap();
+    let (connected, mut conn) = tokio::join!(gw.connect(), server.accept());
+    connected.unwrap();
+    let typing = GuildSubscription {
+        typing: true,
+        threads: true,
+        activities: true,
+        ..GuildSubscription::default()
+    };
+    let lists = GuildSubscription {
+        channels: BTreeMap::from([(9, vec![[0, 99]])]),
+        ..GuildSubscription::default()
+    };
+
+    conn.hello(QUIET_INTERVAL_MS).await;
+    conn.recv_op(2).await;
+    let early = gw.subscribe_guild(1, &typing).await;
+    assert!(
+        matches!(early, Err(DiscordError::GatewayConnection(_))),
+        "an op 37 before READY would get the connection closed: {early:?}"
+    );
+    conn.ready("sess-1", &server.bare_url()).await;
+    assert_eq!(
+        conn.recv_op(37).await["d"]["subscriptions"]["1"]["typing"],
+        true,
+        "kept, and sent once live"
+    );
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+    gw.request_lazy_guild(2, &lists).await.unwrap();
+    assert_eq!(conn.recv_op(14).await["d"]["guild_id"], "2");
+
+    conn.close(4002).await;
+    assert_eq!(next_disconnect(&mut events).await.1, Some(4002));
+    assert_eq!(
+        next_gateway_event(&mut events).await,
+        GatewayEvent::SubscriptionDropped {
+            guild_id: 2,
+            op: 14
+        },
+        "the subscription written last is blamed"
+    );
+
+    // A RESUME keeps the session, and what it was sent.
+    let mut conn = server.accept().await;
+    conn.hello(QUIET_INTERVAL_MS).await;
+    conn.recv_op(6).await;
+    conn.dispatch("RESUMED", 2, json!({})).await;
+    wait_for_stage(&gw, ConnectionStage::Connected).await;
+    gw.request_lazy_guild(3, &lists).await.unwrap();
+    assert_eq!(
+        conn.recv_op(14).await["d"]["guild_id"],
+        "3",
+        "guild 1's op 37 would come first had RESUMED sent it again"
+    );
+
+    // A new session gets every kept subscription, one at a time in key
+    // order, so a 4002 right after the first is blamed on it, not on the
+    // second.
+    conn.send(json!({ "op": 9, "d": false })).await;
+    assert_eq!(
+        next_disconnect(&mut events).await.0,
+        DisconnectKind::InvalidSession { resumable: false }
+    );
+    let mut conn = server.accept().await;
+    conn.identify_and_ready("sess-2", &server.bare_url()).await;
+    assert_eq!(
+        conn.recv_op(37).await["d"]["subscriptions"]["1"]["typing"],
+        true
+    );
+    conn.close(4002).await;
+    assert_eq!(next_disconnect(&mut events).await.1, Some(4002));
+    assert_eq!(
+        next_gateway_event(&mut events).await,
+        GatewayEvent::SubscriptionDropped {
+            guild_id: 1,
+            op: 37
+        },
+        "the second subscription waits out the gap, so it was not written"
+    );
+
+    let mut conn = server.accept().await;
+    conn.hello(QUIET_INTERVAL_MS).await;
+    conn.recv_op(6).await;
+    conn.send(json!({ "op": 9, "d": false })).await;
+    let mut conn = server.accept().await;
+    conn.identify_and_ready("sess-3", &server.bare_url()).await;
+    assert_eq!(
+        conn.recv_op(14).await["d"]["guild_id"],
+        "3",
+        "the dropped subscriptions of guilds 1 and 2 are not sent again"
+    );
+    assert!(gw.remove_guild_subscription(3));
+    assert!(!gw.remove_guild_subscription(2));
+    assert!(!gw.remove_guild_subscription(1));
 
     gw.disconnect().await;
 }

@@ -30,13 +30,72 @@ pub enum GatewayEvent {
     /// [`FrameBuffer::Bounded`] stream. When a status change was among them,
     /// the latest one is sent again right after this.
     Lagged { dropped: u64 },
+    /// A connection ended, or a reconnect attempt failed to open one. Sent
+    /// before the wait for the next attempt, and before
+    /// [`GatewayStatus::Stopped`] when the supervisor stops. Holds no URL and
+    /// no token, so it can be logged as is.
+    Disconnected {
+        kind: DisconnectKind,
+        /// The close frame's code; `None` for every other kind.
+        code: Option<u16>,
+        /// The close frame's reason, or the error of a failed socket or
+        /// connect attempt; empty otherwise.
+        reason: String,
+    },
+    /// The connection closed with 4002 (decode error) within 1.5 s of a
+    /// guild subscription, the last frame of the caller's written on it, and
+    /// the gateway dropped that subscription, so that no later session sends
+    /// it again. A 4002 names no frame, so this is the likeliest cause, not a
+    /// certain one. Sent
+    /// right after that connection's [`GatewayEvent::Disconnected`]; send
+    /// the subscription again to keep it after all.
+    SubscriptionDropped {
+        guild_id: u64,
+        /// 37 for [`Gateway::subscribe_guild`](super::Gateway::subscribe_guild),
+        /// 14 for [`Gateway::request_lazy_guild`](super::Gateway::request_lazy_guild).
+        op: u8,
+    },
+}
+
+/// Why a connection ended, as [`GatewayEvent::Disconnected`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectKind {
+    /// Discord, or something on the way, sent a close frame.
+    CloseFrame,
+    /// The socket failed (a reset, a TLS or protocol error) without a close
+    /// frame, or its `zlib-stream` could not be inflated. Browser and Node
+    /// clients report this and [`Self::StreamEnded`] as close code 1006.
+    StreamError,
+    /// The socket ended without a close frame.
+    StreamEnded,
+    /// Discord asked for a reconnect (op 7).
+    ReconnectRequest,
+    /// Discord invalidated the session (op 9). The next connect RESUMEs when
+    /// `resumable` and a session is held, and IDENTIFYs otherwise.
+    InvalidSession { resumable: bool },
+    /// A heartbeat was still unacknowledged when the next one was due.
+    Zombie,
+    /// No frame arrived for two heartbeat intervals.
+    ReadTimeout,
+    /// A reconnect attempt failed: no credential, the connect timeout, or a
+    /// refused connection or handshake. No connection was open.
+    ConnectFailed,
+    /// [`Gateway::disconnect`](super::Gateway::disconnect), another
+    /// [`Gateway::connect`](super::Gateway::connect), or dropping the
+    /// gateway closed the connection.
+    Shutdown,
 }
 
 /// The connection status reported on the event stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewayStatus {
     /// A socket is being opened, or is open and has not yet reached READY or
-    /// RESUMED.
+    /// RESUMED. On a reconnect, the status event's `detail` is why the last
+    /// connection ended, the [`ReconnectCause`](super::ReconnectCause) as its
+    /// `Debug` prints it: `Resume` (the next connect RESUMEs if a session is
+    /// held), `Identify` (it IDENTIFYs) or `Failure` (it retries, and
+    /// RESUMEs if a session is held). After a close frame, that is the close
+    /// policy's verdict. `None` on the first connect.
     Connecting,
     /// READY or RESUMED arrived on the current connection.
     Live,

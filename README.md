@@ -149,13 +149,16 @@ Events are dispatched from the gateway and consumed via typed handlers. Each `on
 | `on_channel_create/update/delete/pins_update` | `CHANNEL_*`, `CHANNEL_PINS_UPDATE` |
 | `on_guild_create/update/delete` | `GUILD_*` |
 | `on_guild_member_add/remove/update` | `GUILD_MEMBER_*` |
+| `on_guild_member_list_update` | `GUILD_MEMBER_LIST_UPDATE` (after `Gateway::subscribe_guild` or `request_lazy_guild`) |
 | `on_guild_role_create/update/delete` | `GUILD_ROLE_*` |
 | `on_guild_ban_add/remove` | `GUILD_BAN_*` |
 | `on_thread_create/update/delete/list_sync` | `THREAD_*`, `THREAD_LIST_SYNC` |
 | `on_thread_member_update` | `THREAD_MEMBER_UPDATE` |
+| `on_thread_member_list_update` | `THREAD_MEMBER_LIST_UPDATE` (for threads a subscription names) |
 | `on_user_update` | `USER_UPDATE` |
 | `on_interaction_create` | `INTERACTION_CREATE` |
 | `on_typed_event` | All events via `TypedEvent` enum |
+| `on_typed_event_ordered` | One event type, typed, run inside the dispatch in gateway order (must return at once) |
 
 For events without a typed handler, use the raw emitter: `client.events().on_event("NAME", ...)` or `client.events().on_any_event(...)` (`DiscordContext::events`).
 
@@ -213,6 +216,6 @@ The archive path is `--db`, then `$DISCORD_DB`, then `~/.discord/discord.db` (`%
 
 ## Notes
 
-- **Gateway:** Discord API v9, gateway `wss://gateway-us-east1-c.discord.gg`. The client build number is fetched from Discord's login page at connect time and falls back to a built-in value if that fails. Compressed transports (`zlib-stream`, `zstd-stream`) are not supported: the gateway runs uncompressed.
+- **Gateway:** Discord API v9, gateway `wss://gateway.discord.gg` (a RESUME goes to the `resume_gateway_url` READY names). The client build number is fetched from Discord's login page at connect time and falls back to a built-in value if that fails. The gateway runs uncompressed by default; `Gateway::with_compression(CompressionKind::Zlib)` negotiates `zlib-stream` transport compression. `zstd-stream` is not supported.
 - **HTTP:** Parses `X-RateLimit-*` headers and makes at most 5 attempts per request. A 429 is waited out and re-sent; after a 5xx or transport failure only idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE) are re-sent, so a POST or PATCH is never sent twice (`ResendPolicy`). User-Agent mimics Chrome.
 - **Logging:** Uses the `tracing` crate. Initialize a subscriber (e.g. `tracing-subscriber`) to see logs.
